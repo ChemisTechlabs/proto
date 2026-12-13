@@ -1,0 +1,76 @@
+# Editors / IDEs: local config and state
+.vscode/
+.vs/
+.idea/
+*.iml
+.zed/
+.cursor/
+.cursorrules
+.windsurf/
+.cascade/
+.trae/
+.kiro/
+.amazonq/
+.void/
+.continue/
+.codeium/
+.tabnine/
+.roo/
+.cline/
+.helix/
+.lapce/
+*.nova/
+.xcodeproj/xcuserdata/
+.eclipse/
+.classpath
+.project
+.settings/
+nbproject/private/
+*.code-workspace
+*.sublime-project
+*.sublime-workspace
+
+# Editor temp/lock files
+*.swp
+*.swo
+.netrwhist
+#*#
+*~
+*.tmp
+*.log
+
+# AI coding assistants
+.serena
+.claude
+.aider*
+.agents/
+.opencode/
+
+# VCS metadata (colocated Jujutsu)
+.jj/
+
+# OS junk
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Generic dependencies/cache
+node_modules/
+.cache/
+
+# Rust
+/target/
+**/*.rs.bk
+
+
+# Added by cargo
+
+/target
+
+
+
+# Added by cargo
+#
+# already existing elements were commented out
+
+#/target
