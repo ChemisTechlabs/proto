@@ -10,19 +10,20 @@ state by name. Not to be confused with node interaction states
 ([ir-styles.md](ir-styles.md)): frame states are whole-document presentation
 scenarios.
 
-```ron
-states: {
-    "default":       ( state: {}, overrides: {} ),
-    "menu-open":     ( state: { "ui.menu_open": true },
-                       overrides: { "sidebar": ( props: { "open": true } ) } ),
-    "email-invalid": ( state: { "form.email_error": "invalid" },
-                       overrides: { "email": ( style: { "border-color": "$color.error" } ) } ),
+```json
+"states": {
+  "default": { "state": {}, "overrides": {} },
+  "menu-open": { "state": { "ui.menu_open": true },
+                 "overrides": { "sidebar": { "props": { "open": true } } } },
+  "email-invalid": { "state": { "form.email_error": "invalid" },
+                     "overrides": { "email": { "style": { "border-color": "$color.error" } } } }
 }
 ```
 
 - **Viewport** lives on the **frame** (`viewport: ( preset: "desktop" )` or
   `( width, height )`); presets: desktop 1440×900, laptop 1280×800,
-  tablet 834×1112, mobile 390×844. The frame is the only level with a real
+  tablet 834×1112, mobile 390×844 — a closed, parse-enforced enum
+  ([ir-project.md](ir-project.md) §2). The frame is the only level with a real
   size: the board canvas is absolute and has no viewport, and the project
   carries no viewport in `defaults` ([ir-project.md](ir-project.md) §2).
   A board placement's `viewport?` is a per-instance **override** — calling the
@@ -33,52 +34,111 @@ states: {
   frame's **effective** viewport width (the placement's `viewport?` override
   when present, else the frame's own `viewport`), with id-keyed overrides,
   applied by the canvas:
-  `breakpoints: [ ( max: 600, overrides: { "root": ( props: { "layout": "column" } ) } ) ]`.
+  `"breakpoints": [ { "max": 600, "overrides": { "root": { "props": { "container": { "layout": "column" } } } } } ]`.
 - Measurements: DTCG `dimension` tokens; node sizing uses `fixed`/`fill`/`hug`,
   not CSS `width: 100%`.
 
 ## 2. Validation pipeline (all at load; whole document accept/reject)
 
-1. Parse RON/JSON into `enum Document` via the root kind tag ([ir.md](ir.md)
+1. Parse JSON into `enum Document` via the root kind tag ([ir.md](ir.md)
    Formats), then into the versioned typed structs (`deny_unknown_fields`) —
-   syntax/schema errors.
+   syntax/schema errors. Props of a primitive node parse into its tagged prop
+   struct, so unknown props, wrong value kinds and missing required props are
+   parse errors. JSON is the only format.
 2. Resolve `type`: closed primitive enum or registered component (local >
    project) — unknown type = error; a component id equal to a primitive name
    is a load error.
-3. Validate `props` against the type's prop struct: unknown prop, wrong value kind, missing required = error.
-4. Component checks: every `@props.x` in a body declared in `props_schema`; instance props within schema; variation props within schema.
-5. Event names exist in the Rhai host registry; signature matches the primitive's payload contract.
-6. Token refs (`$...`) resolve; broken ref = error.
+3. Validate `props` against the type's prop struct: unknown prop, wrong value
+   kind, missing required = error.
+4. Component checks: every `@props.x`/`@events.x` hole in a body declared in
+   `props_schema`/`events`; instance props within schema (or placement
+   geometry of the root); instance event keys within the declaring
+   component's `events`; variation props within schema and type-checked
+   against the parsed `props_schema` expressions; `props_schema` type
+   expressions parse.
+5. Event names checked against the per-primitive payload contract table and,
+   for component instances, against the declaring component's `events` —
+   **partially implemented**: the Rhai host fn registry and payload-signature
+   checking are out of scope. Structural primitives (`page`, `container`,
+   `text`, `image`) accept event keys only with an explicit non-empty
+   `a11y.role` ([ir-data-events.md](ir-data-events.md) §2).
+6. Token refs (`$...`) resolve — **partially implemented**: wired for frame
+   documents only, against the frame's `theme`, when themes are loaded via
+   `ValidationContext`; other document kinds stay shape-check-only (their
+   refs resolve at the using frame).
 7. `states` only on interactive primitives, state names valid for the type.
 8. a11y: `label` present on interactive primitives; leaves reject `children`.
 
+Also enforced, as pure structure: node id uniqueness **per body**; id-keyed
+references and patches (state-layer `nodes` keys, frame-state/breakpoint
+`overrides` keys, class state-layer node keys, overlay `anchor`, stack
+`position.anchor`) must point into the same body; the `@`-ref scoping rules
+([ir-data-events.md](ir-data-events.md) §1); binding targets; `repeat`/
+`visible`/`options` reference shapes; `options` only on `select`; state-var
+kind vocabulary and defaults; `data.source` combinations; frame states set
+only declared state paths; radio-group binding exclusivity; spacing props
+referencing `$space.*`; parent-context rules (grid `columns`, stack
+`position`, `wrap` on row/column); semver `schema_version` plus the
+major-version gate (§3); explicit viewport sizes non-zero (preset names are
+parse-enforced).
+
 A partially valid IR never renders.
 
-**Implemented by the `proto` crate** (`src/validate.rs`, `validate` /
-`validate_in`): steps 2, 3, 4, 7 and 8, plus the structural shape checks
-documented there (binding targets, `repeat`/`visible`/`options` reference
-shapes, `events` values, viewport presets, semver `schema_version`) — over both
-formats, reading the same typed structs the parser produces. Steps **5** (event
-names against the Rhai host registry, payload signatures) and **6** (token refs
-resolve against the theme; only the `$...` prefix is checked today) are not
-implemented yet, and neither is the migration chain of §3 or the SurrealDB
-ingest (task #3).
-Node id uniqueness — the "unique in the document" column of
-[ir.md](ir.md) §3 — is not enforced by this pass.
+**Implemented by the `proto` crate** (`src/validate.rs`): all of the above,
+over the single JSON format, reading the same typed structs the parser
+produces. `validate(document)` returns `Err(findings)` iff any Error-severity
+finding exists (warnings alone yield `Ok(())`); `validate_in(document, ctx)`
+returns ALL findings. The required context is `ValidationContext` — the
+project component namespace plus an optional `ThemeSet` (`themes: None` =
+shape-check-only mode). Findings are `IrError { path, kind, severity,
+message }`; severity is `Error` (blocking) or `Warning` (non-blocking — e.g.
+unresolved design-system component refs, [ir-project.md](ir-project.md) §7).
+
+**Write-path contract**: validation is whole-document at load; patches
+(`NodePatch` in node state layers, frame states, breakpoints, class state
+layers) are validated against their target within the body scope — the target
+id must exist in the same body, the props tag must match the target's type (a
+primitive target takes its own tagged props, a component target a map within
+`props_schema` or placement geometry of its root), and holes inside the patch
+are checked against the enclosing component's declarations. Patch failures
+surface as `IrError` findings like any other.
+
+Deliberately out of scope: the Rhai host fn registry and payload signatures
+(step 5 remainder); token resolution for non-frame documents (registries,
+design systems, boards and projects carry no theme context of their own);
+non-finite floats inside typed `Number` prop fields; parent-context checks on
+instance-map placement props; SurrealDB ingest (task #3).
 
 ## 3. Versioning and migration (task #1)
 
 `schema_version` is semver: major = incompatible, minor = additive optional
-fields. Stored documents keep their version; loading runs a chain of pure
-migrations `v1 → v2 → ... → current`, each a registered `fn migrate(IrV1) -> IrV2`;
-originals stay in SurrealDB history, never rewritten in place. Rust:
-`enum VersionedIr { V1(IrV1), ... }` + `migrate_to_latest()`. Inline tests:
-serde round-trip + a golden test per migration.
+fields. The version gate is enforced at validation (`check_schema_version`,
+`src/validate.rs`; `CURRENT_SCHEMA_VERSION = "1.0.0"`): a malformed version is
+an error; a major **newer** than the supported major is rejected (unknown
+future contract); a major **older** is rejected with "no migration path
+registered yet"; minor/patch differences within the supported major are
+additive and accepted. The version is **centralized at the project root**
+(`project.json`, required); structure documents (Board, Frame, Theme,
+DesignSystem, ComponentRegistry) may omit `schema_version` — absent means they
+inherit the project's version, and a present value is gated by the same rules.
+
+The migration skeleton exists (`src/version.rs`): `enum VersionedIr {
+V1(Document), ... }` + `migrate_to_latest()`. Today the chain is empty — v1 IS
+the current major — so migration is the identity; each future major adds one
+pure registered step `v1 → v2 → ... → current`, with a golden test per
+migration. Stored documents keep their version; originals stay in SurrealDB
+history, never rewritten in place.
+
+**Storage decision**: files and the wire keep the externally-tagged root
+wrapper (`{"Frame": {...}}`); the database stores the inner content with the
+kind encoded by the table/record id (`frame:login`,
+`component:custom_button`) — see [ir-project.md](ir-project.md) §8.
 
 ## 4. Open points
 
 - Animation details: keyframes, multi-property, state-transition triggers (task #18).
-- Asset storage: binary blobs in SurrealDB vs referenced local files.
+- Asset storage: binary blobs in SurrealDB vs referenced local files (the
+  asset registry itself is planned — [ir-data-events.md](ir-data-events.md) §4).
 - Rich text inside `text` (markup prop vs component composition).
 - Bundle format for interchange/export: zip vs custom binary ([ir-project.md](ir-project.md) §1).
 - Export fidelity tests between canvas and emitted code.

@@ -1,0 +1,4163 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Document",
+  "description": "Every whole document: JSON is the only format, serde externally tagged\n(`{\"Project\": {...}}`). The file root may also carry an optional\n`$schema` editor/validator hint next to the kind tag — a tooling\nconvention, not model state: the manual `Deserialize` impl drops it\nbefore the tag resolves, and serialization never emits it.\n`serde_json::from_str::<Document>` resolves the kind from the tag alone.",
+  "oneOf": [
+    {
+      "description": "Workspace entry point (`project.json`): metadata and references only.",
+      "type": "object",
+      "properties": {
+        "$schema": {
+          "description": "Editor/validator hint: URL or path of the JSON Schema that validates this document (tooling convention, not the version carrier). Sits at the file root, next to the root kind tag.",
+          "type": "string"
+        },
+        "Project": {
+          "$ref": "#/$defs/Project"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "Project"
+      ]
+    },
+    {
+      "description": "Absolute canvas holding placements of frames.",
+      "type": "object",
+      "properties": {
+        "$schema": {
+          "description": "Editor/validator hint: URL or path of the JSON Schema that validates this document (tooling convention, not the version carrier). Sits at the file root, next to the root kind tag.",
+          "type": "string"
+        },
+        "Board": {
+          "$ref": "#/$defs/Board"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "Board"
+      ]
+    },
+    {
+      "description": "The IR document itself: envelope + node tree. Boxed: the frame is by\nfar the largest variant and `Document` moves around as a whole.",
+      "type": "object",
+      "properties": {
+        "$schema": {
+          "description": "Editor/validator hint: URL or path of the JSON Schema that validates this document (tooling convention, not the version carrier). Sits at the file root, next to the root kind tag.",
+          "type": "string"
+        },
+        "Frame": {
+          "$ref": "#/$defs/Frame"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "Frame"
+      ]
+    },
+    {
+      "description": "Design system page: palette, typography, component entries.",
+      "type": "object",
+      "properties": {
+        "$schema": {
+          "description": "Editor/validator hint: URL or path of the JSON Schema that validates this document (tooling convention, not the version carrier). Sits at the file root, next to the root kind tag.",
+          "type": "string"
+        },
+        "DesignSystem": {
+          "$ref": "#/$defs/DesignSystem"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "DesignSystem"
+      ]
+    },
+    {
+      "description": "Typed theme document: one mode of a theme's tokens (DTCG subset).",
+      "type": "object",
+      "properties": {
+        "$schema": {
+          "description": "Editor/validator hint: URL or path of the JSON Schema that validates this document (tooling convention, not the version carrier). Sits at the file root, next to the root kind tag.",
+          "type": "string"
+        },
+        "Theme": {
+          "$ref": "#/$defs/Theme"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "Theme"
+      ]
+    },
+    {
+      "description": "A registry file: version + map id -> component.",
+      "type": "object",
+      "properties": {
+        "$schema": {
+          "description": "Editor/validator hint: URL or path of the JSON Schema that validates this document (tooling convention, not the version carrier). Sits at the file root, next to the root kind tag.",
+          "type": "string"
+        },
+        "ComponentRegistry": {
+          "$ref": "#/$defs/ComponentRegistry"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "ComponentRegistry"
+      ]
+    }
+  ],
+  "$defs": {
+    "A11y": {
+      "description": "Accessibility block. `label` may be a `@props.x` hole inside a component.",
+      "type": "object",
+      "properties": {
+        "label": {
+          "type": "string"
+        },
+        "role": {
+          "description": "Defaults from the node type when omitted.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "label"
+      ]
+    },
+    "Align": {
+      "description": "Cross-axis alignment of a box's children.",
+      "type": "string",
+      "enum": [
+        "start",
+        "center",
+        "end",
+        "stretch"
+      ]
+    },
+    "Board": {
+      "description": "A board: absolute canvas (`layout: \"absolute\"`, the only value in v1).\nFrames are referenced through placements, never copied; frame documents\ncarry no `parent` back-reference.",
+      "type": "object",
+      "properties": {
+        "background": {
+          "description": "Canvas background token ref.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "frames": {
+          "description": "Placements: the only frame references in the workspace.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Placement"
+          }
+        },
+        "grid": {
+          "description": "Snap grid.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GridConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "layout": {
+          "description": "Board canvas; defaults to `\"absolute\"`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "meta": {
+          "$ref": "#/$defs/BoardMeta"
+        },
+        "parent": {
+          "description": "Typed parent reference.",
+          "$ref": "#/$defs/ParentRef"
+        },
+        "schema_version": {
+          "description": "IR dialect version; absent = inherits the project's `schema_version`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SchemaVersion"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "meta",
+        "parent",
+        "frames"
+      ]
+    },
+    "BoardMeta": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id"
+      ]
+    },
+    "Breakpoint": {
+      "description": "A width range with id-keyed patches, applied by the canvas when the\nframe's effective viewport width is under `max`.",
+      "type": "object",
+      "properties": {
+        "max": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "overrides": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/NodePatch"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "max"
+      ]
+    },
+    "ButtonProps": {
+      "description": "`button` — box + press contract. `disabled` is the initial state; the\n`disabled` interaction state stays the styling layer.",
+      "type": "object",
+      "properties": {
+        "align": {
+          "description": "Cross-axis alignment of children.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Align"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "col_gap": {
+          "description": "Grid column gap.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Token"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "columns": {
+          "description": "Grid tracks; required in spirit when layout is grid.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Array_of_GridTrack"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "disabled": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "gap": {
+          "description": "Spacing between children.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Token"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "height": {
+          "description": "Own height: a sizing composite (mode fixed/fill/hug) or a $size.* token ref.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Size"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "justify": {
+          "description": "Main-axis distribution of children.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Justify"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "label": {
+          "description": "Convenience text; children are free for custom composition.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "layout": {
+          "description": "Main axis: row, column, grid or stack; default column.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Layout"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "margin": {
+          "description": "Outer spacing, margin-box semantics.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Spacing"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max_height": {
+          "description": "Maximum height: a token ref or a literal number.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Measure"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max_width": {
+          "description": "Maximum width: a token ref or a literal number.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Measure"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "min_height": {
+          "description": "Minimum height: a token ref or a literal number.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Measure"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "min_width": {
+          "description": "Minimum width: a token ref or a literal number.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Measure"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "padding": {
+          "description": "Inside spacing: one token ref or 1-4 (top/right/bottom/left).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Spacing"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "position": {
+          "description": "Placement inside a layout: stack parent.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_StackPosition"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "row_gap": {
+          "description": "Grid row gap.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Token"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "scroll": {
+          "description": "Scroll of the box itself; default none.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Scroll"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "variant": {
+          "description": "Typed look, mapped to theme tokens by the renderer.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_ButtonVariant"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "width": {
+          "description": "Own width: a sizing composite (mode fixed/fill/hug) or a $size.* token ref.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Size"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "wrap": {
+          "description": "Wrap children onto multiple lines or columns; default false.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "ButtonVariant": {
+      "description": "Typed look of a `button`; never a class (docs/ir-styles.md §2).",
+      "type": "string",
+      "enum": [
+        "primary",
+        "secondary",
+        "ghost"
+      ]
+    },
+    "CheckboxProps": {
+      "description": "`checkbox` — box + toggle contract (two-way `checked` binding).",
+      "type": "object",
+      "properties": {
+        "align": {
+          "description": "Cross-axis alignment of children.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Align"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "col_gap": {
+          "description": "Grid column gap.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Token"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "columns": {
+          "description": "Grid tracks; required in spirit when layout is grid.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Array_of_GridTrack"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "disabled": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "gap": {
+          "description": "Spacing between children.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Token"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "height": {
+          "description": "Own height: a sizing composite (mode fixed/fill/hug) or a $size.* token ref.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Size"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "justify": {
+          "description": "Main-axis distribution of children.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Justify"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "label": {
+          "description": "Convenience text; visuals are free children.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "layout": {
+          "description": "Main axis: row, column, grid or stack; default column.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Layout"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "margin": {
+          "description": "Outer spacing, margin-box semantics.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Spacing"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max_height": {
+          "description": "Maximum height: a token ref or a literal number.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Measure"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max_width": {
+          "description": "Maximum width: a token ref or a literal number.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Measure"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "min_height": {
+          "description": "Minimum height: a token ref or a literal number.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Measure"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "min_width": {
+          "description": "Minimum width: a token ref or a literal number.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Measure"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "padding": {
+          "description": "Inside spacing: one token ref or 1-4 (top/right/bottom/left).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Spacing"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "position": {
+          "description": "Placement inside a layout: stack parent.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_StackPosition"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "row_gap": {
+          "description": "Grid row gap.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Token"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "scroll": {
+          "description": "Scroll of the box itself; default none.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Scroll"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "width": {
+          "description": "Own width: a sizing composite (mode fixed/fill/hug) or a $size.* token ref.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Size"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "wrap": {
+          "description": "Wrap children onto multiple lines or columns; default false.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "ClassDef": {
+      "description": "A named paint bundle; a class entry may carry `states` too.",
+      "type": "object",
+      "properties": {
+        "states": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/StateLayer"
+          }
+        },
+        "style": {
+          "$ref": "#/$defs/Style"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "style"
+      ]
+    },
+    "Component": {
+      "description": "A custom component: prop schema plus root node, built from primitives.\n\nMetadata (`title`, `description`, `usage`) is generic and travels with the\ncomponent (template sharing); the design system page inherits it\n(docs/ir-project.md §7). `variations` are the official presets, validated\nagainst `props_schema` at load.",
+      "type": "object",
+      "properties": {
+        "description": {
+          "description": "Generic description.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "events": {
+          "description": "The component's event contract: event name -> one-line payload\ndescription (e.g. `\"on_press\" -> \"No payload; fired on press.\"`).\n`@events.x` holes in the body must be declared here, and a component\ninstance's `events` keys must be within this map (docs/ir-data-events.md\n§2: composites expose their own event names, forwarded to composing\nprimitives via `@events.x`). Default empty.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "props_schema": {
+          "description": "The component's public API: prop name -> type expression\n(e.g. `\"string\"`, `\"enum(primary, secondary, ghost)\"`). Required —\nimplicit schemas are rejected (docs/ir-components.md).",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "root": {
+          "description": "Root node; conventionally `id: \"self\"` (replaced by the instance id).",
+          "$ref": "#/$defs/Node"
+        },
+        "title": {
+          "description": "Display title; inherited by the design system entry.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "usage": {
+          "description": "Generic usage guidance.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "variations": {
+          "description": "Official presets; map id -> preset (id is the address, order is not data).",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/Variation"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "props_schema",
+        "root"
+      ]
+    },
+    "ComponentRegistry": {
+      "description": "A registry file (`components/*.json`, or the frame-local `components` map):\na version + a keyed map `id -> component`.\n\nThe id is the map key — short, un-namespaced; the SurrealDB record id\n(`component:<id>`) is derived on ingest. Uniqueness is structural: a\nduplicated id across files is a load error. The IR dialect version is\ncentralized at the project root (`project.json`); a registry may still\ncarry its own `schema_version`, gated when present.",
+      "type": "object",
+      "properties": {
+        "components": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/Component"
+          }
+        },
+        "schema_version": {
+          "description": "IR dialect version; absent = inherits the project's `schema_version`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SchemaVersion"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "components"
+      ]
+    },
+    "ContainerProps": {
+      "description": "`container` — one rectangle: layout, scroll and spacing are props, never\nwrapper nodes. `page` is the conventional root alias and shares this\ncontract.",
+      "type": "object",
+      "properties": {
+        "align": {
+          "description": "Cross-axis alignment of children.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Align"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "col_gap": {
+          "description": "Grid column gap.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Token"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "columns": {
+          "description": "Grid tracks; required in spirit when layout is grid.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Array_of_GridTrack"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "gap": {
+          "description": "Spacing between children.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Token"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "height": {
+          "description": "Own height: a sizing composite (mode fixed/fill/hug) or a $size.* token ref.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Size"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "justify": {
+          "description": "Main-axis distribution of children.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Justify"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "layout": {
+          "description": "Main axis: row, column, grid or stack; default column.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Layout"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "margin": {
+          "description": "Outer spacing, margin-box semantics.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Spacing"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max_height": {
+          "description": "Maximum height: a token ref or a literal number.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Measure"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max_width": {
+          "description": "Maximum width: a token ref or a literal number.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Measure"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "min_height": {
+          "description": "Minimum height: a token ref or a literal number.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Measure"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "min_width": {
+          "description": "Minimum width: a token ref or a literal number.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Measure"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "padding": {
+          "description": "Inside spacing: one token ref or 1-4 (top/right/bottom/left).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Spacing"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "position": {
+          "description": "Placement inside a layout: stack parent.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_StackPosition"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "row_gap": {
+          "description": "Grid row gap.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Token"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "scroll": {
+          "description": "Scroll of the box itself; default none.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Scroll"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "width": {
+          "description": "Own width: a sizing composite (mode fixed/fill/hug) or a $size.* token ref.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Size"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "wrap": {
+          "description": "Wrap children onto multiple lines or columns; default false.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "DesignSystem": {
+      "description": "The design system document: sections over the project's single theme.\nEach component entry = description column (inherited/overridden from the\ncomponent) + live preview column.",
+      "type": "object",
+      "properties": {
+        "assets": {
+          "description": "Asset ids (logos/icons) shown in the DS.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "components": {
+          "description": "Component entries; order is page order.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/DsEntry"
+          }
+        },
+        "meta": {
+          "$ref": "#/$defs/DsMeta"
+        },
+        "palette": {
+          "description": "Palette section: swatches from these token groups.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TokenSection"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "parent": {
+          "$ref": "#/$defs/ParentRef"
+        },
+        "schema_version": {
+          "description": "IR dialect version; absent = inherits the project's `schema_version`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SchemaVersion"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "theme": {
+          "description": "The project's single theme; previews offer its modes.",
+          "type": "string"
+        },
+        "typography": {
+          "description": "Fonts/typography section.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TokenSection"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "meta",
+        "parent",
+        "theme",
+        "components"
+      ]
+    },
+    "DsEntry": {
+      "description": "One design system entry. `title`/`description`/`variations` override or\nextend what is inherited from the referenced component.",
+      "type": "object",
+      "properties": {
+        "description": {
+          "description": "Per-project usage override; defaults to the component's `description`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "preview": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Preview"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ref": {
+          "description": "Component name from `components/` or a primitive name.",
+          "type": "string"
+        },
+        "title": {
+          "description": "Display title; defaults to the component's `title`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "variations": {
+          "description": "Extra per-project demos on top of the component's official variations.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/Variation"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "ref"
+      ]
+    },
+    "DsMeta": {
+      "type": "object",
+      "properties": {
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id"
+      ]
+    },
+    "FnName": {
+      "description": "A named Rhai function reference (`fn:name`), used by `text_input.validator`.",
+      "type": "string"
+    },
+    "Frame": {
+      "description": "The frame document: envelope (metadata, theme, viewport, data, state,\nclasses, frame-local components, frame states, breakpoints) + `root` node.",
+      "type": "object",
+      "properties": {
+        "breakpoints": {
+          "description": "Width ranges keyed to the effective viewport width.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Breakpoint"
+          }
+        },
+        "classes": {
+          "description": "Named paint bundles.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/ClassDef"
+          }
+        },
+        "components": {
+          "description": "Frame-local component registry (resolution: local > project > primitives).",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/Component"
+          }
+        },
+        "data": {
+          "description": "Data source declaration (inline value, mock fixtures, or api).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FrameData"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "id": {
+          "description": "Short, un-namespaced (`login`); Surreal id `frame:login` is derived.",
+          "type": "string"
+        },
+        "root": {
+          "description": "Top node; conventionally `type: \"page\"`.",
+          "$ref": "#/$defs/Node"
+        },
+        "schema_version": {
+          "description": "IR dialect version; absent = inherits the project's `schema_version`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SchemaVersion"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "state": {
+          "description": "Typed initial state; bindings resolve against these paths.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/StateVar"
+          }
+        },
+        "states": {
+          "description": "Named frame states — whole-document presentation scenarios.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/FrameState"
+          }
+        },
+        "theme": {
+          "description": "Theme name + mode; nodes store only token references.",
+          "$ref": "#/$defs/ThemeRef"
+        },
+        "title": {
+          "description": "Editor label / layers tree.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "viewport": {
+          "description": "Render rectangle; required — only the frame has a real size.",
+          "$ref": "#/$defs/Viewport"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "theme",
+        "viewport",
+        "root"
+      ]
+    },
+    "FrameData": {
+      "description": "Frame data: `source` names the kind, the rest of the fields depend on it\n(`mock` + fixtures/schema, `inline` + value, `api` + endpoint).",
+      "type": "object",
+      "properties": {
+        "endpoint": {
+          "description": "Production endpoint (`source: \"api\"`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "fixtures": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "schema": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source": {
+          "type": "string"
+        },
+        "value": {
+          "description": "Embedded data (`source: \"inline\"`): a map of collections or a list.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IrValue"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "source"
+      ]
+    },
+    "FrameState": {
+      "description": "A named frame state: state values plus id-keyed node patches.\nNot node interaction states — whole-document presentation scenarios.",
+      "type": "object",
+      "properties": {
+        "overrides": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/NodePatch"
+          }
+        },
+        "state": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/IrValue"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "GridConfig": {
+      "type": "object",
+      "properties": {
+        "size": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "visible": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "size",
+        "visible"
+      ]
+    },
+    "GridTrack": {
+      "description": "One grid track: `{ \"track\": \"fill\" }`, `{ \"track\": \"fixed\", \"value\": 120 }`,\n`{ \"track\": \"adaptive\", \"min\": 140 }`.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "track": {
+              "type": "string",
+              "const": "fixed"
+            },
+            "value": {
+              "$ref": "#/$defs/Number"
+            }
+          },
+          "required": [
+            "track",
+            "value"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "track": {
+              "type": "string",
+              "const": "fill"
+            }
+          },
+          "required": [
+            "track"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "min": {
+              "$ref": "#/$defs/Number"
+            },
+            "track": {
+              "type": "string",
+              "const": "adaptive"
+            }
+          },
+          "required": [
+            "track",
+            "min"
+          ]
+        }
+      ]
+    },
+    "ImageProps": {
+      "description": "`image` — leaf: an asset id from the project asset registry.",
+      "type": "object",
+      "properties": {
+        "crop": {
+          "description": "Local import cropping.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Rect"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "fit": {
+          "description": "Object-fit; default `fill`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_ObjectFit"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "height": {
+          "description": "Own height: a sizing composite (mode fixed/fill/hug) or a $size.* token ref.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Size"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max_height": {
+          "description": "Maximum height: a token ref or a literal number.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Measure"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max_width": {
+          "description": "Maximum width: a token ref or a literal number.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Measure"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "min_height": {
+          "description": "Minimum height: a token ref or a literal number.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Measure"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "min_width": {
+          "description": "Minimum width: a token ref or a literal number.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Measure"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "position": {
+          "description": "Local import focal point.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Point"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "src": {
+          "description": "Asset id (bitmap or SVG), not a path.",
+          "$ref": "#/$defs/Prop_string"
+        },
+        "width": {
+          "description": "Own width: a sizing composite (mode fixed/fill/hug) or a $size.* token ref.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Size"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "src"
+      ]
+    },
+    "InputType": {
+      "description": "Keyboard/validation kind of a `text_input`.",
+      "type": "string",
+      "enum": [
+        "text",
+        "email",
+        "password",
+        "number",
+        "search"
+      ]
+    },
+    "IrValue": {
+      "description": "Untyped value of a style entry, a state default, or inline data.\n\nProp values are typed by [`crate::primitives::Props`]; this type remains\nfor style entries, state defaults, select option values, variation props,\nand inline `data.value`. Map vs list mirrors the JSON form: maps are keyed\nby id (order is not data), lists keep declared order.\n\nThe `Int`/`Float` split is **semantic**, not syntactic sugar: whole\nnumbers must be written as bare integers, and `1` vs `1.0` are distinct\nvalues for diffing (a patch that changes `1` to `1.0` is a real change).\nNon-finite floats (NaN, ±∞) cannot arrive from JSON; values built in code\nare meant to be rejected by validation (a later wave adds that check).",
+      "anyOf": [
+        {
+          "description": "String: literal, token ref (`$...`), state ref (`@...`), or fn ref (`fn:...`).",
+          "type": "string"
+        },
+        {
+          "description": "Integer literal. Whole numbers must be written bare (`1`, not `1.0`).",
+          "type": "integer",
+          "format": "int64"
+        },
+        {
+          "description": "Float literal. Distinct from `Int` for diffing (`1.0` != `1`).",
+          "type": "number",
+          "format": "double"
+        },
+        {
+          "description": "Boolean literal.",
+          "type": "boolean"
+        },
+        {
+          "description": "Composite/nested value (e.g. sizing `{ \"mode\": \"fixed\", \"value\": 20 }`,\ninline data records, literal style composites).",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/IrValue"
+          }
+        },
+        {
+          "description": "Ordered list (e.g. inline data rows, grid track lists).",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/IrValue"
+          }
+        }
+      ]
+    },
+    "Justify": {
+      "description": "Main-axis distribution of a box's children.",
+      "type": "string",
+      "enum": [
+        "start",
+        "center",
+        "end",
+        "between",
+        "around"
+      ]
+    },
+    "Layout": {
+      "description": "Main-axis layout of a box (docs/ir-styles.md §1).",
+      "type": "string",
+      "enum": [
+        "row",
+        "column",
+        "grid",
+        "stack"
+      ]
+    },
+    "Measure": {
+      "description": "`min/max_width/height`: a token ref or a literal number.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Number"
+        },
+        {
+          "$ref": "#/$defs/Token"
+        }
+      ]
+    },
+    "Node": {
+      "description": "One node of the tree. Only `id` and `type` are required; every other\nfield defaults to empty and is omitted when serializing (docs/ir.md §3).\n\n`type` is a primitive name (snake_case, the closed vocabulary of\n[`NodeType`]) or a component name; `props` is typed accordingly\n([`Props`]).\n\nParsing is stricter than the derived schema: the manual [`Deserialize`]\nimpl dispatches `props` on `type` — a primitive node's props must be the\nsingle-key tagged object matching its type, a component instance's props\nare always a map — while the derived [`JsonSchema`] stays a structural\nsuperset (the untagged [`Props`] shape space). The schema documents the\nshape space; the parser enforces the type-directed contract.",
+      "type": "object",
+      "properties": {
+        "a11y": {
+          "description": "Accessibility; role defaults from the type, label required on\ninteractive primitives (validation error, docs/ir-data-events.md §3).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/A11y"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "bindings": {
+          "description": "Named state refs (`@path`); two-way cases per primitive contract.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "children": {
+          "description": "Free composition on box primitives; leaves reject non-empty children.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Node"
+          }
+        },
+        "class": {
+          "description": "Class names; cascade: theme < class styles (in order) < local style.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "events": {
+          "description": "Named callbacks. Two spellings: a bare Rhai fn name (`save_form`),\nresolved in the function scope, or an `@events.x` hole inside a\ncomponent body that the instance fills — the `@events.` prefix marks\nthe hole so it is never mistaken for a fn name.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "id": {
+          "description": "Unique in the document; used for diff, state, patches.",
+          "type": "string"
+        },
+        "options": {
+          "description": "Option list of a `select`: data, not rendered nodes.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SelectOptions"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "props": {
+          "description": "Primitive: tagged by the primitive name (`{\"button\": {...}}`);\ncomponent instance: a map validated against `props_schema`.",
+          "$ref": "#/$defs/Props"
+        },
+        "repeat": {
+          "description": "Declarative iteration.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Repeat"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "states": {
+          "description": "Interaction state layers (interactive primitives only).",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/StateLayer"
+          }
+        },
+        "style": {
+          "description": "Local style; token refs (`$...`) or literal composites.",
+          "$ref": "#/$defs/Style"
+        },
+        "type": {
+          "description": "Primitive name or component name.",
+          "type": "string"
+        },
+        "visible": {
+          "description": "Two spellings, no expressions: `@path` (a state ref) or `fn:name` (a\nnamed Rhai fn) — the `fn:` prefix distinguishes a function reference\nfrom a state path.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "type"
+      ]
+    },
+    "NodePatch": {
+      "description": "Id-keyed node patch used by state layers, frame states, and breakpoints.\nA patch is a partial overlay applied on top of the node at runtime, so\n`props`/`style` are the typed partial shapes (all fields optional).\n\nA patch has no `type` field to dispatch on, so `props` disambiguation is\ncontent-based ([`Props`]'s own `Deserialize`: a single-key object whose\nkey is a primitive name parses as tagged primitive props, anything else as\na component map) and is checked against the target node's type at\nvalidation time (a later wave implements that check).",
+      "type": "object",
+      "properties": {
+        "props": {
+          "$ref": "#/$defs/Props"
+        },
+        "style": {
+          "$ref": "#/$defs/Style"
+        }
+      },
+      "additionalProperties": false
+    },
+    "Number": {
+      "description": "Integer or float literal. JSON writes whole numbers bare (`\"max\": 100`),\nso both shapes are accepted.",
+      "anyOf": [
+        {
+          "type": "integer",
+          "format": "int64"
+        },
+        {
+          "type": "number",
+          "format": "double"
+        }
+      ]
+    },
+    "ObjectFit": {
+      "description": "Object-fit of an `image`.",
+      "type": "string",
+      "enum": [
+        "fill",
+        "cover",
+        "contain",
+        "none",
+        "scale-down"
+      ]
+    },
+    "OverlayProps": {
+      "description": "`overlay` — box that escapes the flow: window-relative placement, focus\ntrap, modal export (docs/ir-primitives.md, `overlay`).",
+      "type": "object",
+      "properties": {
+        "align": {
+          "description": "Cross-axis alignment of children.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Align"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "anchor": {
+          "description": "Popover-style anchoring to a trigger node id.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "col_gap": {
+          "description": "Grid column gap.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Token"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "columns": {
+          "description": "Grid tracks; required in spirit when layout is grid.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Array_of_GridTrack"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "dismissible": {
+          "description": "Esc / click-outside dismiss; default `true`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "gap": {
+          "description": "Spacing between children.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Token"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "height": {
+          "description": "Own height: a sizing composite (mode fixed/fill/hug) or a $size.* token ref.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Size"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "justify": {
+          "description": "Main-axis distribution of children.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Justify"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "layout": {
+          "description": "Main axis: row, column, grid or stack; default column.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Layout"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "margin": {
+          "description": "Outer spacing, margin-box semantics.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Spacing"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max_height": {
+          "description": "Maximum height: a token ref or a literal number.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Measure"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max_width": {
+          "description": "Maximum width: a token ref or a literal number.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Measure"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "min_height": {
+          "description": "Minimum height: a token ref or a literal number.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Measure"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "min_width": {
+          "description": "Minimum width: a token ref or a literal number.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Measure"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "padding": {
+          "description": "Inside spacing: one token ref or 1-4 (top/right/bottom/left).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Spacing"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "position": {
+          "description": "Placement inside a layout: stack parent.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_StackPosition"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "row_gap": {
+          "description": "Grid row gap.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Token"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "scroll": {
+          "description": "Scroll of the box itself; default none.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Scroll"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "width": {
+          "description": "Own width: a sizing composite (mode fixed/fill/hug) or a $size.* token ref.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Size"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "wrap": {
+          "description": "Wrap children onto multiple lines or columns; default false.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "ParentRef": {
+      "description": "Parent reference, typed by field: `parent: ( project: \"app\" )`.",
+      "type": "object",
+      "properties": {
+        "project": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "project"
+      ]
+    },
+    "Placement": {
+      "description": "One frame placement: re-render the SAME frame with orthogonal overrides\n(viewport x mode x state compose freely per placement).",
+      "type": "object",
+      "properties": {
+        "frame": {
+          "description": "Path/id of the frame document.",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "mode": {
+          "description": "Override of the frame's theme mode.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "position": {
+          "$ref": "#/$defs/Position"
+        },
+        "state": {
+          "description": "Named frame state to preview.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "viewport": {
+          "description": "Override of the frame's viewport (selects, never declares).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Viewport"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "frame",
+        "position"
+      ]
+    },
+    "Point": {
+      "description": "Focal point of an `image` (`image.position`).",
+      "type": "object",
+      "properties": {
+        "x": {
+          "$ref": "#/$defs/Number"
+        },
+        "y": {
+          "$ref": "#/$defs/Number"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "x",
+        "y"
+      ]
+    },
+    "Position": {
+      "description": "Position on the absolute board canvas (px).",
+      "type": "object",
+      "properties": {
+        "x": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "y": {
+          "type": "integer",
+          "format": "int64"
+        }
+      },
+      "required": [
+        "x",
+        "y"
+      ]
+    },
+    "Preview": {
+      "description": "Live preview config; per-entry layout (no global layout).",
+      "type": "object",
+      "properties": {
+        "frame": {
+          "description": "Container wrapping the component: where column-vs-grid is declared.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PreviewFrame"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "modes": {
+          "description": "Modes the user can switch between; default = all modes of the theme.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "viewport": {
+          "description": "Maximum preview canvas; the component sizes itself within it.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PreviewViewport"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "PreviewFrame": {
+      "type": "object",
+      "properties": {
+        "props": {
+          "$ref": "#/$defs/Props"
+        },
+        "style": {
+          "$ref": "#/$defs/Style"
+        }
+      },
+      "additionalProperties": false
+    },
+    "PreviewViewport": {
+      "type": "object",
+      "properties": {
+        "max_height": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "max_width": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "max_width",
+        "max_height"
+      ]
+    },
+    "PrimitiveProps": {
+      "description": "The props of a primitive node, externally tagged by the primitive name:\n`\"props\": {\"button\": {\"label\": \"Save\", \"variant\": \"primary\"}}`.\n\n`page` shares the `container` contract. Each variant is its own `$defs`\nentry in the combined schema.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "page": {
+              "$ref": "#/$defs/ContainerProps"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "page"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "container": {
+              "$ref": "#/$defs/ContainerProps"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "container"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "text": {
+              "$ref": "#/$defs/TextProps"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "text"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "image": {
+              "$ref": "#/$defs/ImageProps"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "image"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "overlay": {
+              "$ref": "#/$defs/OverlayProps"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "overlay"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "button": {
+              "$ref": "#/$defs/ButtonProps"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "button"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "text_input": {
+              "$ref": "#/$defs/TextInputProps"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "text_input"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "select": {
+              "$ref": "#/$defs/SelectProps"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "select"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "checkbox": {
+              "$ref": "#/$defs/CheckboxProps"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "checkbox"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "radio": {
+              "$ref": "#/$defs/RadioProps"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "radio"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "switch": {
+              "$ref": "#/$defs/SwitchProps"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "switch"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "slider": {
+              "$ref": "#/$defs/SliderProps"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "slider"
+          ]
+        }
+      ]
+    },
+    "Project": {
+      "description": "`project.json`: the workspace entry point. References only — assets and\nboards are files on disk, nothing is embedded inline.",
+      "type": "object",
+      "properties": {
+        "assets_root": {
+          "description": "Base dir for the asset registry. Absent = no assets.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "boards": {
+          "description": "Explicit board list; order = menu order; missing file = load error.\nThe list is the board set: boards load exclusively from it.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "components_dir": {
+          "description": "Directory scanned at import for project components. Absent = no\nproject component registry.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "defaults": {
+          "description": "Theme/mode defaults for frames and placements that don't override.\nNo viewport: size lives exclusively on the frame.",
+          "$ref": "#/$defs/ProjectDefaults"
+        },
+        "design_system": {
+          "description": "Path to the design system document.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "frames": {
+          "description": "Explicit frame list (paths). Absent = the loader discovers frame\ndocuments by scanning the project directory.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "meta": {
+          "$ref": "#/$defs/ProjectMeta"
+        },
+        "schema_version": {
+          "description": "IR dialect version. Centralized here: required on the project root,\noptional (inherited) on every other document.",
+          "$ref": "#/$defs/SchemaVersion"
+        },
+        "themes": {
+          "description": "Explicit theme list (paths). Absent = the loader discovers theme\ndocuments by scanning the project directory.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "meta",
+        "defaults",
+        "boards"
+      ]
+    },
+    "ProjectDefaults": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "description": "Mode name (`themes/<theme>.<mode>.json`).",
+          "type": "string"
+        },
+        "theme": {
+          "description": "Theme name (`themes/<theme>.json`).",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "theme",
+        "mode"
+      ]
+    },
+    "ProjectMeta": {
+      "type": "object",
+      "properties": {
+        "author": {
+          "type": "string"
+        },
+        "created": {
+          "type": "string"
+        },
+        "id": {
+          "description": "Short, un-namespaced (`app`); the Surreal id `project:app` is derived.",
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "updated": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "name",
+        "author",
+        "created",
+        "updated"
+      ]
+    },
+    "Prop_Align": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Align"
+        },
+        {
+          "type": "string",
+          "pattern": "^@"
+        }
+      ]
+    },
+    "Prop_Array_of_GridTrack": {
+      "anyOf": [
+        {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/GridTrack"
+          }
+        },
+        {
+          "type": "string",
+          "pattern": "^@"
+        }
+      ]
+    },
+    "Prop_ButtonVariant": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ButtonVariant"
+        },
+        {
+          "type": "string",
+          "pattern": "^@"
+        }
+      ]
+    },
+    "Prop_FnName": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/FnName"
+        },
+        {
+          "type": "string",
+          "pattern": "^@"
+        }
+      ]
+    },
+    "Prop_InputType": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/InputType"
+        },
+        {
+          "type": "string",
+          "pattern": "^@"
+        }
+      ]
+    },
+    "Prop_Justify": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Justify"
+        },
+        {
+          "type": "string",
+          "pattern": "^@"
+        }
+      ]
+    },
+    "Prop_Layout": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Layout"
+        },
+        {
+          "type": "string",
+          "pattern": "^@"
+        }
+      ]
+    },
+    "Prop_Measure": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Measure"
+        },
+        {
+          "type": "string",
+          "pattern": "^@"
+        }
+      ]
+    },
+    "Prop_Number": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Number"
+        },
+        {
+          "type": "string",
+          "pattern": "^@"
+        }
+      ]
+    },
+    "Prop_ObjectFit": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ObjectFit"
+        },
+        {
+          "type": "string",
+          "pattern": "^@"
+        }
+      ]
+    },
+    "Prop_Point": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Point"
+        },
+        {
+          "type": "string",
+          "pattern": "^@"
+        }
+      ]
+    },
+    "Prop_Rect": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Rect"
+        },
+        {
+          "type": "string",
+          "pattern": "^@"
+        }
+      ]
+    },
+    "Prop_Scroll": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Scroll"
+        },
+        {
+          "type": "string",
+          "pattern": "^@"
+        }
+      ]
+    },
+    "Prop_Size": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Size"
+        },
+        {
+          "type": "string",
+          "pattern": "^@"
+        }
+      ]
+    },
+    "Prop_Spacing": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Spacing"
+        },
+        {
+          "type": "string",
+          "pattern": "^@"
+        }
+      ]
+    },
+    "Prop_StackPosition": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/StackPosition"
+        },
+        {
+          "type": "string",
+          "pattern": "^@"
+        }
+      ]
+    },
+    "Prop_Token": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Token"
+        },
+        {
+          "type": "string",
+          "pattern": "^@"
+        }
+      ]
+    },
+    "Prop_boolean": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "string",
+          "pattern": "^@"
+        }
+      ]
+    },
+    "Prop_string": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "string",
+          "pattern": "^@"
+        }
+      ]
+    },
+    "Props": {
+      "description": "The `props` of a node (docs/ir.md §3).\n\n- a **primitive** node stores [`PrimitiveProps`], tagged by the primitive\n  name — the tag must match the node's `type`;\n- a **component instance** stores a free map, validated against the\n  component's `props_schema` (plus placement geometry of its root).\n\n[`Node`]'s manual `Deserialize` impl dispatches on the node `type`, so a\nprimitive node's props are always the tagged typed shape and a component\ninstance's props are always a map — a single-key map whose key happens to\nbe a primitive name parses as a component map, not tagged props.\n\nThis type's own `Deserialize` keeps the old content-based heuristic (a\nsingle-key object whose key is a primitive name parses as tagged\nprimitive props, anything else as a component map). It is now only used\nby [`crate::node::NodePatch`], which has no `type` field to dispatch on:\npatch props disambiguation is content-based and is checked against the\ntarget node's type at validation time (a later wave implements that\ncheck).\n\nAbsent props parse as `Props::default()` — an empty component map. The\nsentinel is conscious: validation special-cases empty maps (a primitive\nnode with no props and a component instance with no props both validate),\nand `skip_serializing_if = \"Props::is_empty\"` omits them on write.",
+      "anyOf": [
+        {
+          "description": "`{\"button\": {...}}` — typed props of a primitive.",
+          "$ref": "#/$defs/PrimitiveProps"
+        },
+        {
+          "description": "`{\"label\": \"Save\"}` — props of a component instance.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/IrValue"
+          }
+        }
+      ]
+    },
+    "RadioProps": {
+      "description": "`radio` — box + group exclusivity: `group` and `value` are required, the\ngroup shares one two-way `value` binding (docs/ir-primitives.md).",
+      "type": "object",
+      "properties": {
+        "align": {
+          "description": "Cross-axis alignment of children.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Align"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "col_gap": {
+          "description": "Grid column gap.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Token"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "columns": {
+          "description": "Grid tracks; required in spirit when layout is grid.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Array_of_GridTrack"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "disabled": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "gap": {
+          "description": "Spacing between children.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Token"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "group": {
+          "description": "Exclusivity group (gpui-kit `RadioGroup`).",
+          "$ref": "#/$defs/Prop_string"
+        },
+        "height": {
+          "description": "Own height: a sizing composite (mode fixed/fill/hug) or a $size.* token ref.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Size"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "justify": {
+          "description": "Main-axis distribution of children.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Justify"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "layout": {
+          "description": "Main axis: row, column, grid or stack; default column.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Layout"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "margin": {
+          "description": "Outer spacing, margin-box semantics.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Spacing"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max_height": {
+          "description": "Maximum height: a token ref or a literal number.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Measure"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max_width": {
+          "description": "Maximum width: a token ref or a literal number.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Measure"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "min_height": {
+          "description": "Minimum height: a token ref or a literal number.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Measure"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "min_width": {
+          "description": "Minimum width: a token ref or a literal number.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Measure"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "padding": {
+          "description": "Inside spacing: one token ref or 1-4 (top/right/bottom/left).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Spacing"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "position": {
+          "description": "Placement inside a layout: stack parent.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_StackPosition"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "row_gap": {
+          "description": "Grid row gap.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Token"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "scroll": {
+          "description": "Scroll of the box itself; default none.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Scroll"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "value": {
+          "description": "Payload written into state when selected.",
+          "$ref": "#/$defs/Prop_string"
+        },
+        "width": {
+          "description": "Own width: a sizing composite (mode fixed/fill/hug) or a $size.* token ref.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Size"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "wrap": {
+          "description": "Wrap children onto multiple lines or columns; default false.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "group",
+        "value"
+      ]
+    },
+    "Rect": {
+      "description": "Local cropping rectangle of an imported `image`.",
+      "type": "object",
+      "properties": {
+        "height": {
+          "$ref": "#/$defs/Number"
+        },
+        "width": {
+          "$ref": "#/$defs/Number"
+        },
+        "x": {
+          "$ref": "#/$defs/Number"
+        },
+        "y": {
+          "$ref": "#/$defs/Number"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "x",
+        "y",
+        "width",
+        "height"
+      ]
+    },
+    "Repeat": {
+      "description": "Declarative iteration: `{ \"repeat\": { \"over\": \"@data.users\", \"as\": \"row\", \"key\": \"id\" } }`.",
+      "type": "object",
+      "properties": {
+        "as": {
+          "description": "Loop variable name.",
+          "type": "string"
+        },
+        "key": {
+          "description": "Stable key field for diffing and native-list export; required.",
+          "type": "string"
+        },
+        "over": {
+          "description": "Data path (`@data.*` or `@props.*` inside a component body).",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "over",
+        "as",
+        "key"
+      ]
+    },
+    "SchemaVersion": {
+      "description": "Document schema version (semver: major = incompatible, minor = additive).\n\nSerialized as a plain string. The migration chain (`v1 -> v2 -> ...`)\ndispatches on this value at load.",
+      "type": "string"
+    },
+    "Scroll": {
+      "description": "Scroll behaviour of a box; the canvas draws the scrollbar itself.",
+      "type": "string",
+      "enum": [
+        "none",
+        "vertical",
+        "horizontal",
+        "both"
+      ]
+    },
+    "SelectItem": {
+      "description": "One static option item of a `select`.",
+      "type": "object",
+      "properties": {
+        "disabled": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "label": {
+          "type": "string"
+        },
+        "value": {
+          "$ref": "#/$defs/IrValue"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "value",
+        "label"
+      ]
+    },
+    "SelectOptions": {
+      "description": "`select` option list — data, not nodes (docs/ir-primitives.md, `select`).\n\nThree forms: a plain data ref, a data-driven mapping (optionally with a\nper-option node `template`), or static inline `items`.\n\n`deny_unknown_fields` sits on the enum container: serde applies it to\neach struct variant of an untagged enum, so mixed-shape objects (keys\nfrom two forms at once) are parse errors instead of silently dropping\nkeys.",
+      "anyOf": [
+        {
+          "description": "`\"options\": \"@data.plans\"` — items are `{ label, value }`.",
+          "type": "string"
+        },
+        {
+          "description": "`{ \"over\": ..., \"as\": ..., \"value\": ..., \"label\": ..., \"template\": [...] }`",
+          "type": "object",
+          "properties": {
+            "as": {
+              "description": "Loop variable for the mapping expressions.",
+              "type": "string"
+            },
+            "disabled": {
+              "description": "Optional disabled mapping (`@c.disabled`).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "items": {
+              "type": [
+                "array",
+                "null"
+              ],
+              "items": {
+                "$ref": "#/$defs/SelectItem"
+              }
+            },
+            "label": {
+              "type": "string"
+            },
+            "over": {
+              "description": "Data ref source; or `items` as in [`SelectOptions::Inline`].",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "template": {
+              "description": "Node tree rendered per option; scope `@<alias>` + `@option.*`.",
+              "type": [
+                "array",
+                "null"
+              ],
+              "items": {
+                "$ref": "#/$defs/Node"
+              }
+            },
+            "value": {
+              "description": "Field written into the two-way binding.",
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "as",
+            "value",
+            "label"
+          ]
+        },
+        {
+          "description": "`{ \"items\": [...] }`",
+          "type": "object",
+          "properties": {
+            "items": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/SelectItem"
+              }
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "items"
+          ]
+        }
+      ]
+    },
+    "SelectProps": {
+      "description": "`select` — leaf + value-selection contract. The option list is the\nsibling `options` field, not a prop.",
+      "type": "object",
+      "properties": {
+        "disabled": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "height": {
+          "description": "Own height: a sizing composite (mode fixed/fill/hug) or a $size.* token ref.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Size"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max_height": {
+          "description": "Maximum height: a token ref or a literal number.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Measure"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max_width": {
+          "description": "Maximum width: a token ref or a literal number.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Measure"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "min_height": {
+          "description": "Minimum height: a token ref or a literal number.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Measure"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "min_width": {
+          "description": "Minimum width: a token ref or a literal number.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Measure"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "placeholder": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "width": {
+          "description": "Own width: a sizing composite (mode fixed/fill/hug) or a $size.* token ref.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Size"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Size": {
+      "description": "`width` / `height` of any node: a token ref (`$size.4`) or a sizing composite.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Token"
+        },
+        {
+          "$ref": "#/$defs/Sizing"
+        }
+      ]
+    },
+    "Sizing": {
+      "description": "Own sizing: `{ \"mode\": \"fixed\", \"value\": 20 }`, `{ \"mode\": \"fill\" }`,\n`{ \"mode\": \"hug\" }` (docs/ir-styles.md §1).",
+      "oneOf": [
+        {
+          "description": "Own measurement; the value is a literal (token refs go through `Size`).",
+          "type": "object",
+          "properties": {
+            "mode": {
+              "type": "string",
+              "const": "fixed"
+            },
+            "value": {
+              "$ref": "#/$defs/Number"
+            }
+          },
+          "required": [
+            "mode",
+            "value"
+          ]
+        },
+        {
+          "description": "Expand to what the parent gives.",
+          "type": "object",
+          "properties": {
+            "mode": {
+              "type": "string",
+              "const": "fill"
+            }
+          },
+          "required": [
+            "mode"
+          ]
+        },
+        {
+          "description": "Intrinsic size.",
+          "type": "object",
+          "properties": {
+            "mode": {
+              "type": "string",
+              "const": "hug"
+            }
+          },
+          "required": [
+            "mode"
+          ]
+        }
+      ]
+    },
+    "SliderProps": {
+      "description": "`slider` — leaf + drag-quantization contract.",
+      "type": "object",
+      "properties": {
+        "disabled": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "height": {
+          "description": "Own height: a sizing composite (mode fixed/fill/hug) or a $size.* token ref.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Size"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max": {
+          "description": "Default 100.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max_height": {
+          "description": "Maximum height: a token ref or a literal number.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Measure"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max_width": {
+          "description": "Maximum width: a token ref or a literal number.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Measure"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "min": {
+          "description": "Default 0.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "min_height": {
+          "description": "Minimum height: a token ref or a literal number.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Measure"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "min_width": {
+          "description": "Minimum width: a token ref or a literal number.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Measure"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "step": {
+          "description": "Default 1.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "width": {
+          "description": "Own width: a sizing composite (mode fixed/fill/hug) or a $size.* token ref.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Size"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Spacing": {
+      "description": "Box spacing: one token ref or 1-4 token refs (top / right / bottom / left).",
+      "anyOf": [
+        {
+          "description": "One value, every edge.",
+          "$ref": "#/$defs/Token"
+        },
+        {
+          "description": "1-4 values, CSS shorthand order.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Token"
+          }
+        }
+      ]
+    },
+    "StackPosition": {
+      "description": "`position` of a child inside a `layout: \"stack\"` box: an optional anchor\nplus an optional pixel offset. `anchor: None` means the default center\nanchor (docs/ir-primitives.md, `container`).",
+      "type": "object",
+      "properties": {
+        "anchor": {
+          "description": "Anchor node id; `None` means the default center anchor.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "offset": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Position"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "StateLayer": {
+      "description": "Interaction state layer, two forms (docs/ir-styles.md §2):\n\n- sugar: `{ \"hover\": { \"background\": ... } }` — self only;\n- full: `{ \"style\": {...}, \"nodes\": { \"dot\": { \"style\": {...} } } }` —\n  id-keyed patch reaching the subtree.",
+      "anyOf": [
+        {
+          "description": "Full form: own style plus id-keyed patches into the subtree.",
+          "type": "object",
+          "properties": {
+            "nodes": {
+              "type": "object",
+              "additionalProperties": {
+                "$ref": "#/$defs/NodePatch"
+              }
+            },
+            "style": {
+              "$ref": "#/$defs/Style"
+            }
+          },
+          "required": [
+            "style"
+          ]
+        },
+        {
+          "description": "Sugar form: style entries applied to the node itself.",
+          "$ref": "#/$defs/Style"
+        }
+      ]
+    },
+    "StateVar": {
+      "description": "One typed state variable: `path: ( type: \"string\", default: \"\" )`.",
+      "type": "object",
+      "properties": {
+        "default": {
+          "$ref": "#/$defs/IrValue"
+        },
+        "type": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "default"
+      ]
+    },
+    "Style": {
+      "description": "Per-node (or per-class) paint overrides. Every field is optional; an empty\nstyle serializes as `{}` and is omitted by the parent structs. Unknown\nkeys are parse errors (`deny_unknown_fields`).",
+      "type": "object",
+      "properties": {
+        "align": {
+          "description": "Cross-axis alignment override (used by layout classes such as `center`).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IrValue"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "background": {
+          "description": "Paint fill: color or gradient token ref (`$color.*`, `$gradient.*`).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IrValue"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "border": {
+          "description": "Border composite token ref (`$border.*`: color + width + style).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IrValue"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "border-color": {
+          "description": "Border color token ref (`$color.*`).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IrValue"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "color": {
+          "description": "Text/foreground color token ref (`$color.*`).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IrValue"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "justify": {
+          "description": "Main-axis distribution override (used by layout classes).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IrValue"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "line-height": {
+          "description": "Line height (`$number.*` token or literal).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IrValue"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "opacity": {
+          "description": "Opacity (`$number.*` token or literal 0-1).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IrValue"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "radius": {
+          "description": "Corner radius (`$radius.*` dimension token).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IrValue"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "scrollbar": {
+          "description": "Canvas-drawn scrollbar styling.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IrValue"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "shadow": {
+          "description": "Shadow composite token ref (`$shadow.*`).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IrValue"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "typography": {
+          "description": "Typography composite token ref (`$type.*`) on text nodes.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IrValue"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "SwitchProps": {
+      "description": "`switch` — box + toggle contract (same shape as `checkbox`, different\na11y role and export mapping).",
+      "type": "object",
+      "properties": {
+        "align": {
+          "description": "Cross-axis alignment of children.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Align"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "col_gap": {
+          "description": "Grid column gap.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Token"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "columns": {
+          "description": "Grid tracks; required in spirit when layout is grid.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Array_of_GridTrack"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "disabled": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "gap": {
+          "description": "Spacing between children.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Token"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "height": {
+          "description": "Own height: a sizing composite (mode fixed/fill/hug) or a $size.* token ref.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Size"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "justify": {
+          "description": "Main-axis distribution of children.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Justify"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "label": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "layout": {
+          "description": "Main axis: row, column, grid or stack; default column.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Layout"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "margin": {
+          "description": "Outer spacing, margin-box semantics.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Spacing"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max_height": {
+          "description": "Maximum height: a token ref or a literal number.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Measure"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max_width": {
+          "description": "Maximum width: a token ref or a literal number.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Measure"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "min_height": {
+          "description": "Minimum height: a token ref or a literal number.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Measure"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "min_width": {
+          "description": "Minimum width: a token ref or a literal number.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Measure"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "padding": {
+          "description": "Inside spacing: one token ref or 1-4 (top/right/bottom/left).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Spacing"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "position": {
+          "description": "Placement inside a layout: stack parent.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_StackPosition"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "row_gap": {
+          "description": "Grid row gap.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Token"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "scroll": {
+          "description": "Scroll of the box itself; default none.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Scroll"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "width": {
+          "description": "Own width: a sizing composite (mode fixed/fill/hug) or a $size.* token ref.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Size"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "wrap": {
+          "description": "Wrap children onto multiple lines or columns; default false.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "TextInputProps": {
+      "description": "`text_input` — leaf + text-engine contract (IME, cursor, clipboard).",
+      "type": "object",
+      "properties": {
+        "disabled": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "height": {
+          "description": "Own height: a sizing composite (mode fixed/fill/hug) or a $size.* token ref.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Size"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "input_type": {
+          "description": "Format validation + keyboard hint; default `text`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_InputType"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max_height": {
+          "description": "Maximum height: a token ref or a literal number.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Measure"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max_width": {
+          "description": "Maximum width: a token ref or a literal number.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Measure"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "min_height": {
+          "description": "Minimum height: a token ref or a literal number.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Measure"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "min_width": {
+          "description": "Minimum width: a token ref or a literal number.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Measure"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "multiline": {
+          "description": "Maps to a textarea/editor class element; default `false`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "placeholder": {
+          "description": "Placeholder: a literal only.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "readonly": {
+          "description": "Start read-only (the user cannot edit; the value still binds).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "validator": {
+          "description": "Optional Rhai validator returning bool; drives the `invalid`\nstate. Written `fn:name`: the `fn:` prefix marks a function\nreference, distinct from the bare fn names used in `events`\nand from `@path` state refs.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_FnName"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "width": {
+          "description": "Own width: a sizing composite (mode fixed/fill/hug) or a $size.* token ref.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Size"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "TextProps": {
+      "description": "`text` — leaf: a literal (or a bound `@...` ref) plus a type-scale token.",
+      "type": "object",
+      "properties": {
+        "content": {
+          "description": "Literal, or a `@...` state ref through `bindings`.",
+          "$ref": "#/$defs/Prop_string"
+        },
+        "height": {
+          "description": "Own height: a sizing composite (mode fixed/fill/hug) or a $size.* token ref.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Size"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max_height": {
+          "description": "Maximum height: a token ref or a literal number.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Measure"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max_width": {
+          "description": "Maximum width: a token ref or a literal number.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Measure"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "min_height": {
+          "description": "Minimum height: a token ref or a literal number.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Measure"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "min_width": {
+          "description": "Minimum width: a token ref or a literal number.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Measure"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "size": {
+          "description": "Typography scale, e.g. `$text.lg`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Token"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "width": {
+          "description": "Own width: a sizing composite (mode fixed/fill/hug) or a $size.* token ref.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_Size"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "content"
+      ]
+    },
+    "Theme": {
+      "description": "A typed theme document: one mode of one theme (`{\"Theme\": {...}}`).\n\nThe base mode document carries `extends: None`; an override mode document\nnames its base theme in `extends`. A [`ThemeRef`] `{ name, mode }`\nselects exactly one document — the one indexed by that pair; an unknown\nname or mode is an error, never a silent fallback — which then cascades\nper token over its `extends` base.",
+      "type": "object",
+      "properties": {
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "extends": {
+          "description": "Base theme name for an override mode; `None` on the base mode document.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "groups": {
+          "description": "Token content: one level of groups keyed by group name.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/TokenGroup"
+          }
+        },
+        "mode": {
+          "description": "Mode name (`light`, `amoled`); required on every document. The base\nmode document is the one with `extends: None`.",
+          "type": "string"
+        },
+        "name": {
+          "description": "Theme name (`brand`); shared by the base and every override mode.",
+          "type": "string"
+        },
+        "schema_version": {
+          "description": "IR dialect version; absent = inherits the project's `schema_version`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SchemaVersion"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "mode"
+      ]
+    },
+    "ThemeRef": {
+      "description": "Theme reference: `theme: ( name: \"brand\", mode: \"light\" )`.",
+      "type": "object",
+      "properties": {
+        "mode": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "mode"
+      ]
+    },
+    "Token": {
+      "description": "A DTCG token reference (`$group.name`). The prefix is checked at parse; the\nreference itself is resolved in pipeline step 6.",
+      "type": "string"
+    },
+    "TokenGroup": {
+      "description": "One token group: an optional inherited `$type` plus the token leaves.\n\nThe DTCG flat group maps to this typed shape at ingest (see the module\ndocs): `$type` keeps its spelling via rename, the leaves live under\n`tokens`.",
+      "type": "object",
+      "properties": {
+        "$type": {
+          "description": "DTCG `$type` inherited by every leaf without its own `$type`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tokens": {
+          "description": "Token name -> leaf.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/TokenLeaf"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "TokenLeaf": {
+      "description": "One token leaf: optional `$type` override, required `$value`, optional\n`$description`.",
+      "type": "object",
+      "properties": {
+        "$description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "$type": {
+          "description": "Per-leaf `$type` override of the group's `$type`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "$value": {
+          "description": "The token value: a scalar, a composite map/list, or a DTCG alias\nstring (`\"{group.name}\"`, followed by [`ThemeSet::resolve_token`]).",
+          "$ref": "#/$defs/IrValue"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "$value"
+      ]
+    },
+    "TokenSection": {
+      "description": "A token-group section: `( theme: \"brand\", groups: [\"color\"] )`.",
+      "type": "object",
+      "properties": {
+        "groups": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "theme": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "theme",
+        "groups"
+      ]
+    },
+    "Variation": {
+      "description": "A named preset of a component: documentation plus a props bundle.\n\nShared by the component's official `variations` and the design system\nentry's extra per-project demos. Props are validated against\n`props_schema` at load.",
+      "type": "object",
+      "properties": {
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "props": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/IrValue"
+          }
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Viewport": {
+      "description": "Render rectangle of a frame, or a placement's viewport override.\n\nTwo closed shapes: `{ \"preset\": \"desktop\" }` (a [`ViewportPreset`]) or\n`{ \"width\": 1440, \"height\": 900 }`. `deny_unknown_fields` makes\nmixed-shape objects (e.g. `{\"preset\": \"desktop\", \"width\": 100}`) parse\nerrors instead of silently dropping keys.",
+      "anyOf": [
+        {
+          "description": "`{ \"preset\": \"desktop\" }`",
+          "type": "object",
+          "properties": {
+            "preset": {
+              "$ref": "#/$defs/ViewportPreset"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "preset"
+          ]
+        },
+        {
+          "description": "`{ \"width\": 1440, \"height\": 900 }`",
+          "type": "object",
+          "properties": {
+            "height": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "width": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "width",
+            "height"
+          ]
+        }
+      ]
+    },
+    "ViewportPreset": {
+      "description": "Named viewport preset (docs/ir-project.md §2): desktop 1440x900,\nlaptop 1280x800, tablet 834x1112, mobile 390x844. Unknown presets are\nparse errors, so the validator's preset list check is redundant with\nthis enum.",
+      "type": "string",
+      "enum": [
+        "desktop",
+        "laptop",
+        "tablet",
+        "mobile"
+      ]
+    }
+  }
+}

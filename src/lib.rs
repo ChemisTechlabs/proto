@@ -1,18 +1,31 @@
 //! Proto IR — typed structs for the intermediate representation.
 //!
-//! Both formats deserialize into the same structs: RON (human-facing,
-//! `.ron` files) and JSON (storage/wire form, the SurrealDB twin). Every whole
-//! document opens with its root kind tag, so [`Document`] resolves the kind
-//! from the file alone.
+//! JSON is the only format (docs/ir.md Formats): documents, fixtures, the
+//! storage/wire form in SurrealDB, and the generated schema are all JSON.
+//! Every whole document opens with its root kind tag — an optional
+//! `$schema` editor/validator hint may sit next to it at the file root —
+//! so [`Document`] resolves the kind from the file alone
+//! (`{"Frame": {...}}`, serde externally tagged).
+//!
+//! Every IR struct derives [`schemars::JsonSchema`]; [`schema::ir_schema_json`]
+//! generates the single combined schema (one `$defs` entry per struct, so
+//! each struct stays independently addressable) that `proto schema` exports to
+//! `schemas/ir.schema.json`.
 //!
 //! Reference: docs/ir.md and the per-topic pages under docs/.
 
 pub mod component;
 pub mod document;
+pub mod loader;
 pub mod node;
 pub mod primitives;
+pub mod prop_schema;
+pub mod schema;
+pub mod style;
+pub mod theme;
 pub mod validate;
 pub mod values;
+pub mod version;
 
 pub use component::{Component, ComponentRegistry, Variation};
 pub use document::{
@@ -20,49 +33,30 @@ pub use document::{
     FrameData, FrameState, GridConfig, ParentRef, Placement, Preview, PreviewFrame,
     PreviewViewport, Project, ProjectDefaults, ProjectMeta, StateVar, ThemeRef, TokenSection,
 };
+pub use loader::{LoadError, load_project};
 pub use node::{A11y, Node, NodePatch, NodeType, Repeat, SelectItem, SelectOptions, StateLayer};
-pub use validate::{IrError, ProjectComponents, validate, validate_in};
-pub use values::{EventRef, FnRef, IrValue, Position, SchemaVersion, StateRef, TokenRef, Viewport};
-
-/// RON options matching the file-format conventions:
-///
-/// - `IMPLICIT_SOME`: optional fields take bare values (`title: "Main"`),
-///   never `Some("Main")`;
-/// - `UNWRAP_VARIANT_NEWTYPES`: the root kind tag is single parens
-///   (`Project(schema_version: ...)`), not double.
-pub fn ron_options() -> ron::options::Options {
-    use ron::extensions::Extensions;
-    ron::options::Options::default()
-        .with_default_extension(Extensions::IMPLICIT_SOME)
-        .with_default_extension(Extensions::UNWRAP_VARIANT_NEWTYPES)
-}
-
-/// Parse any RON value (document or nested struct) with the project options.
-pub fn ron_parse<T: serde::de::DeserializeOwned>(
-    source: &str,
-) -> Result<T, ron::error::SpannedError> {
-    ron_options().from_str(source)
-}
+pub use primitives::{PrimitiveProps, Props};
+pub use style::Style;
+pub use theme::{Theme, ThemeSet, TokenError, TokenGroup, TokenLeaf};
+pub use validate::{
+    CURRENT_SCHEMA_VERSION, IrError, IrErrorKind, ProjectComponents, Severity, SourceId,
+    ValidationContext, Workspace, validate, validate_in, validate_workspace,
+};
+pub use values::{
+    EventRef, FnRef, IrValue, Position, Prop, RefScope, SchemaVersion, StateRef, TokenRef,
+    Viewport, ViewportPreset, classify_ref,
+};
+pub use version::VersionedIr;
 
 impl Document {
-    /// Parse a RON document (root kind tag resolves the variant).
-    pub fn from_ron(source: &str) -> Result<Self, ron::error::SpannedError> {
-        ron_parse(source)
-    }
-
-    /// Parse a JSON document (externally tagged: `{"Project": {...}}`).
+    /// Parse a JSON document (root kind tag resolves the variant; an
+    /// optional root `$schema` hint is accepted and dropped — it is
+    /// tooling-only, not model state).
     pub fn from_json(source: &str) -> Result<Self, serde_json::Error> {
         serde_json::from_str(source)
     }
 
-    /// Serialize to the RON form (project options: bare `Some`, single parens).
-    pub fn to_ron(&self) -> String {
-        ron_options()
-            .to_string(self)
-            .expect("RON serialization is infallible for these structs")
-    }
-
-    /// Serialize to the JSON storage twin.
+    /// Serialize to the JSON form.
     ///
     /// Caveat: a non-finite `IrValue::Float` (NaN, ±∞) serializes to `null` —
     /// JSON has no non-finite numbers — making the round-trip silently
@@ -71,12 +65,31 @@ impl Document {
         serde_json::to_string(self).expect("JSON serialization is infallible for these structs")
     }
 
-    /// Serialize to pretty JSON (storage twin, human-readable).
+    /// Serialize to pretty JSON (human-readable).
     pub fn to_json_pretty(&self) -> String {
         serde_json::to_string_pretty(self)
             .expect("JSON serialization is infallible for these structs")
     }
 }
+
+/// The single fixture manifest (Wave 3D2 B13): every example IR document as
+/// `(path, expected root kind)`, relative to `examples/`. Explicit, no
+/// globbing — `examples/component_catalog_html/index.html` and other non-IR files
+/// are not documents. Every test site that enumerates example files draws
+/// from this list.
+#[cfg(test)]
+pub(crate) const EXAMPLE_DOCUMENTS: &[(&str, &str)] = &[
+    ("hello_tabs_proto/project.json", "Project"),
+    ("hello_tabs_proto/hello.board.json", "Board"),
+    ("hello_tabs_proto/list.board.json", "Board"),
+    ("hello_tabs_proto/hello.frame.json", "Frame"),
+    ("hello_tabs_proto/list.frame.json", "Frame"),
+    ("hello_tabs_proto/brand.theme.json", "Theme"),
+    ("component_catalog_proto/project.json", "Project"),
+    ("component_catalog_proto/catalog.board.json", "Board"),
+    ("component_catalog_proto/catalog.frame.json", "Frame"),
+    ("component_catalog_proto/catalog.theme.json", "Theme"),
+];
 
 #[cfg(test)]
 mod tests {
@@ -87,88 +100,72 @@ mod tests {
             .unwrap()
     }
 
-    /// Every example file, RON and JSON, must parse and report its kind.
+    /// Every example file must parse and report its kind.
     #[test]
     fn all_examples_resolve_their_kind_from_the_tag() {
-        let cases: [(&str, &str); 9] = [
-            ("full-project/project.ron", "Project"),
-            ("full-project/boards/main.ron", "Board"),
-            ("full-project/design_system.ron", "DesignSystem"),
-            ("full-project/frames/login.ron", "Frame"),
-            ("full-project/frames/settings.ron", "Frame"),
-            ("full-project/frames/signup.ron", "Frame"),
-            (
-                "full-project/components/custom_button.ron",
-                "ComponentRegistry",
-            ),
-            (
-                "full-project/components/radio_option.ron",
-                "ComponentRegistry",
-            ),
-            ("component-catalog-ir/catalog.ron", "Frame"),
-        ];
-        for (path, kind) in cases {
-            let doc = Document::from_ron(&example(path)).unwrap_or_else(|e| panic!("{path}: {e}"));
-            assert_eq!(doc.kind(), kind, "{path}");
+        for (path, kind) in EXAMPLE_DOCUMENTS {
+            let doc = Document::from_json(&example(path)).unwrap_or_else(|e| panic!("{path}: {e}"));
+            assert_eq!(doc.kind(), *kind, "{path}");
         }
 
-        // And the JSON storage twin.
-        let doc = Document::from_json(&example("component-catalog-ir/catalog.json")).unwrap();
+        let doc = Document::from_json(&example("component_catalog_proto/catalog.frame.json")).unwrap();
         assert_eq!(doc.kind(), "Frame");
         assert_eq!(doc.id(), Some("catalog"));
     }
 
-    /// RON round-trip: parse -> serialize -> parse -> equal document.
+    /// JSON round-trip: parse -> serialize -> parse -> equal document.
+    ///
+    /// Finite values only: a non-finite `IrValue::Float` serializes to `null`
+    /// (JSON has no non-finite numbers) and validation rejects such values as
+    /// data bugs, so they are outside the lossless round-trip contract.
     #[test]
-    fn ron_round_trip_is_lossless() {
-        let paths = [
-            "full-project/project.ron",
-            "full-project/boards/main.ron",
-            "full-project/design_system.ron",
-            "full-project/frames/login.ron",
-            "full-project/frames/settings.ron",
-            "full-project/frames/signup.ron",
-            "full-project/components/custom_button.ron",
-            "full-project/components/radio_option.ron",
-            "component-catalog-ir/catalog.ron",
-        ];
-        for path in paths {
+    fn json_round_trip_is_lossless_for_finite_values() {
+        for (path, _) in EXAMPLE_DOCUMENTS {
             let first =
-                Document::from_ron(&example(path)).unwrap_or_else(|e| panic!("{path}: {e}"));
-            let ron_str = first.to_ron();
-            let second = Document::from_ron(&ron_str)
-                .unwrap_or_else(|e| panic!("{path} round-trip: {e}\n---\n{ron_str}"));
+                Document::from_json(&example(path)).unwrap_or_else(|e| panic!("{path}: {e}"));
+            let json_str = first.to_json();
+            let second = Document::from_json(&json_str)
+                .unwrap_or_else(|e| panic!("{path} round-trip: {e}\n---\n{json_str}"));
             assert_eq!(first, second, "{path} changed across round-trip");
         }
     }
 
-    /// JSON round-trip: parse -> serialize -> parse -> equal document.
+    /// The root kind tag is externally tagged, matching the convention.
     #[test]
-    fn json_round_trip_is_lossless() {
-        let json = example("component-catalog-ir/catalog.json");
-        let first = Document::from_json(&json).unwrap();
-        let second = Document::from_json(&first.to_json()).unwrap();
-        assert_eq!(first, second);
-    }
-
-    /// The RON source and its JSON twin carry the same typed document, and
-    /// the pretty JSON form parses back to it (exercises `to_json_pretty`).
-    #[test]
-    fn catalog_ron_and_json_twin_are_the_same_document() {
-        let ron_doc = Document::from_ron(&example("component-catalog-ir/catalog.ron")).unwrap();
-        let json_doc = Document::from_json(&example("component-catalog-ir/catalog.json")).unwrap();
-        assert_eq!(ron_doc, json_doc);
-        assert_eq!(
-            Document::from_json(&ron_doc.to_json_pretty()).unwrap(),
-            ron_doc
-        );
-    }
-
-    /// The JSON twin is externally tagged, matching the convention.
-    #[test]
-    fn json_twin_is_externally_tagged() {
-        let doc = Document::from_ron(&example("full-project/project.ron")).unwrap();
+    fn documents_are_externally_tagged() {
+        let doc = Document::from_json(&example("hello_tabs_proto/project.json")).unwrap();
         let json = doc.to_json();
         assert!(json.starts_with(r#"{"Project":"#), "got: {json}");
+    }
+
+    /// Every example fixture validates against the combined JSON Schema.
+    #[test]
+    fn all_examples_validate_against_the_combined_schema() {
+        let schema_value: serde_json::Value =
+            serde_json::from_str(&schema::ir_schema_json()).unwrap();
+        let validator = jsonschema::validator_for(&schema_value).unwrap();
+        for (path, _) in EXAMPLE_DOCUMENTS {
+            let instance: serde_json::Value =
+                serde_json::from_str(&example(path)).unwrap_or_else(|e| panic!("{path}: {e}"));
+            validator
+                .validate(&instance)
+                .unwrap_or_else(|e| panic!("{path} violates the IR schema: {e}"));
+        }
+    }
+
+    /// The committed `schemas/ir.schema.json` is exactly the generated schema
+    /// (single combined schema, centrally maintained).
+    #[test]
+    fn committed_schema_matches_the_generated_one() {
+        let committed = std::fs::read_to_string(format!(
+            "{}/schemas/ir.schema.json",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&committed).unwrap(),
+            serde_json::from_str::<serde_json::Value>(&schema::ir_schema_json()).unwrap(),
+            "schemas/ir.schema.json is stale; regenerate with `proto schema schemas/ir.schema.json`"
+        );
     }
 }

@@ -1,0 +1,20 @@
+{
+  "$schema": "../../schemas/ir.schema.json",
+  "Project": {
+    "schema_version": "1.0.0",
+    "meta": {
+      "id": "hello-tabs",
+      "name": "Hello Tabs",
+      "author": "gui",
+      "created": "2026-12-18",
+      "updated": "2026-12-18"
+    },
+    "defaults": {
+      "theme": "brand",
+      "mode": "light"
+    },
+    "boards": ["hello.board.json", "list.board.json"],
+    "frames": ["hello.frame.json", "list.frame.json"],
+    "themes": ["brand.theme.json"]
+  }
+}

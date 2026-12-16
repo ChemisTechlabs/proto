@@ -1,0 +1,40 @@
+{
+  "$schema": "../../schemas/ir.schema.json",
+  "Board": {
+    "meta": {
+      "id": "list",
+      "title": "List"
+    },
+    "parent": {
+      "project": "hello-tabs"
+    },
+    "layout": "absolute",
+    "background": "$color.canvas",
+    "grid": {
+      "size": 8,
+      "visible": true
+    },
+    "frames": [
+      {
+        "id": "list-mobile",
+        "frame": "list.frame.json",
+        "position": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      {
+        "id": "list-watch",
+        "frame": "list.frame.json",
+        "position": {
+          "x": 450,
+          "y": 0
+        },
+        "viewport": {
+          "width": 396,
+          "height": 484
+        }
+      }
+    ]
+  }
+}

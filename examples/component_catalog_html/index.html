@@ -1,0 +1,945 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Component Catalog — Pure HTML/CSS</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+
+<div class="app">
+
+  <!-- ======================= Sidebar ======================= -->
+  <aside class="sidebar">
+    <div class="brand">Component Catalog</div>
+    <nav class="nav">
+      <div class="nav-section">Layouts</div>
+      <a href="#layouts">Layout patterns</a>
+      <div class="nav-section">Content</div>
+      <a href="#typography">Typography</a>
+      <a href="#lists">Lists</a>
+      <a href="#tables">Tables</a>
+      <div class="nav-section">Components</div>
+      <a href="#buttons">Buttons</a>
+      <a href="#badges">Badges</a>
+      <a href="#forms">Forms</a>
+      <a href="#cards">Cards</a>
+      <a href="#alerts">Alerts</a>
+      <a href="#misc">Progress, avatars &amp; more</a>
+      <a href="#navigation">Breadcrumbs, pagination, tabs</a>
+    </nav>
+  </aside>
+
+  <!-- ======================= Main ======================= -->
+  <div class="main">
+
+    <header class="topbar">
+      <span class="topbar-title">Pure HTML/CSS component catalog</span>
+      <span class="badge badge-info">No JavaScript · No animations · Follows system dark mode</span>
+    </header>
+
+    <main class="content">
+
+      <!-- ======================= Layouts ======================= -->
+      <section class="section" id="layouts">
+        <h2 class="section-title">Layout patterns</h2>
+        <p class="section-desc">Structural arrangements built with flexbox, grid and columns. Each demo is a labeled frame containing sample boxes.</p>
+
+        <div class="demo">
+          <div class="demo-label">Flex row (default, gap)</div>
+          <div class="demo-body">
+            <div class="lay">
+              <div class="box">One</div>
+              <div class="box alt">Two</div>
+              <div class="box warn">Three</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="demo">
+          <div class="demo-label">Flex column</div>
+          <div class="demo-body">
+            <div class="lay col">
+              <div class="box">Header</div>
+              <div class="box alt grow">Content</div>
+              <div class="box warn">Footer</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="demo">
+          <div class="demo-label">Flex wrap + grow</div>
+          <div class="demo-body">
+            <div class="lay wrap">
+              <div class="box">Alpha</div>
+              <div class="box alt">Beta</div>
+              <div class="box warn">Gamma</div>
+              <div class="box danger">Delta</div>
+              <div class="box">Epsilon</div>
+              <div class="box alt">Zeta</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="demo">
+          <div class="demo-label">Space between + centered</div>
+          <div class="demo-body stack">
+            <div class="lay between">
+              <div class="box plain">Left</div>
+              <div class="box plain">Center</div>
+              <div class="box plain">Right</div>
+            </div>
+            <div class="lay center">
+              <div class="box">Centered box</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="demo">
+          <div class="demo-label">Grid — 3 equal columns</div>
+          <div class="demo-body">
+            <div class="lay-grid">
+              <div class="box">1</div>
+              <div class="box alt">2</div>
+              <div class="box warn">3</div>
+              <div class="box danger">4</div>
+              <div class="box">5</div>
+              <div class="box alt">6</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="demo">
+          <div class="demo-label">Grid — template areas (app shell)</div>
+          <div class="demo-body">
+            <div class="lay-grid-areas">
+              <div class="box dark a-header">Header</div>
+              <div class="box plain a-nav">Nav</div>
+              <div class="box a-main">Main</div>
+              <div class="box plain a-aside">Aside</div>
+              <div class="box warn a-footer">Footer</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="demo">
+          <div class="demo-label">Grid — auto-fit responsive</div>
+          <div class="demo-body">
+            <div class="lay-autofit">
+              <div class="box">Item 1</div>
+              <div class="box alt">Item 2</div>
+              <div class="box warn">Item 3</div>
+              <div class="box danger">Item 4</div>
+              <div class="box">Item 5</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="demo">
+          <div class="demo-label">CSS multi-column (masonry-like)</div>
+          <div class="demo-body">
+            <div class="lay-columns">
+              <div class="box">Short</div>
+              <div class="box alt">A much taller column item with more text inside</div>
+              <div class="box warn">Mid</div>
+              <div class="box danger">Another taller item to show column flow</div>
+              <div class="box">Tiny</div>
+              <div class="box alt">Last one</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="demo">
+          <div class="demo-label">Holy grail (header / nav+main+aside / footer)</div>
+          <div class="demo-body">
+            <div class="lay-holy">
+              <div class="box dark holy-head">Header</div>
+              <div class="holy-mid">
+                <div class="box plain">Nav</div>
+                <div class="box">Main content</div>
+                <div class="box plain">Sidebar</div>
+              </div>
+              <div class="box warn holy-foot">Footer</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="demo">
+          <div class="demo-label">Sidebar layout (fixed aside + content)</div>
+          <div class="demo-body">
+            <div class="lay-sidebar">
+              <div class="box plain">Aside<br>200px</div>
+              <div class="box">Main content area</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="demo">
+          <div class="demo-label">Two-column split</div>
+          <div class="demo-body">
+            <div class="lay-split">
+              <div class="box">Column A</div>
+              <div class="box alt">Column B</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="demo">
+          <div class="demo-label">Inline blocks</div>
+          <div class="demo-body">
+            <div class="lay-inline">
+              <div class="box">Tag 1</div>
+              <div class="box alt">Tag 2</div>
+              <div class="box warn">Tag 3</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ======================= Typography ======================= -->
+      <section class="section" id="typography">
+        <h2 class="section-title">Typography</h2>
+        <p class="section-desc">Headings, paragraphs and inline text elements.</p>
+
+        <div class="demo">
+          <div class="demo-label">Headings</div>
+          <div class="demo-body">
+            <h1>Heading 1</h1>
+            <h2>Heading 2</h2>
+            <h3>Heading 3</h3>
+            <h4>Heading 4</h4>
+            <h5>Heading 5</h5>
+            <h6>Heading 6</h6>
+          </div>
+        </div>
+
+        <div class="demo">
+          <div class="demo-label">Paragraphs &amp; text helpers</div>
+          <div class="demo-body">
+            <p class="lead">A lead paragraph — slightly larger and muted, used for introductions.</p>
+            <p>Regular body text. Lorem ipsum dolor sit amet, consectetur adipiscing elit. Integer posuere erat a ante venenatis dapibus posuere velit aliquet.</p>
+            <p class="text-muted">Muted paragraph — secondary information.</p>
+            <p class="text-small">Small text — captions, footnotes.</p>
+            <p class="text-mono">Monospaced text — code references and identifiers.</p>
+            <p class="text-center">Centered text.</p>
+            <p class="text-right">Right-aligned text.</p>
+          </div>
+        </div>
+
+        <div class="demo">
+          <div class="demo-label">Inline elements</div>
+          <div class="demo-body">
+            <p>
+              <strong>Bold text</strong>,
+              <em>italic text</em>,
+              <u>underlined text</u>,
+              <s>strikethrough</s>,
+              <mark>highlighted text</mark>,
+              <small>small text</small>,
+              <del>deleted text</del>,
+              <ins>inserted text</ins>,
+              H<sub>2</sub>O and x<sup>2</sup>,
+              <code>inline code</code>,
+              <kbd>Ctrl</kbd> + <kbd>C</kbd>,
+              <samp>sample output</samp>,
+              <abbr title="HyperText Markup Language">HTML</abbr>,
+              and a <a href="#typography">link</a>.
+            </p>
+          </div>
+        </div>
+
+        <div class="demo">
+          <div class="demo-label">Blockquote</div>
+          <div class="demo-body">
+            <blockquote>
+              Design is not just what it looks like and feels like. Design is how it works.
+              <br><span class="text-small">— Steve Jobs</span>
+            </blockquote>
+          </div>
+        </div>
+
+        <div class="demo">
+          <div class="demo-label">Code block</div>
+          <div class="demo-body">
+<pre><code>fn render(catalog: &amp;Catalog) -&gt; String {
+    catalog.components.iter()
+        .map(|c| format!("&lt;{}&gt;", c.name))
+        .collect::&lt;Vec&lt;_&gt;&gt;()
+        .join("\n")
+}</code></pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- ======================= Buttons ======================= -->
+      <section class="section" id="buttons">
+        <h2 class="section-title">Buttons</h2>
+        <p class="section-desc">Variants, sizes, states. Anchor and button elements share the same classes.</p>
+
+        <div class="demo">
+          <div class="demo-label">Variants</div>
+          <div class="demo-body">
+            <div class="btn-row">
+              <button class="btn btn-primary">Primary</button>
+              <button class="btn btn-secondary">Secondary</button>
+              <button class="btn btn-ghost">Ghost</button>
+              <button class="btn btn-danger">Danger</button>
+              <button class="btn btn-success">Success</button>
+              <button class="btn">Default</button>
+              <a href="#buttons" class="btn btn-primary">Anchor button</a>
+            </div>
+          </div>
+        </div>
+
+        <div class="demo">
+          <div class="demo-label">Sizes</div>
+          <div class="demo-body">
+            <div class="btn-row">
+              <button class="btn btn-primary btn-sm">Small</button>
+              <button class="btn btn-primary">Medium</button>
+              <button class="btn btn-primary btn-lg">Large</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="demo">
+          <div class="demo-label">States</div>
+          <div class="demo-body">
+            <div class="btn-row">
+              <button class="btn btn-primary" disabled>Disabled</button>
+              <button class="btn btn-secondary disabled">Disabled class</button>
+              <button class="btn btn-block btn-primary mt">Full width</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ======================= Badges ======================= -->
+      <section class="section" id="badges">
+        <h2 class="section-title">Badges</h2>
+        <p class="section-desc">Status labels and tags.</p>
+
+        <div class="demo">
+          <div class="demo-label">Colors</div>
+          <div class="demo-body">
+            <div class="btn-row">
+              <span class="badge">Default</span>
+              <span class="badge badge-primary">Primary</span>
+              <span class="badge badge-success">Success</span>
+              <span class="badge badge-warning">Warning</span>
+              <span class="badge badge-danger">Danger</span>
+              <span class="badge badge-info">Info</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="demo">
+          <div class="demo-label">Dot badges</div>
+          <div class="demo-body">
+            <div class="btn-row">
+              <span class="badge badge-dot badge-success">Online</span>
+              <span class="badge badge-dot badge-warning">Away</span>
+              <span class="badge badge-dot badge-danger">Busy</span>
+              <span class="badge badge-dot badge-primary">Active</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ======================= Forms ======================= -->
+      <section class="section" id="forms">
+        <h2 class="section-title">Forms</h2>
+        <p class="section-desc">Inputs, labels, helper text, validation states and pure-CSS controls. All fictional.</p>
+
+        <div class="demo">
+          <div class="demo-label">Stacked form</div>
+          <div class="demo-body">
+            <form class="form" action="#" method="get">
+              <div class="field">
+                <label for="f-name">Full name <span class="req">*</span></label>
+                <input class="input" type="text" id="f-name" name="name" placeholder="e.g. Ada Lovelace">
+                <span class="help">As it should appear on official documents.</span>
+              </div>
+
+              <div class="form-grid">
+                <div class="field">
+                  <label for="f-email">Email</label>
+                  <input class="input" type="email" id="f-email" name="email" placeholder="name@company.com">
+                </div>
+                <div class="field">
+                  <label for="f-phone">Phone</label>
+                  <input class="input" type="tel" id="f-phone" name="phone" placeholder="+55 11 99999-0000">
+                </div>
+              </div>
+
+              <div class="form-grid">
+                <div class="field">
+                  <label for="f-pass">Password</label>
+                  <input class="input input-error" type="password" id="f-pass" name="password" value="hunter2">
+                  <span class="error-text">Password must be at least 12 characters.</span>
+                </div>
+                <div class="field">
+                  <label for="f-age">Age</label>
+                  <input class="input" type="number" id="f-age" name="age" min="18" max="120" placeholder="18">
+                </div>
+              </div>
+
+              <div class="field">
+                <label for="f-role">Role</label>
+                <select class="input" id="f-role" name="role">
+                  <option value="">Select a role…</option>
+                  <option>Designer</option>
+                  <option>Engineer</option>
+                  <option>Product Manager</option>
+                  <option>Data Analyst</option>
+                </select>
+              </div>
+
+              <div class="field">
+                <label for="f-bio">Bio</label>
+                <textarea class="input" id="f-bio" name="bio" placeholder="A short description…"></textarea>
+              </div>
+
+              <div class="field">
+                <label for="f-site">Website</label>
+                <input class="input" type="url" id="f-site" name="website" value="https://example.dev" readonly>
+                <span class="help">Read-only field.</span>
+              </div>
+
+              <div class="field">
+                <label for="f-start">Start date</label>
+                <input class="input" type="date" id="f-start" name="start" value="2025-01-15">
+              </div>
+
+              <div class="field">
+                <label for="f-volume">Notification volume</label>
+                <input type="range" id="f-volume" name="volume" min="0" max="100" value="60">
+                <span class="help">0 = silent, 100 = everything.</span>
+              </div>
+
+              <div class="field">
+                <label for="f-color">Accent color</label>
+                <input type="color" id="f-color" name="color" value="#2f6fed">
+              </div>
+
+              <div class="field">
+                <span class="file-label">
+                  <span class="file-btn">Choose file</span>
+                  <input type="file" id="f-cv" name="cv">
+                  <span class="file-name">No file chosen</span>
+                </span>
+              </div>
+
+              <fieldset class="fieldset">
+                <legend>Contact preferences</legend>
+                <label class="choice"><input type="checkbox" name="pref" value="email" checked> Email</label>
+                <label class="choice"><input type="checkbox" name="pref" value="sms"> SMS</label>
+                <label class="choice"><input type="checkbox" name="pref" value="news" checked> Newsletter</label>
+              </fieldset>
+
+              <fieldset class="fieldset">
+                <legend>Plan</legend>
+                <label class="choice"><input type="radio" name="plan" value="free" checked> Free</label>
+                <label class="choice"><input type="radio" name="plan" value="pro"> Pro</label>
+                <label class="choice"><input type="radio" name="plan" value="team"> Team</label>
+              </fieldset>
+
+              <div class="field">
+                <label class="choice">
+                  <span class="switch">
+                    <input type="checkbox" id="f-notif" name="notifications" checked>
+                    <span class="slider"></span>
+                  </span>
+                  Enable notifications
+                </label>
+                <label class="choice">
+                  <span class="switch">
+                    <input type="checkbox" name="darkmode">
+                    <span class="slider"></span>
+                  </span>
+                  Dark mode (off by default)
+                </label>
+              </div>
+
+              <div class="field">
+                <label class="choice"><input type="checkbox" name="terms" disabled> Disabled checkbox</label>
+                <label class="choice"><input type="checkbox" name="terms2" required> I accept the fictional terms of service</label>
+              </div>
+
+              <div class="btn-row">
+                <button type="submit" class="btn btn-primary">Submit</button>
+                <button type="reset" class="btn btn-secondary">Reset</button>
+                <button type="button" class="btn btn-ghost" disabled>Disabled</button>
+              </div>
+            </form>
+          </div>
+        </div>
+
+        <div class="demo">
+          <div class="demo-label">Inline form</div>
+          <div class="demo-body">
+            <form class="form-inline" action="#" method="get">
+              <div class="field">
+                <label for="i-q">Search</label>
+                <input class="input" type="search" id="i-q" name="q" placeholder="Search the catalog…">
+              </div>
+              <div class="field">
+                <label for="i-cat">Category</label>
+                <select class="input" id="i-cat" name="cat">
+                  <option>All</option>
+                  <option>Layouts</option>
+                  <option>Components</option>
+                </select>
+              </div>
+              <button type="submit" class="btn btn-primary">Search</button>
+            </form>
+          </div>
+        </div>
+      </section>
+
+      <!-- ======================= Lists ======================= -->
+      <section class="section" id="lists">
+        <h2 class="section-title">Lists</h2>
+        <p class="section-desc">Unordered, ordered, nested, inline, grouped and description lists with fictional data.</p>
+
+        <div class="demo">
+          <div class="demo-label">Unordered list</div>
+          <div class="demo-body">
+            <ul class="list">
+              <li>Design tokens</li>
+              <li>Component primitives</li>
+              <li>Exporters</li>
+            </ul>
+          </div>
+        </div>
+
+        <div class="demo">
+          <div class="demo-label">Ordered list</div>
+          <div class="demo-body">
+            <ol class="list">
+              <li>Sketch the layout</li>
+              <li>Define the tokens</li>
+              <li>Export to target framework</li>
+            </ol>
+          </div>
+        </div>
+
+        <div class="demo">
+          <div class="demo-label">Nested list</div>
+          <div class="demo-body">
+            <ul class="list">
+              <li>Frontend
+                <ul>
+                  <li>Canvas renderer</li>
+                  <li>IR parser</li>
+                  <li>
+                    Exporters
+                    <ol>
+                      <li>React</li>
+                      <li>SwiftUI</li>
+                      <li>Jetpack Compose</li>
+                    </ol>
+                  </li>
+                </ul>
+              </li>
+              <li>Backend
+                <ul>
+                  <li>SurrealDB sync</li>
+                  <li>Embedded scripts</li>
+                </ul>
+              </li>
+            </ul>
+          </div>
+        </div>
+
+        <div class="demo">
+          <div class="demo-label">Inline list</div>
+          <div class="demo-body">
+            <ul class="list-inline">
+              <li><a href="#lists">Changelog</a></li>
+              <li><a href="#lists">Roadmap</a></li>
+              <li><a href="#lists">Contributing</a></li>
+              <li><a href="#lists">License</a></li>
+            </ul>
+          </div>
+        </div>
+
+        <div class="demo">
+          <div class="demo-label">Unstyled list</div>
+          <div class="demo-body">
+            <ul class="list-unstyled">
+              <li>Zero-JavaScript components</li>
+              <li>Keyboard accessible by default</li>
+              <li>Themeable via CSS variables</li>
+            </ul>
+          </div>
+        </div>
+
+        <div class="demo">
+          <div class="demo-label">List group</div>
+          <div class="demo-body">
+            <ul class="list-group">
+              <li class="active"><span>Overview</span><span class="badge badge-primary">Current</span></li>
+              <li><span>Team members</span><span class="badge">12</span></li>
+              <li><span>Open orders</span><span class="badge badge-warning">7</span></li>
+              <li><span>Archive</span><span class="badge">1.2k</span></li>
+            </ul>
+          </div>
+        </div>
+
+        <div class="demo">
+          <div class="demo-label">Description list (vertical)</div>
+          <div class="demo-body">
+            <dl class="dl">
+              <dt>Project</dt>
+              <dd>proto — agentic design tool</dd>
+              <dt>Language</dt>
+              <dd>Rust with gpui-kit</dd>
+              <dt>Database</dt>
+              <dd>SurrealDB</dd>
+              <dt>Status</dt>
+              <dd>In development</dd>
+            </dl>
+          </div>
+        </div>
+
+        <div class="demo">
+          <div class="demo-label">Description list (horizontal)</div>
+          <div class="demo-body">
+            <dl class="dl-horizontal">
+              <dt>Version</dt><dd>0.4.2</dd>
+              <dt>Released</dt><dd>2025-02-10</dd>
+              <dt>Maintainer</dt><dd>ChemisTechlabs</dd>
+              <dt>License</dt><dd>MIT</dd>
+            </dl>
+          </div>
+        </div>
+      </section>
+
+      <!-- ======================= Tables ======================= -->
+      <section class="section" id="tables">
+        <h2 class="section-title">Tables</h2>
+        <p class="section-desc">Data tables with fictional records: team members, orders, invoices and products.</p>
+
+        <div class="demo">
+          <div class="demo-label">Basic table — team members</div>
+          <div class="demo-body">
+            <div class="table-wrap">
+              <table class="table">
+                <thead>
+                  <tr><th>Name</th><th>Role</th><th>Email</th><th>Status</th><th class="num">Projects</th></tr>
+                </thead>
+                <tbody>
+                  <tr><td>Ana Ribeiro</td><td>Product Designer</td><td>ana.ribeiro@ficticia.io</td><td><span class="badge badge-dot badge-success">Active</span></td><td class="num">8</td></tr>
+                  <tr><td>Bruno Carvalho</td><td>Frontend Engineer</td><td>bruno.carvalho@ficticia.io</td><td><span class="badge badge-dot badge-success">Active</span></td><td class="num">5</td></tr>
+                  <tr><td>Carla Mendes</td><td>Product Manager</td><td>carla.mendes@ficticia.io</td><td><span class="badge badge-dot badge-warning">Away</span></td><td class="num">11</td></tr>
+                  <tr><td>Diego Fuentes</td><td>Data Analyst</td><td>diego.fuentes@ficticia.io</td><td><span class="badge badge-dot badge-danger">Offline</span></td><td class="num">3</td></tr>
+                  <tr><td>Elaine Souza</td><td>QA Engineer</td><td>elaine.souza@ficticia.io</td><td><span class="badge badge-dot badge-success">Active</span></td><td class="num">6</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <div class="demo">
+          <div class="demo-label">Striped + hover — orders</div>
+          <div class="demo-body">
+            <div class="table-wrap">
+              <table class="table table-striped table-hover">
+                <thead>
+                  <tr><th>Order</th><th>Customer</th><th>Date</th><th class="num">Total</th><th>Status</th></tr>
+                </thead>
+                <tbody>
+                  <tr><td class="text-mono">#1042</td><td>Marina Duarte</td><td>2025-03-01</td><td class="num">R$ 1.290,00</td><td><span class="badge badge-success">Paid</span></td></tr>
+                  <tr><td class="text-mono">#1043</td><td>Otávio Lima</td><td>2025-03-02</td><td class="num">R$ 349,90</td><td><span class="badge badge-warning">Pending</span></td></tr>
+                  <tr><td class="text-mono">#1044</td><td>Patrícia Gomes</td><td>2025-03-03</td><td class="num">R$ 2.780,00</td><td><span class="badge badge-success">Paid</span></td></tr>
+                  <tr><td class="text-mono">#1045</td><td>Rafael Notas</td><td>2025-03-04</td><td class="num">R$ 89,00</td><td><span class="badge badge-danger">Cancelled</span></td></tr>
+                  <tr><td class="text-mono">#1046</td><td>Sofia Andrade</td><td>2025-03-05</td><td class="num">R$ 1.540,50</td><td><span class="badge badge-info">Shipped</span></td></tr>
+                  <tr><td class="text-mono">#1047</td><td>Tiago Martins</td><td>2025-03-06</td><td class="num">R$ 620,00</td><td><span class="badge badge-warning">Pending</span></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <div class="demo">
+          <div class="demo-label">Bordered compact — invoices</div>
+          <div class="demo-body">
+            <div class="table-wrap">
+              <table class="table table-bordered table-compact">
+                <thead>
+                  <tr><th>Invoice</th><th>Client</th><th>Issued</th><th>Due</th><th class="num">Amount</th><th>State</th></tr>
+                </thead>
+                <tbody>
+                  <tr><td class="text-mono">INV-2025-011</td><td>Loja Aurora Ltda</td><td>2025-01-10</td><td>2025-02-10</td><td class="num">R$ 4.200,00</td><td><span class="badge badge-success">Settled</span></td></tr>
+                  <tr><td class="text-mono">INV-2025-012</td><td>Studio Ponto</td><td>2025-01-18</td><td>2025-02-18</td><td class="num">R$ 980,00</td><td><span class="badge badge-warning">Overdue</span></td></tr>
+                  <tr><td class="text-mono">INV-2025-013</td><td>Consultoria Vega</td><td>2025-02-02</td><td>2025-03-04</td><td class="num">R$ 7.650,00</td><td><span class="badge badge-info">Sent</span></td></tr>
+                  <tr><td class="text-mono">INV-2025-014</td><td>Atelier Norte</td><td>2025-02-14</td><td>2025-03-16</td><td class="num">R$ 1.150,00</td><td><span class="badge badge-danger">Draft</span></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <div class="demo">
+          <div class="demo-label">Wide table in scroll wrapper — product catalog</div>
+          <div class="demo-body">
+            <div class="table-wrap">
+              <table class="table table-hover">
+                <thead>
+                  <tr>
+                    <th>SKU</th><th>Product</th><th>Category</th><th class="num">Price</th><th class="num">Stock</th><th class="num">Rating</th><th>Warehouse</th><th>Supplier</th><th>Status</th><th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr><td class="text-mono">SKU-8801</td><td>Wireless Mouse Pro</td><td>Peripherals</td><td class="num">R$ 199,90</td><td class="num">143</td><td class="num">4.7</td><td>São Paulo</td><td>TechSupply</td><td><span class="badge badge-success">In stock</span></td><td class="nowrap"><a href="#tables">Edit</a> · <a href="#tables">Remove</a></td></tr>
+                  <tr><td class="text-mono">SKU-8802</td><td>Mechanical Keyboard 75%</td><td>Peripherals</td><td class="num">R$ 459,00</td><td class="num">37</td><td class="num">4.9</td><td>Curitiba</td><td>KeyLab</td><td><span class="badge badge-success">In stock</span></td><td class="nowrap"><a href="#tables">Edit</a> · <a href="#tables">Remove</a></td></tr>
+                  <tr><td class="text-mono">SKU-8803</td><td>USB-C Hub 8-in-1</td><td>Accessories</td><td class="num">R$ 289,00</td><td class="num">0</td><td class="num">4.3</td><td>Recife</td><td>TechSupply</td><td><span class="badge badge-danger">Out of stock</span></td><td class="nowrap"><a href="#tables">Edit</a> · <a href="#tables">Remove</a></td></tr>
+                  <tr><td class="text-mono">SKU-8804</td><td>27" 4K Monitor</td><td>Displays</td><td class="num">R$ 1.899,00</td><td class="num">12</td><td class="num">4.8</td><td>São Paulo</td><td>ViewMax</td><td><span class="badge badge-warning">Low stock</span></td><td class="nowrap"><a href="#tables">Edit</a> · <a href="#tables">Remove</a></td></tr>
+                  <tr><td class="text-mono">SKU-8805</td><td>Noise-cancelling Headset</td><td>Audio</td><td class="num">R$ 899,00</td><td class="num">58</td><td class="num">4.6</td><td>Rio de Janeiro</td><td>SoundWave</td><td><span class="badge badge-success">In stock</span></td><td class="nowrap"><a href="#tables">Edit</a> · <a href="#tables">Remove</a></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ======================= Cards ======================= -->
+      <section class="section" id="cards">
+        <h2 class="section-title">Cards</h2>
+        <p class="section-desc">Content containers: simple, with media, with header/footer, and stat cards.</p>
+
+        <div class="demo">
+          <div class="demo-label">Card variants</div>
+          <div class="demo-body">
+            <div class="card-grid">
+              <div class="card">
+                <div class="card-media"></div>
+                <div class="card-body">
+                  <h3 class="card-title">Project Orion</h3>
+                  <p class="text-muted text-small">A fictional redesign of the onboarding flow, delivered in six weeks.</p>
+                </div>
+                <div class="card-footer">
+                  <button class="btn btn-secondary btn-sm">Details</button>
+                  <button class="btn btn-primary btn-sm">Open</button>
+                </div>
+              </div>
+
+              <div class="card">
+                <div class="card-header"><span>Weekly report</span><span class="badge badge-info">New</span></div>
+              <div class="card-body">
+                  <p class="text-small">Revenue grew 12% week over week, driven by the new checkout experiment.</p>
+                  <ul class="list text-small">
+                    <li>Signups: 1,842</li>
+                    <li>Churn: 1.9%</li>
+                    <li>NPS: 61</li>
+                  </ul>
+                </div>
+              </div>
+
+              <div class="card">
+                <div class="card-body" style="display:flex; gap:14px; align-items:center;">
+                  <span class="avatar avatar-lg c5">MR</span>
+                  <div>
+                    <h3 class="card-title">Mariana Rocha</h3>
+                    <p class="text-muted text-small">Staff Engineer · Platform team</p>
+                    <span class="badge badge-success">Available</span>
+                  </div>
+                </div>
+                <div class="card-footer">
+                  <button class="btn btn-ghost btn-sm">Message</button>
+                  <button class="btn btn-primary btn-sm">Profile</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="demo">
+          <div class="demo-label">Stat cards</div>
+          <div class="demo-body">
+            <div class="card-grid">
+              <div class="stat">
+                <div class="stat-label">Revenue</div>
+                <div class="stat-value">R$ 84.2k</div>
+                <div class="stat-delta up">▲ 12.4% vs last month</div>
+              </div>
+              <div class="stat">
+                <div class="stat-label">Active users</div>
+                <div class="stat-value">9,317</div>
+                <div class="stat-delta up">▲ 3.1% vs last month</div>
+              </div>
+              <div class="stat">
+                <div class="stat-label">Refund rate</div>
+                <div class="stat-value">2.8%</div>
+                <div class="stat-delta down">▼ 0.4% vs last month</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ======================= Alerts ======================= -->
+      <section class="section" id="alerts">
+        <h2 class="section-title">Alerts</h2>
+        <p class="section-desc">Contextual feedback messages.</p>
+
+        <div class="demo">
+          <div class="demo-label">Variants</div>
+          <div class="demo-body stack">
+            <div class="alert alert-info"><span class="alert-icon">i</span><div><span class="alert-title">Heads up</span><p>New version 0.4.2 of the catalog is available for review.</p></div></div>
+            <div class="alert alert-success"><span class="alert-icon">✓</span><div><span class="alert-title">Success</span><p>Profile updated successfully.</p></div></div>
+            <div class="alert alert-warning"><span class="alert-icon">!</span><div><span class="alert-title">Warning</span><p>Your trial ends in 3 days. Add a payment method to keep access.</p></div></div>
+            <div class="alert alert-danger"><span class="alert-icon">✕</span><div><span class="alert-title">Error</span><p>Could not save changes. The server returned a 500 error.</p></div></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ======================= Forms done; misc ======================= -->
+      <section class="section" id="misc">
+        <h2 class="section-title">Progress, avatars &amp; indicators</h2>
+        <p class="section-desc">Pure-CSS indicators and identity elements.</p>
+
+        <div class="demo">
+          <div class="demo-label">Progress bars</div>
+          <div class="demo-body stack">
+            <div class="progress"><div class="progress-bar" style="width: 72%;"></div></div>
+            <div class="progress"><div class="progress-bar success" style="width: 45%;"></div></div>
+            <div class="progress"><div class="progress-bar warning" style="width: 88%;"></div></div>
+            <div class="progress"><div class="progress-bar danger" style="width: 23%;"></div></div>
+          </div>
+        </div>
+
+        <div class="demo">
+          <div class="demo-label">Avatars</div>
+          <div class="demo-body">
+            <div class="btn-row">
+              <span class="avatar avatar-lg c2">AB</span>
+              <span class="avatar">CD</span>
+              <span class="avatar avatar-sm c3">EF</span>
+              <span class="avatar square c4">GH</span>
+              <span class="avatar c5">IJ</span>
+              <span class="avatar-stack">
+                <span class="avatar">KL</span>
+                <span class="avatar c2">MN</span>
+                <span class="avatar c3">OP</span>
+                <span class="avatar c4">+9</span>
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <div class="demo">
+          <div class="demo-label">Tooltip (hover)</div>
+          <div class="demo-body">
+            <p>Hover over this <span class="tooltip">underlined term<span class="tooltip-text">Extra information appears on hover</span></span> to see a pure-CSS tooltip.</p>
+          </div>
+        </div>
+
+        <div class="demo">
+          <div class="demo-label">Modal via :target</div>
+          <div class="demo-body">
+            <a href="#demo-modal" class="btn btn-primary">Open modal</a>
+            <div class="modal" id="demo-modal">
+              <div class="modal-box">
+                <div class="modal-head"><span>Confirm deletion</span><a href="#misc">✕</a></div>
+                <div class="modal-body">
+                  <p>Are you sure you want to delete the fictional project <strong>Orion</strong>? This action cannot be undone.</p>
+                </div>
+                <div class="modal-foot">
+                  <a href="#misc" class="btn btn-secondary">Cancel</a>
+                  <a href="#misc" class="btn btn-danger">Delete</a>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ======================= Navigation components ======================= -->
+      <section class="section" id="navigation">
+        <h2 class="section-title">Navigation components</h2>
+        <p class="section-desc">Breadcrumbs, pagination, accordion and tabs — all pure HTML/CSS.</p>
+
+        <div class="demo">
+          <div class="demo-label">Breadcrumbs</div>
+          <div class="demo-body">
+            <ul class="crumbs">
+              <li><a href="#navigation">Home</a></li>
+              <li><a href="#navigation">Catalog</a></li>
+              <li><a href="#navigation">Components</a></li>
+              <li class="current">Tables</li>
+            </ul>
+          </div>
+        </div>
+
+        <div class="demo">
+          <div class="demo-label">Pagination</div>
+          <div class="demo-body">
+            <ul class="pagination">
+              <li><span class="disabled">← Prev</span></li>
+              <li><span class="current">1</span></li>
+              <li><a href="#navigation">2</a></li>
+              <li><a href="#navigation">3</a></li>
+              <li><span>…</span></li>
+              <li><a href="#navigation">12</a></li>
+              <li><a href="#navigation">Next →</a></li>
+            </ul>
+          </div>
+        </div>
+
+        <div class="demo">
+          <div class="demo-label">Accordion (&lt;details&gt;)</div>
+          <div class="demo-body">
+            <div class="accordion">
+              <details open>
+                <summary>What is this catalog?</summary>
+                <div class="accordion-body">A single-page demo of layout patterns and UI components written in pure HTML and CSS, with no JavaScript and no animations.</div>
+              </details>
+              <details>
+                <summary>Can I use it in my project?</summary>
+                <div class="accordion-body">Yes. Copy the markup and the relevant CSS rules; everything is dependency-free.</div>
+              </details>
+              <details>
+                <summary>Why no JavaScript?</summary>
+                <div class="accordion-body">To demonstrate how far semantic HTML plus CSS can go on its own — tabs, modals and switches all work without a single script.</div>
+              </details>
+            </div>
+          </div>
+        </div>
+
+        <div class="demo">
+          <div class="demo-label">Tabs (radio inputs)</div>
+          <div class="demo-body">
+            <div class="tabs">
+              <input type="radio" name="demo-tabs" id="tab-1" checked>
+              <input type="radio" name="demo-tabs" id="tab-2">
+              <input type="radio" name="demo-tabs" id="tab-3">
+              <div class="tab-inputs">
+                <label for="tab-1">Specs</label>
+                <label for="tab-2">Usage</label>
+                <label for="tab-3">FAQ</label>
+              </div>
+              <div class="tab-panels">
+                <div class="tab-panel" id="panel-1"><p class="text-small text-muted">Stack: HTML5 + CSS3 (flexbox, grid, columns). Constraints: no JS, no animations, fictional data only.</p></div>
+                <div class="tab-panel" id="panel-2"><p class="text-small text-muted">Open <code>index.html</code> in any browser. Navigate with the sidebar anchors.</p></div>
+                <div class="tab-panel" id="panel-3"><p class="text-small text-muted">Q: Does it work offline? A: Yes, it is fully self-contained.</p></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+    </main>
+
+    <footer class="footer">
+      <span>Component Catalog — fictional data, pure HTML/CSS.</span>
+      <span><a href="#layouts">Back to top ↑</a></span>
+    </footer>
+
+  </div>
+</div>
+
+</body>
+</html>

@@ -8,10 +8,21 @@ Back to [ir.md](ir.md). Node envelope: [ir.md](ir.md). Primitive contracts:
 - **Data**: the frame envelope declares `data` — `( source: "mock", fixtures:
   "fixtures/users.json", schema: "schemas/user.json" )` in prototypes,
   `( source: "inline", value: [...] )` for data embedded in the document,
-  `source: "api"` + endpoint in production.
+  `source: "api"` + endpoint in production. The source contract is enforced at
+  validation (`check_frame_data`, `src/validate.rs`): `inline` requires
+  `value` and rejects `fixtures`/`endpoint`; `mock` requires `fixtures` and
+  rejects `value`/`endpoint`; `api` requires `endpoint` and rejects
+  `value`/`fixtures`; any other `source` string is rejected. Open question
+  (product decision): whether `schema` applies beyond `mock` — it is
+  documented with `mock` only and currently unenforced for the other sources.
 - **State**: the frame envelope declares typed initial state; bindings resolve
   against these paths. Flow: event → Rhai fn → mutates state → canvas repaints
-  nodes whose bindings point at the changed path.
+  nodes whose bindings point at the changed path. The declared kind vocabulary
+  is enforced as exactly `{string, number, bool}`, with the default value
+  matching the kind (`check_state_vars`, `src/validate.rs`). Open question
+  (product decision): whether `enum(...)`/`list<{...}>` type expressions —
+  valid in `props_schema` ([ir-components.md](ir-components.md)) — should also
+  be valid state kinds; they are currently rejected.
 - **Bindings** are pure references, no expressions: `bindings: { "value":
   "@form.email" }`. They are not scripts. One-way (state → UI), except the
   two-way cases (UI → state on the change event): `text_input.value`,
@@ -24,7 +35,7 @@ Back to [ir.md](ir.md). Node envelope: [ir.md](ir.md). Primitive contracts:
   content, and exporters need it to emit native lists (`LazyColumn`, `List`):
   `repeat: ( over: "@data.users", as: "row", key: "id" )`. When the inline data
   (`source: "inline"`) is the list itself, the root alias addresses it:
-  `over: "@data"` (see [../examples/full-project/frames/settings.ron](../examples/full-project/frames/settings.ron)).
+  `over: "@data"` (see [../examples/hello_tabs_proto/list.frame.json](../examples/hello_tabs_proto/list.frame.json)).
   Transforms (filter, sort, computed collections) are Rhai; the IR references
   the result by name.
 - **Select options** are the same idea at data level (option payloads, not
@@ -36,27 +47,96 @@ Back to [ir.md](ir.md). Node envelope: [ir.md](ir.md). Primitive contracts:
   prop ref works too (`visible: "@props.dot"` — the instance decides). No
   inline expressions.
 
+### @-ref scoping rules
+
+Every string-bearing position is classified by prefix into one namespace
+(`classify_ref` / `RefScope`, `src/values.rs`) and validated against one set of
+scope rules, innermost scope first (`scan_ref` and the scope checkers,
+`src/validate.rs`):
+
+| namespace    | spelling                       | meaning                                                                                                       |
+| ------------ | ------------------------------ | ------------------------------------------------------------------------------------------------------------- |
+| Token        | `$group.name`                  | theme token reference (two segments)                                                                          |
+| Fn           | `fn:name`                      | named Rhai function (visibility, validator props)                                                             |
+| PropsHole    | `@props.x`                     | component hole, filled by the instance                                                                        |
+| EventsHole   | `@events.x`                    | component hole, filled by the instance                                                                        |
+| DataRef      | `@data.<path>`                 | frame data reference; bare `@data` addresses the inline root and is valid when the frame declares data        |
+| OptionRef    | `@option.*`                    | select-option template reference                                                                              |
+| AliasOrState | `@<alias>.<field>` / `@<path>` | repeat/select-option alias ref when an enclosing alias matches the first segment, otherwise a frame state ref |
+
+Resolution order, innermost-first:
+
+1. **Repeat/select-option alias scope** — an alias scopes over the declaring
+   node ITSELF plus its subtree; `repeat.over`/`options.over` are evaluated in
+   the ENCLOSING scope.
+2. **`@option.*`** — only inside select option templates.
+3. **Component holes** `@props.x`/`@events.x` — only inside component bodies,
+   checked against the component's `props_schema` / `events` declarations.
+4. **Frame state vars** — any other `@<path>` must match a declared
+   `frame.state` path.
+5. **Frame data** — `@data.<path>` must match a declared data name (inline map
+   keys; bare `@data` addresses the inline root).
+
+An alias shadows a state var with the same first segment inside its scope.
+Registry component bodies and design-system variations carry no frame context:
+state and data refs there skip these checks and resolve at the using frame,
+like tokens.
+
+Prop-position ref roles: the holes are exactly `@props.x`/`@events.x`; any
+other `@`-ref in prop position is a runtime ref (`Prop::Ref`, `src/values.rs`)
+resolved per the rules above — repeat aliases (`@g.title`), state refs
+(`@form.email`), data refs (`@data.users`).
+
 ## 2. Events: named callbacks with per-primitive payload contracts
 
-The node only names the callback; the canvas dispatches with the declared payload
-to the Rhai host; validation checks the function signature at load. An
-`events` value is a bare Rhai fn name (`"save_form"`) or an `@events.x` hole in
-a component body that the instance fills — any other shape is a load error.
+The node only names the callback; the canvas dispatches with the declared
+payload to the Rhai host. Validation checks the event NAME against the
+per-primitive contract table below and, for component instances, against the
+declaring component's `events` declaration; the Rhai function-signature
+registry is NOT implemented yet — payload signatures are checked when the Rhai
+host lands. An `events` value is a bare Rhai fn name (`"save_form"`) or an
+`@events.x` hole in a component body that the instance fills — any other shape
+is a load error.
 
-| primitive | events (payload) |
-|---|---|
-| `button` | `on_press()` |
-| `text_input` | `on_change(text)`, `on_submit(text)` |
-| `slider` | `on_change(number)` |
-| `select` | `on_select(value)` |
-| `checkbox` / `switch` | `on_change(checked: bool)` |
-| `radio` | `on_change(value)` (the radio's own value) |
-| `overlay` | `on_dismiss()` |
+Two spellings, by design: event values are bare fn names (or `@events.x`
+holes), while visibility and validator refs carry the `fn:` prefix
+(`visible: "fn:has_error"`, `text_input.validator: "fn:validate_email"`). The
+prefix marks a function reference so it is never mistaken for a bare fn name
+or an `@path` state ref (`EventRef`/`FnRef`, `src/values.rs`; `src/node.rs`).
 
-Composites have no contracts of their own: a `Component` exposes its own
-event names in its schema, forwarded to composing primitives via `@events.x`
-(e.g. a `date_picker` component exposes `on_select(date)` — see
+| primitive             | events (payload)                           |
+| --------------------- | ------------------------------------------ |
+| `button`              | `on_press()`                               |
+| `text_input`          | `on_change(text)`, `on_submit(text)`       |
+| `slider`              | `on_change(number)`                        |
+| `select`              | `on_select(value)`                         |
+| `checkbox` / `switch` | `on_change(checked: bool)`                 |
+| `radio`               | `on_change(value)` (the radio's own value) |
+| `overlay`             | `on_dismiss()`                             |
+
+Composites have no contracts of their own: a `Component` exposes its own event
+names in its `events` field — a map event name → one-line payload description
+(`src/component.rs`). Every `@events.x` hole in a body must be declared there,
+and an instance's event keys must be within the declaring component's `events`
+— validation errors otherwise (`check_events_hole`, `check_instance_events`,
+`src/validate.rs`). The names are forwarded to composing primitives via
+`@events.x` (e.g. a `date_picker` component exposes `on_select(date)` — see
 [ir-components.md](ir-components.md)).
+
+Escape hatch: the structural primitives (`page`, `container`, `text`, `image`)
+have empty contract tables, but accept event keys when the node sets an
+explicit non-empty `a11y.role` — the hand-composed control
+(`check_event_contract`, `src/validate.rs`). Interactive primitives keep their
+contract tables unchanged; the hatch never widens them.
+
+### Action model (recorded decision)
+
+Behavior beyond events currently exists only as opaque Rhai fn names. The
+recorded decision is a small closed set of declarative intents — `navigate`,
+`set_state`, `submit` — alongside the Rhai escape hatch for everything else.
+IR fields for the intents will be implemented with the first exporter task;
+the decision is recorded now so the canvas and the exporters do not encode
+opposite assumptions.
 
 ## 3. Accessibility
 
@@ -67,7 +147,13 @@ with its label.
 
 ## 4. Assets
 
-The project keeps an asset registry (`id`, file, type). `image.src` references by
-id; crop/position/fit are props. Bitmaps and SVG both supported; assets imported
-locally. SVG is the only second format language in the project. Storage (binary
-in SurrealDB vs local files) is an open point (see [ir-lifecycle.md](ir-lifecycle.md)).
+Status: **planned / not-yet-implemented** — no asset-registry type exists in
+`src/` yet; the contract below is design intent, not enforced behavior. The
+project keeps an asset registry (`id`, file, type). `image.src` references by
+id; crop/position/fit are props. Bitmaps and SVG both supported; assets
+imported locally. SVG is the only second format language in the project.
+Storage (binary in SurrealDB vs local files) is an open point (see
+[ir-lifecycle.md](ir-lifecycle.md)). Fixtures already reference asset ids —
+`design_system.json` lists an `assets` array and `frames/settings.json` inline
+data uses `asset:`-prefixed ids — so the registry contract and the reference
+spelling need a product decision before implementation.

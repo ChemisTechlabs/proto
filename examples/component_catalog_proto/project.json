@@ -1,0 +1,20 @@
+{
+  "$schema": "../../schemas/ir.schema.json",
+  "Project": {
+    "schema_version": "1.0.0",
+    "meta": {
+      "id": "component-catalog",
+      "name": "Component Catalog",
+      "author": "gui",
+      "created": "2026-12-18",
+      "updated": "2026-12-18"
+    },
+    "defaults": {
+      "theme": "brand",
+      "mode": "light"
+    },
+    "boards": ["catalog.board.json"],
+    "frames": ["catalog.frame.json"],
+    "themes": ["catalog.theme.json"]
+  }
+}

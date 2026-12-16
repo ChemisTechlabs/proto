@@ -12,10 +12,10 @@ paint and zero child structure** — it styles exactly like a container, childre
 are free. This is SwiftUI's `Button` (any content, styles external), not HTML's
 native `button` (fighting `appearance: none`).
 
-| layer | primitives | content |
-|---|---|---|
-| structural | `container`, `text`, `image`, `overlay` | paint and layout only, zero behavior |
-| interactive | `button`, `text_input`, `select`, `checkbox`, `radio`, `switch`, `slider` | behavior contracts only |
+| layer       | primitives                                                                | content                              |
+| ----------- | ------------------------------------------------------------------------- | ------------------------------------ |
+| structural  | `container`, `text`, `image`, `overlay`                                   | paint and layout only, zero behavior |
+| interactive | `button`, `text_input`, `select`, `checkbox`, `radio`, `switch`, `slider` | behavior contracts only              |
 
 `page` completes the structural set as the conventional root alias of
 `container` (the envelope's `root` node, [ir.md](ir.md) §2) — accepted wherever
@@ -23,8 +23,12 @@ native `button` (fighting `appearance: none`).
 
 Consequences: any node that needs `on_press` is a `button` (no "clickable
 container" outside the primitive). Escape hatches both directions: a primitive
-never restricts customization, and a hand-composed control (container + event +
-explicit `a11y.role`) is always possible, degrading only at export.
+never restricts customization, and a hand-composed control is possible under
+the implemented rule — the structural primitives (`page`, `container`,
+`text`, `image`) accept event keys ONLY when the node sets an explicit
+non-empty `a11y.role`; without it they are validation errors
+(`check_event_contract` in `src/validate.rs`). Interactive primitives keep
+their per-type contract tables; the hatch never widens them.
 
 **Litmus test for the interactive layer:** behavior the live canvas cannot fake
 from containers/text/images/styles/Rhai — or whose loss would degrade exported
@@ -39,7 +43,8 @@ individually styleable. The same goes for autocomplete, steppers, time/color
 pickers.
 
 **Naming:** the file format uses snake_case strings (`type: "text_input"`);
-the Rust enum variants are PascalCase (`NodeType::TextInput`) via serde rename.
+the Rust enum variants are PascalCase (`NodeType::TextInput`), mapped manually
+(`as_str`/`try_from` in `src/node.rs` — not a serde rename).
 IR is data (snake_case, like every other enum value in the document:
 `layout: "column"`, `scroll: "none"`); the Rust API is code (PascalCase). Def
 names are user-defined snake_case (`radio_option`) — the string `type` field is
@@ -47,19 +52,19 @@ what makes dynamic registry resolution possible.
 
 **Canvas/target mapping:**
 
-| IR | GPUI core | gpui-kit |
-|---|---|---|
-| `container` | `div()` ("the all-in-one element") | — |
-| `text` | `SharedString`/`StyledText` (text.rs) | `TextView`, `Label` |
-| `image` | `img()` (`ImageSource`, `ObjectFit`) + `svg()` | re-exports `img`; `Icon` |
-| `overlay` | none (window-level) | `Dialog`/`Sheet`/`Notification` via `WindowExt` (`open_dialog`, `open_sheet`, `push_notification`), `Popover` |
-| `button` | — (`.on_click()` trait on div) | `button::Button` |
-| `text_input` | — (not in core) | `input::{Input, InputState}`; `Textarea`; `Editor` |
-| `select` | — | `select::{Select, SelectState}`; `Combobox` |
-| `checkbox` | — | `checkbox::Checkbox` |
-| `radio` | — | `radio::{Radio, RadioGroup}` (`group` prop ↔ `RadioGroup`) |
-| `switch` | — | `switch::Switch` |
-| `slider` | — | `slider::{Slider, SliderState}` |
+| IR           | GPUI core                                      | gpui-kit                                                                                                      |
+| ------------ | ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| `container`  | `div()` ("the all-in-one element")             | —                                                                                                             |
+| `text`       | `SharedString`/`StyledText` (text.rs)          | `TextView`, `Label`                                                                                           |
+| `image`      | `img()` (`ImageSource`, `ObjectFit`) + `svg()` | re-exports `img`; `Icon`                                                                                      |
+| `overlay`    | none (window-level)                            | `Dialog`/`Sheet`/`Notification` via `WindowExt` (`open_dialog`, `open_sheet`, `push_notification`), `Popover` |
+| `button`     | — (`.on_click()` trait on div)                 | `button::Button`                                                                                              |
+| `text_input` | — (not in core)                                | `input::{Input, InputState}`; `Textarea`; `Editor`                                                            |
+| `select`     | —                                              | `select::{Select, SelectState}`; `Combobox`                                                                   |
+| `checkbox`   | —                                              | `checkbox::Checkbox`                                                                                          |
+| `radio`      | —                                              | `radio::{Radio, RadioGroup}` (`group` prop ↔ `RadioGroup`)                                                    |
+| `switch`     | —                                              | `switch::Switch`                                                                                              |
+| `slider`     | —                                              | `slider::{Slider, SliderState}`                                                                               |
 
 The two-layer model mirrors the GPUI ecosystem itself: core = elements + traits,
 gpui-kit = widgets. `text_input` covers the `Input`/`Textarea` family via the
@@ -75,6 +80,14 @@ New primitives are added by bumping `schema_version` (major), never ad hoc.
 
 ## 2. Primitive reference
 
+In a document, a primitive node's `props` is the **tagged** prop struct of its
+type — `"props": {"button": {"label": "Save", "variant": "primary"}}` — where
+every prop of the table below is an optional property (the required column
+marks the exceptions, enforced at parse). Each per-primitive struct is its own
+`$defs` entry in the combined schema (`schemas/ir.schema.json`). A component
+instance instead keeps a plain props map validated against the component's
+`props_schema` ([ir-components.md](ir-components.md)).
+
 Two prop sets cut across the per-primitive tables below, and apply to every
 primitive of the stated layer:
 
@@ -83,7 +96,8 @@ primitive of the stated layer:
   `slider`, `text_input` or `image` has to declare its own size, and `style`
   holds no geometry ([ir-styles.md](ir-styles.md) §1).
 - **layout / scroll / spacing** — `layout`, `scroll`, `gap`, `padding`,
-  `margin`, `align`, `justify`, `columns`, `row_gap`, `col_gap`, `position` stay
+  `margin`, `align`, `justify`, `columns`, `row_gap`, `col_gap`, `position`,
+  `wrap` stay
   **box-only** (`container`, `overlay`, `button`, `checkbox`, `radio`, `switch`,
   and `page` as the `container` alias).
 - **initial control state** — `disabled` on the 7 interactive primitives and
@@ -92,9 +106,20 @@ primitive of the stated layer:
   ([ir-styles.md](ir-styles.md) §2).
 
 Value kinds are closed per prop (`deny_unknown_fields` + typed fields): a token
-ref is `$group.name`, `padding`/`margin` take one ref or 1–4, `gap`/`row_gap`/
-`col_gap` one ref, `width`/`height` a token ref or `( mode: fixed | fill | hug )`,
-`min/max_*` a token ref or a number.
+ref is `$group.name`; `gap`/`row_gap`/`col_gap`/`padding`/`margin` refs must be
+in the `$space.*` group (enforced at validation) — `padding`/`margin` take one
+ref or 1–4, `gap`/`row_gap`/`col_gap` one ref; `width`/`height` a token ref or
+`( mode: fixed | fill | hug )`, `min/max_*` a token ref or a number.
+
+The documented per-prop defaults are encoded in code as `<field>_or_default()`
+accessors generated on each props struct by the `props_struct!` macro
+(`src/primitives.rs`) — the single source for the renderer and exporters; an
+accessor returns `None` when the prop holds an unresolved hole or ref.
+
+Inside a component body, the holes are exactly `@props.x` / `@events.x`; any
+other `@`-ref in prop position is a runtime ref (repeat-alias/state/data)
+resolved per the scoping rules in [ir-data-events.md](ir-data-events.md) §1
+(`Prop` Value/Hole/Ref in `src/values.rs`).
 
 ### `container` — box, structural
 
@@ -103,43 +128,47 @@ One rectangle on the canvas. Layout and scroll are **props, never wrapper nodes*
 become props; exporters re-inject wrappers at codegen). Details:
 [ir-styles.md](ir-styles.md).
 
-| prop | required | type / valid values | description |
-|---|---|---|---|
-| `layout` | no (default `column`) | `row \| column \| grid \| stack` | flex/grid/in-flow overlay; target mapping in [ir-styles.md](ir-styles.md) |
-| `scroll` | no (default `none`) | `none \| vertical \| horizontal \| both` | canvas draws the scroll itself; scrollbar style in [ir-styles.md](ir-styles.md) |
-| `gap` | no | TokenRef `$space.*` | between children |
-| `padding` | no | TokenRef or 1–4 TokenRefs | inside the box |
-| `margin` | no | TokenRef or 1–4 TokenRefs | outer spacing; margin-box semantics, no collapsing/auto ([ir-styles.md](ir-styles.md) §1) |
-| `align` | no | `start \| center \| end \| stretch` | cross axis |
-| `justify` | no | `start \| center \| end \| between \| around` | main axis |
-| `width` / `height` | no | `( mode: "fixed", value ) \| ( mode: "fill" ) \| ( mode: "hug" )` | own sizing; same enum for parent and children |
-| `min/max_width/height` | no | TokenRef or number | constraints |
-| `position` | no | `( anchor, offset: (x, y) )` | only when parent `layout: "stack"`; default center |
-| grid props | if `layout: "grid"` | `columns: [track...]`, `row_gap`, `col_gap`; child `span: (col, row)` | track = `fixed` value \| `fill` \| `adaptive` (SwiftUI `GridItem` styles) |
+| prop                   | required                                            | type / valid values                                                                                                                                                     | description                                                                                                   |
+| ---------------------- | --------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| `layout`               | no (default `column`)                               | `row \| column \| grid \| stack`                                                                                                                                        | flex/grid/in-flow overlay; target mapping in [ir-styles.md](ir-styles.md)                                     |
+| `scroll`               | no (default `none`)                                 | `none \| vertical \| horizontal \| both`                                                                                                                                | canvas draws the scroll itself; scrollbar style in [ir-styles.md](ir-styles.md)                               |
+| `gap`                  | no                                                  | TokenRef `$space.*`                                                                                                                                                     | between children                                                                                              |
+| `padding`              | no                                                  | TokenRef `$space.*` or 1–4 `$space.*` refs                                                                                                                              | inside the box                                                                                                |
+| `margin`               | no                                                  | TokenRef `$space.*` or 1–4 `$space.*` refs                                                                                                                              | outer spacing; margin-box semantics, no collapsing/auto ([ir-styles.md](ir-styles.md) §1)                     |
+| `align`                | no                                                  | `start \| center \| end \| stretch`                                                                                                                                     | cross axis                                                                                                    |
+| `justify`              | no                                                  | `start \| center \| end \| between \| around`                                                                                                                           | main axis                                                                                                     |
+| `wrap`                 | no (default `false`)                                | bool                                                                                                                                                                    | wrap children onto multiple lines/columns; valid only on `row`/`column` layouts (enforced)                    |
+| `width` / `height`     | no                                                  | `{ "mode": "fixed", "value": n }` \| `{ "mode": "fill" }` \| `{ "mode": "hug" }`, or a `$size.*` ref                                                                    | own sizing; same enum for parent and children                                                                 |
+| `min/max_width/height` | no                                                  | TokenRef or number                                                                                                                                                      | constraints                                                                                                   |
+| `position`             | no                                                  | `{ "anchor"?: id, "offset"?: { "x": n, "y": n } }`                                                                                                                      | only inside a parent `layout: "stack"` (enforced); `anchor` optional — absent means the default center anchor |
+| grid props             | `columns` required when `layout: "grid"` (enforced) | `columns: [track...]`, `row_gap`, `col_gap`; child `span: (col, row)` **planned — not yet implemented** (no src support; product decision pending: implement vs remove) | track = `fixed` value \| `fill` \| `adaptive` (SwiftUI `GridItem` styles)                                     |
 
 Stacking order is **tree order** everywhere (GPUI paints later siblings above;
 Flutter `Stack` by index; SwiftUI by order). No `z_index`.
 
 ### `text` — leaf
 
-| prop | required | type | description |
-|---|---|---|---|
-| `content` | yes | string | literal, or a `@...` ref via bindings |
-| `size` | no | TokenRef `$text.*` | typography scale; full typography via `style.typography` |
+| prop      | required | type               | description                                              |
+| --------- | -------- | ------------------ | -------------------------------------------------------- |
+| `content` | yes      | string             | literal, or a `@...` ref via bindings                    |
+| `size`    | no       | TokenRef `$text.*` | typography scale; full typography via `style.typography` |
 
-```ron
-( id: "title", type: "text",
-  props: { "content": "Welcome back", "size": "$text.lg" },
-  style: { "color": "$color.on-surface" } )
+```json
+{
+  "id": "title",
+  "type": "text",
+  "props": { "text": { "content": "Welcome back", "size": "$text.lg" } },
+  "style": { "color": "$color.on-surface" }
+}
 ```
 
 ### `image` — leaf
 
-| prop | required | type | description |
-|---|---|---|---|
-| `src` | yes | asset id | project asset registry (see [ir-data-events.md](ir-data-events.md)); bitmap or SVG |
-| `fit` | no (default `fill`) | `fill \| cover \| contain \| none \| scale-down` | object-fit |
-| `crop` / `position` | no | rect / point | local import cropping |
+| prop                | required            | type                                             | description                                                                        |
+| ------------------- | ------------------- | ------------------------------------------------ | ---------------------------------------------------------------------------------- |
+| `src`               | yes                 | asset id                                         | project asset registry (see [ir-data-events.md](ir-data-events.md)); bitmap or SVG |
+| `fit`               | no (default `fill`) | `fill \| cover \| contain \| none \| scale-down` | object-fit                                                                         |
+| `crop` / `position` | no                  | rect / point                                     | local import cropping                                                              |
 
 ### `overlay` — box, escapes the flow
 
@@ -152,30 +181,33 @@ dismiss, modal input blocking, and native modal export (`.sheet()`, `showDialog`
 top-layer `<dialog>`). No toolkit composes modals from stack — all use a window
 layer (Flutter literally calls it `Overlay`; web: top layer).
 
-| prop | required | type | description |
-|---|---|---|---|
-| `anchor` | no | node id | popover-style anchoring to a trigger |
-| `dismissible` | no (default `true`) | bool | Esc / click-outside dismiss |
-| events | — | `on_dismiss()` | |
-| states | — | — | none (content inside carries its own states) |
+| prop          | required            | type           | description                                  |
+| ------------- | ------------------- | -------------- | -------------------------------------------- |
+| `anchor`      | no                  | node id        | popover-style anchoring to a trigger         |
+| `dismissible` | no (default `true`) | bool           | Esc / click-outside dismiss                  |
+| events        | —                   | `on_dismiss()` |                                              |
+| states        | —                   | —              | none (content inside carries its own states) |
 
 ### `button` — box + press contract
 
-| prop | required | type / valid values | description |
-|---|---|---|---|
-| `label` | no | string | convenience text (gpui-kit `Button::label`); children are free for custom composition |
-| `variant` | no | `primary \| secondary \| ghost` | typed prop, never a class; renderer maps to gpui-kit `.primary()` etc.; theme maps variant → tokens |
-| events | — | `on_press()` | |
-| states | — | `hover`, `pressed`, `focus`, `disabled` | |
-| a11y | label required | role `button` | |
+| prop      | required       | type / valid values                     | description                                                                                         |
+| --------- | -------------- | --------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| `label`   | no             | string                                  | convenience text (gpui-kit `Button::label`); children are free for custom composition               |
+| `variant` | no             | `primary \| secondary \| ghost`         | typed prop, never a class; renderer maps to gpui-kit `.primary()` etc.; theme maps variant → tokens |
+| events    | —              | `on_press()`                            |                                                                                                     |
+| states    | —              | `hover`, `pressed`, `focus`, `disabled` |                                                                                                     |
+| a11y      | label required | role `button`                           |                                                                                                     |
 
-```ron
-( id: "save", type: "button",
-  props: { "label": "Save", "variant": "primary" },
-  class: ["btn"],
-  events: { "on_press": "save_form" },
-  a11y: ( label: "Save", role: "button" ),
-  children: [] )
+```json
+{
+  "id": "save",
+  "type": "button",
+  "props": { "button": { "label": "Save", "variant": "primary" } },
+  "class": ["btn"],
+  "events": { "on_press": "save_form" },
+  "a11y": { "label": "Save", "role": "button" },
+  "children": []
+}
 ```
 
 ### `text_input` — leaf + text-engine contract
@@ -183,49 +215,49 @@ layer (Flutter literally calls it `Overlay`; web: top layer).
 The strongest primitive case: typing cannot be composed from containers (IME,
 cursor, selection, clipboard, mobile keyboard). Canvas embeds a real text element.
 
-| prop | required | type / valid values | description |
-|---|---|---|---|
-| `placeholder` | no | string literal | |
-| `input_type` | no (default `text`) | `text \| email \| password \| number \| search` | format validation + keyboard hint; `password` obscures |
-| `multiline` | no (default `false`) | bool | canvas maps to `Textarea`/`Editor` class element; exporters branch (SwiftUI `TextEditor`, web `textarea`) |
-| `validator` | no | `"fn:name"` | optional Rhai fn → bool; drives the `invalid` state (with `input_type` rules) |
-| bindings | — | `"value": "@form.x"` | **two-way** (UI → state on `on_change`) |
-| events | — | `on_change(text)`, `on_submit(text)` | |
-| states | — | `hover`, `focus`, `disabled`, `invalid` | |
-| a11y | label required | role `textbox` | |
+| prop          | required             | type / valid values                             | description                                                                                               |
+| ------------- | -------------------- | ----------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| `placeholder` | no                   | string literal                                  |                                                                                                           |
+| `input_type`  | no (default `text`)  | `text \| email \| password \| number \| search` | format validation + keyboard hint; `password` obscures                                                    |
+| `multiline`   | no (default `false`) | bool                                            | canvas maps to `Textarea`/`Editor` class element; exporters branch (SwiftUI `TextEditor`, web `textarea`) |
+| `validator`   | no                   | `"fn:name"`                                     | optional Rhai fn → bool; drives the `invalid` state (with `input_type` rules)                             |
+| bindings      | —                    | `"value": "@form.x"`                            | **two-way** (UI → state on `on_change`)                                                                   |
+| events        | —                    | `on_change(text)`, `on_submit(text)`            |                                                                                                           |
+| states        | —                    | `hover`, `focus`, `disabled`, `invalid`         |                                                                                                           |
+| a11y          | label required       | role `textbox`                                  |                                                                                                           |
 
 ### `select` — leaf + value-selection contract
 
-| prop | required | type | description |
-|---|---|---|---|
-| `placeholder` | no | string | |
-| bindings | — | `"value": "@form.x"` | two-way |
-| events | — | `on_select(value)` | |
-| states | — | `hover`, `pressed`, `focus`, `disabled`, `open` | |
-| a11y | label required | role `combobox`/`listbox` | |
+| prop          | required       | type                                            | description |
+| ------------- | -------------- | ----------------------------------------------- | ----------- |
+| `placeholder` | no             | string                                          |             |
+| bindings      | —              | `"value": "@form.x"`                            | two-way     |
+| events        | —              | `on_select(value)`                              |             |
+| states        | —              | `hover`, `pressed`, `focus`, `disabled`, `open` |             |
+| a11y          | label required | role `combobox`/`listbox`                       |             |
 
 **`options` field** (sibling of `props`, like `repeat`): the option list is
 **data, not nodes**. Three forms:
 
-```ron
+```json
 // 1. plain data ref — items are { label, value }
-options: "@data.plans"
+"options": "@data.plans"
 
 // 2. static inline items
-options: ( items: [
-    { value: "br", label: "Brazil" },
-    { value: "pt", label: "Portugal", disabled: true },
-] )
+"options": { "items": [
+    { "value": "br", "label": "Brazil" },
+    { "value": "pt", "label": "Portugal", "disabled": true }
+] }
 
 // 3. data-driven, with field mapping and optional custom item template
-options: (
-    over: "@data.countries",        // or items: [...] as in form 2
-    as: "c",
-    value: "@c.code",               // written into the two-way binding; type must match it
-    label: "@c.name",
-    disabled: "@c.disabled",       // optional
-    template: [ /* nodes, rendered per option */ ],
-)
+"options": {
+    "over": "@data.countries",   // or "items": [...] as in form 2
+    "as": "c",
+    "value": "@c.code",
+    "label": "@c.name",
+    "disabled": "@c.disabled",     // optional
+    "template": [ /* nodes, rendered per option */ ]
+}
 ```
 
 `template` is a node tree rendered per option (custom rows, e.g. flag icon +
@@ -234,47 +266,50 @@ label). Scope: the `as` variable (`@c`) plus `@option.value`, `@option.label`,
 nested `repeat` inside a template; refs only to the option scope or to global
 data; node ids inside the template get an automatic per-item suffix. Without
 `template`, the default row is a single `text` with the label. Validation at
-load: the `value` mapping's type must match the two-way `value` binding's
-declared type.
+load is best-effort (`check_select_option_types` in `src/validate.rs`): inline
+option items are checked against the bound declared state var's kind; the
+check skips silently when the state var is undeclared/unknown or the options
+are in mapped/ref form (runtime refs, not statically checkable).
 
 Example with flag icons:
-[../examples/full-project/frames/settings.ron](../examples/full-project/frames/settings.ron).
+[../examples/full-project/frames/settings.json](../examples/full-project/frames/settings.json).
 
 ### `checkbox` / `switch` — box + toggle contract
 
-| prop | required | type | description |
-|---|---|---|---|
-| `label` | no | string | convenience; visuals are free children |
-| bindings | — | `"checked": "@form.x"` | two-way (bool) |
-| events | — | `on_change(checked: bool)` | |
-| states | — | `hover`, `pressed`, `focus`, `disabled`, `checked`, `unchecked` | |
-| a11y | label required | role `checkbox` / `switch` | |
+| prop     | required       | type                                                            | description                            |
+| -------- | -------------- | --------------------------------------------------------------- | -------------------------------------- |
+| `label`  | no             | string                                                          | convenience; visuals are free children |
+| bindings | —              | `"checked": "@form.x"`                                          | two-way (bool)                         |
+| events   | —              | `on_change(checked: bool)`                                      |                                        |
+| states   | —              | `hover`, `pressed`, `focus`, `disabled`, `checked`, `unchecked` |                                        |
+| a11y     | label required | role `checkbox` / `switch`                                      |                                        |
 
 ### `radio` — box + group-exclusivity contract
 
-Same semantics as HTML `name` + `value`: all radios of a group bind the **same
-state path**; selecting writes the radio's own `value` into it; the runtime
+Same semantics as HTML `name` + `value`: all radios of a group that declare a
+two-way `value` binding must bind the **same state path** (enforced);
+selecting writes the radio's own `value` into it; the runtime
 unchecks the others; `checked` is derived per node (`bound == own value`).
 
-| prop | required | type | description |
-|---|---|---|---|
-| `group` | yes | string | exclusivity group (gpui-kit `RadioGroup`) |
-| `value` | yes | string | payload written into state when selected |
-| bindings | — | `"value": "@form.plan"` | two-way, shared across the group |
-| events | — | `on_change(value)` | the radio's own value |
-| states | — | `hover`, `pressed`, `focus`, `disabled`, `checked`, `unchecked` | |
-| a11y | label required | role `radio`; enclosing container gets `radiogroup` | |
+| prop     | required       | type                                                            | description                               |
+| -------- | -------------- | --------------------------------------------------------------- | ----------------------------------------- |
+| `group`  | yes            | string                                                          | exclusivity group (gpui-kit `RadioGroup`) |
+| `value`  | yes            | string                                                          | payload written into state when selected  |
+| bindings | —              | `"value": "@form.plan"`                                         | two-way, shared across the group          |
+| events   | —              | `on_change(value)`                                              | the radio's own value                     |
+| states   | —              | `hover`, `pressed`, `focus`, `disabled`, `checked`, `unchecked` |                                           |
+| a11y     | label required | role `radio`; enclosing container gets `radiogroup`             |                                           |
 
 Full component + usage example: [ir-components.md](ir-components.md) and
-[../examples/full-project/components/radio_option.ron](../examples/full-project/components/radio_option.ron) /
-[../examples/full-project/frames/signup.ron](../examples/full-project/frames/signup.ron).
+[../examples/full-project/components/radio_option.json](../examples/full-project/components/radio_option.json) /
+[../examples/full-project/frames/signup.json](../examples/full-project/frames/signup.json).
 
 ### `slider` — leaf + drag-quantization contract
 
-| prop | required | type | description |
-|---|---|---|---|
-| `min` / `max` / `step` | no (0 / 100 / 1) | number | |
-| bindings | — | `"value": "@form.x"` | two-way (number) |
-| events | — | `on_change(number)` | |
-| states | — | `hover`, `focus`, `disabled`, `dragging` | |
-| a11y | label required | role `slider` | |
+| prop                   | required         | type                                     | description      |
+| ---------------------- | ---------------- | ---------------------------------------- | ---------------- |
+| `min` / `max` / `step` | no (0 / 100 / 1) | number                                   |                  |
+| bindings               | —                | `"value": "@form.x"`                     | two-way (number) |
+| events                 | —                | `on_change(number)`                      |                  |
+| states                 | —                | `hover`, `focus`, `disabled`, `dragging` |                  |
+| a11y                   | label required   | role `slider`                            |                  |

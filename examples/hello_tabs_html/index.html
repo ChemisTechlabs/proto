@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>hello-tabs - HTML sketch</title>
+  <style>
+    :root {
+      --surface: #ffffff;
+      --surface-raised: #fafafa;
+      --canvas: #f0f0f2;
+      --on-surface: #1a1a1a;
+      --on-surface-muted: #71717a;
+      --primary: #4f46e5;
+      --divider: #e4e4e7;
+      --device-border: #d4d4d8;
+    }
+
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+
+    body {
+      font-family: Inter, -apple-system, "Segoe UI", Roboto, sans-serif;
+      background: #e9e9ed;
+      color: var(--on-surface);
+      padding: 40px 24px 64px;
+    }
+
+    .page { max-width: 1080px; margin: 0 auto; }
+
+    .page-header { margin-bottom: 32px; }
+    .page-header h1 { font-size: 24px; font-weight: 700; margin-bottom: 8px; }
+    .page-header p {
+      font-size: 14px;
+      line-height: 1.6;
+      color: var(--on-surface-muted);
+      max-width: 760px;
+    }
+
+    code {
+      font-family: ui-monospace, "SF Mono", Menlo, monospace;
+      font-size: 0.9em;
+      background: #dcdce1;
+      padding: 1px 6px;
+      border-radius: 4px;
+    }
+
+    .board { margin-bottom: 40px; }
+    .board-title { font-size: 16px; font-weight: 600; margin-bottom: 12px; }
+
+    .board-canvas {
+      background: var(--canvas);
+      border: 1px solid var(--divider);
+      border-radius: 12px;
+      padding: 32px;
+      display: flex;
+      gap: 60px;
+      align-items: flex-start;
+      flex-wrap: wrap;
+    }
+
+    .placement { display: flex; flex-direction: column; gap: 10px; }
+    .placement figcaption {
+      font-size: 12px;
+      color: var(--on-surface-muted);
+      font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    }
+
+    .device {
+      background: var(--surface);
+      border: 1px solid var(--device-border);
+      border-radius: 28px;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.08);
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+    .device.mobile { width: 390px; height: 844px; }
+    .device.watch { width: 396px; height: 484px; border-radius: 44px; }
+
+    .screen { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+
+    .content { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+    .content.center { align-items: center; justify-content: center; }
+
+    .hello-text { font-size: 28px; font-weight: 600; }
+    .device.watch .hello-text { font-size: 20px; }
+
+    .list { flex: 1; min-height: 0; overflow: hidden; display: flex; flex-direction: column; }
+    .list-item {
+      padding: 16px 20px;
+      font-size: 15px;
+      border-bottom: 1px solid var(--divider);
+    }
+    .device.watch .list-item { padding: 10px 16px; font-size: 13px; }
+
+    .tabbar {
+      display: flex;
+      flex-shrink: 0;
+      height: 56px;
+      background: var(--surface-raised);
+      border-top: 1px solid var(--divider);
+    }
+    .device.watch .tabbar { height: 44px; }
+
+    .tab {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      font-size: 12px;
+      color: var(--on-surface-muted);
+    }
+    .device.watch .tab { font-size: 10px; gap: 2px; }
+
+    .tab .dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+    .device.watch .tab .dot { width: 4px; height: 4px; }
+
+    .tab.active { color: var(--primary); font-weight: 600; }
+
+    .notes { font-size: 13px; line-height: 1.7; color: var(--on-surface-muted); }
+    .notes li { margin-left: 20px; margin-bottom: 4px; }
+    .notes code { font-size: 0.85em; }
+  </style>
+</head>
+<body>
+  <div class="page">
+
+    <header class="page-header">
+      <h1>hello-tabs - HTML sketch</h1>
+      <p>
+        Sketch of the planned IR example. Two boards, one per screen. Each board places the
+        same frame document twice: mobile (390x844, viewport preset) and Apple Watch
+        (396x484, explicit viewport - the IR has no watch preset). Both screens carry a
+        static bottom tab bar with one tab per screen, no actions. Pure HTML/CSS, no
+        JavaScript. Sample content in English, per repository rules.
+      </p>
+    </header>
+
+    <section class="board">
+      <h2 class="board-title">Board <code>hello</code> - screen: centered Hello world</h2>
+      <div class="board-canvas">
+
+        <figure class="placement">
+          <figcaption>hello-mobile | position (0, 0) | viewport preset mobile (390x844)</figcaption>
+          <div class="device mobile">
+            <div class="screen">
+              <div class="content center">
+                <p class="hello-text">Hello, world!</p>
+              </div>
+              <nav class="tabbar">
+                <div class="tab active"><span class="dot"></span>Hello</div>
+                <div class="tab"><span class="dot"></span>List</div>
+              </nav>
+            </div>
+          </div>
+        </figure>
+
+        <figure class="placement">
+          <figcaption>hello-watch | position (450, 0) | viewport explicit 396x484</figcaption>
+          <div class="device watch">
+            <div class="screen">
+              <div class="content center">
+                <p class="hello-text">Hello, world!</p>
+              </div>
+              <nav class="tabbar">
+                <div class="tab active"><span class="dot"></span>Hello</div>
+                <div class="tab"><span class="dot"></span>List</div>
+              </nav>
+            </div>
+          </div>
+        </figure>
+
+      </div>
+    </section>
+
+    <section class="board">
+      <h2 class="board-title">Board <code>list</code> - screen: simple text list</h2>
+      <div class="board-canvas">
+
+        <figure class="placement">
+          <figcaption>list-mobile | position (0, 0) | viewport preset mobile (390x844)</figcaption>
+          <div class="device mobile">
+            <div class="screen">
+              <div class="content">
+                <div class="list">
+                  <div class="list-item">First item</div>
+                  <div class="list-item">Second item</div>
+                  <div class="list-item">Third item</div>
+                  <div class="list-item">Fourth item</div>
+                  <div class="list-item">Fifth item</div>
+                  <div class="list-item">Sixth item</div>
+                  <div class="list-item">Seventh item</div>
+                  <div class="list-item">Eighth item</div>
+                </div>
+              </div>
+              <nav class="tabbar">
+                <div class="tab"><span class="dot"></span>Hello</div>
+                <div class="tab active"><span class="dot"></span>List</div>
+              </nav>
+            </div>
+          </div>
+        </figure>
+
+        <figure class="placement">
+          <figcaption>list-watch | position (450, 0) | viewport explicit 396x484</figcaption>
+          <div class="device watch">
+            <div class="screen">
+              <div class="content">
+                <div class="list">
+                  <div class="list-item">First item</div>
+                  <div class="list-item">Second item</div>
+                  <div class="list-item">Third item</div>
+                  <div class="list-item">Fourth item</div>
+                  <div class="list-item">Fifth item</div>
+                  <div class="list-item">Sixth item</div>
+                  <div class="list-item">Seventh item</div>
+                  <div class="list-item">Eighth item</div>
+                </div>
+              </div>
+              <nav class="tabbar">
+                <div class="tab"><span class="dot"></span>Hello</div>
+                <div class="tab active"><span class="dot"></span>List</div>
+              </nav>
+            </div>
+          </div>
+        </figure>
+
+      </div>
+    </section>
+
+    <section class="notes">
+      <ul>
+        <li>One frame document per screen; the watch placement overrides only the viewport (placement override, docs/ir-project.md section 2).</li>
+        <li>The IR viewport preset enum is closed (desktop, laptop, tablet, mobile), so the watch uses an explicit size.</li>
+        <li>The tab bar is static: plain containers with text, no events, no bindings, no navigation action.</li>
+        <li>Colors mirror the brand theme tokens of examples/full-project/themes/brand.json.</li>
+        <li>On the watch the same frame renders at 396x484; layout adapts through fill/hug sizing, not through a copy of the frame.</li>
+      </ul>
+    </section>
+
+  </div>
+</body>
+</html>

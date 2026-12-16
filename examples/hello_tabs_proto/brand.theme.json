@@ -1,0 +1,75 @@
+{
+  "$schema": "../../schemas/ir.schema.json",
+  "Theme": {
+    "name": "brand",
+    "mode": "light",
+    "description": "Base tokens for the hello-tabs example project. Light is the only mode.",
+    "groups": {
+      "color": {
+        "$type": "color",
+        "tokens": {
+          "surface": {
+            "$value": "#ffffff"
+          },
+          "surface-raised": {
+            "$value": "#fafafa"
+          },
+          "canvas": {
+            "$value": "#f0f0f2"
+          },
+          "on-surface": {
+            "$value": "#1a1a1a"
+          },
+          "on-surface-muted": {
+            "$value": "#71717a"
+          },
+          "primary": {
+            "$value": "#4f46e5"
+          },
+          "divider": {
+            "$value": "#e4e4e7"
+          }
+        }
+      },
+      "space": {
+        "$type": "dimension",
+        "tokens": {
+          "1": {
+            "$value": "4px"
+          },
+          "2": {
+            "$value": "8px"
+          },
+          "3": {
+            "$value": "12px"
+          },
+          "4": {
+            "$value": "16px"
+          }
+        }
+      },
+      "radius": {
+        "$type": "dimension",
+        "tokens": {
+          "full": {
+            "$value": "9999px"
+          }
+        }
+      },
+      "text": {
+        "$type": "dimension",
+        "tokens": {
+          "sm": {
+            "$value": "12px"
+          },
+          "md": {
+            "$value": "15px"
+          },
+          "xl": {
+            "$value": "28px"
+          }
+        }
+      }
+    }
+  }
+}

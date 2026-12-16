@@ -1,0 +1,27 @@
+{
+  "$schema": "../../schemas/ir.schema.json",
+  "Board": {
+    "meta": {
+      "id": "catalog",
+      "title": "Component Catalog"
+    },
+    "parent": {
+      "project": "component-catalog"
+    },
+    "layout": "absolute",
+    "grid": {
+      "size": 8,
+      "visible": true
+    },
+    "frames": [
+      {
+        "id": "catalog-desktop",
+        "frame": "catalog.frame.json",
+        "position": {
+          "x": 0,
+          "y": 0
+        }
+      }
+    ]
+  }
+}

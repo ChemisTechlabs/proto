@@ -1,21 +1,27 @@
 //! Whole documents: the root kind tag resolves the type from the file alone.
 //!
-//! Reference: docs/ir.md Formats (root kind tag), docs/ir-project.md §3/§5/§7
-//! (project, board, design system), docs/ir.md §2 (frame envelope).
+//! Reference: docs/ir.md Formats (root kind tag), docs/ir-project.md §3/§4/§5/§7
+//! (project, themes, board, design system), docs/ir.md §2 (frame envelope).
 
 use crate::component::{Component, ComponentRegistry, Variation};
 use crate::node::{Node, NodePatch, StateLayer};
+use crate::primitives::Props;
+use crate::style::Style;
+use crate::theme::Theme;
 use crate::values::{IrValue, Position, SchemaVersion, Viewport};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// Every whole document, in both formats: RON writes the struct name before
-/// the parentheses (`Project(...)`); JSON is the serde externally-tagged twin
-/// (`{"Project": {...}}`). `ron::from_str::<Document>` and
-/// `serde_json::from_str::<Document>` both resolve the kind from the tag.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Every whole document: JSON is the only format, serde externally tagged
+/// (`{"Project": {...}}`). The file root may also carry an optional
+/// `$schema` editor/validator hint next to the kind tag — a tooling
+/// convention, not model state: the manual `Deserialize` impl drops it
+/// before the tag resolves, and serialization never emits it.
+/// `serde_json::from_str::<Document>` resolves the kind from the tag alone.
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 pub enum Document {
-    /// Workspace entry point (`project.ron`): metadata and references only.
+    /// Workspace entry point (`project.json`): metadata and references only.
     Project(Project),
     /// Absolute canvas holding placements of frames.
     Board(Board),
@@ -24,6 +30,8 @@ pub enum Document {
     Frame(Box<Frame>),
     /// Design system page: palette, typography, component entries.
     DesignSystem(DesignSystem),
+    /// Typed theme document: one mode of a theme's tokens (DTCG subset).
+    Theme(Theme),
     /// A registry file: version + map id -> component.
     ComponentRegistry(ComponentRegistry),
 }
@@ -36,20 +44,72 @@ impl Document {
             Document::Board(_) => "Board",
             Document::Frame(_) => "Frame",
             Document::DesignSystem(_) => "DesignSystem",
+            Document::Theme(_) => "Theme",
             Document::ComponentRegistry(_) => "ComponentRegistry",
         }
     }
 
     /// Short id of the document, when the kind has a single one
-    /// (a registry holds many components, so it has none).
+    /// (a registry holds many components and a theme document is identified
+    /// by name + mode, so they have none).
     pub fn id(&self) -> Option<&str> {
         match self {
             Document::Project(p) => Some(&p.meta.id),
             Document::Board(b) => Some(&b.meta.id),
             Document::Frame(f) => Some(&f.id),
             Document::DesignSystem(ds) => Some(&ds.meta.id),
-            Document::ComponentRegistry(_) => None,
+            Document::Theme(_) | Document::ComponentRegistry(_) => None,
         }
+    }
+}
+
+/// Derived mirror of [`Document`] for the manual [`Deserialize`] impl: the
+/// root `$schema` hint is stripped before this externally tagged enum
+/// resolves the kind tag, so serde's derived single-key root check sees
+/// exactly the tag.
+#[derive(Deserialize)]
+enum TaggedDocument {
+    Project(Project),
+    Board(Board),
+    Frame(Box<Frame>),
+    DesignSystem(DesignSystem),
+    Theme(Theme),
+    ComponentRegistry(ComponentRegistry),
+}
+
+impl From<TaggedDocument> for Document {
+    fn from(tagged: TaggedDocument) -> Self {
+        match tagged {
+            TaggedDocument::Project(p) => Document::Project(p),
+            TaggedDocument::Board(b) => Document::Board(b),
+            TaggedDocument::Frame(f) => Document::Frame(f),
+            TaggedDocument::DesignSystem(ds) => Document::DesignSystem(ds),
+            TaggedDocument::Theme(t) => Document::Theme(t),
+            TaggedDocument::ComponentRegistry(r) => Document::ComponentRegistry(r),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Document {
+    /// The file root is an object holding the optional `$schema` tooling
+    /// hint next to exactly one root kind tag. The hint is dropped (it is
+    /// not model state); any other extra root key still fails the derived
+    /// single-key tag check.
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let mut root = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
+        if let Some(hint) = root.remove("$schema") {
+            if !hint.is_string() {
+                return Err(serde::de::Error::custom(
+                    "the root `$schema` hint must be a string",
+                ));
+            }
+        }
+        TaggedDocument::deserialize(serde_json::Value::Object(root))
+            .map(Document::from)
+            .map_err(serde::de::Error::custom)
     }
 }
 
@@ -57,28 +117,42 @@ impl Document {
 // Project
 // ---------------------------------------------------------------------------
 
-/// `project.ron`: the workspace entry point. References only — assets and
+/// `project.json`: the workspace entry point. References only — assets and
 /// boards are files on disk, nothing is embedded inline.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Project {
+    /// IR dialect version. Centralized here: required on the project root,
+    /// optional (inherited) on every other document.
     pub schema_version: SchemaVersion,
     pub meta: ProjectMeta,
     /// Theme/mode defaults for frames and placements that don't override.
     /// No viewport: size lives exclusively on the frame.
     pub defaults: ProjectDefaults,
     /// Explicit board list; order = menu order; missing file = load error.
+    /// The list is the board set: boards load exclusively from it.
     pub boards: Vec<String>,
-    /// Directory scanned at import for project components.
-    pub components_dir: String,
+    /// Explicit frame list (paths). Absent = the loader discovers frame
+    /// documents by scanning the project directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frames: Option<Vec<String>>,
+    /// Explicit theme list (paths). Absent = the loader discovers theme
+    /// documents by scanning the project directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub themes: Option<Vec<String>>,
+    /// Directory scanned at import for project components. Absent = no
+    /// project component registry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub components_dir: Option<String>,
     /// Path to the design system document.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub design_system: Option<String>,
-    /// Base dir for the asset registry.
-    pub assets_root: String,
+    /// Base dir for the asset registry. Absent = no assets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assets_root: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectMeta {
     /// Short, un-namespaced (`app`); the Surreal id `project:app` is derived.
@@ -89,7 +163,7 @@ pub struct ProjectMeta {
     pub updated: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectDefaults {
     /// Theme name (`themes/<theme>.json`).
@@ -105,10 +179,12 @@ pub struct ProjectDefaults {
 /// A board: absolute canvas (`layout: "absolute"`, the only value in v1).
 /// Frames are referenced through placements, never copied; frame documents
 /// carry no `parent` back-reference.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Board {
-    pub schema_version: SchemaVersion,
+    /// IR dialect version; absent = inherits the project's `schema_version`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_version: Option<SchemaVersion>,
     pub meta: BoardMeta,
     /// Typed parent reference.
     pub parent: ParentRef,
@@ -125,7 +201,7 @@ pub struct Board {
     pub frames: Vec<Placement>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BoardMeta {
     pub id: String,
@@ -134,13 +210,13 @@ pub struct BoardMeta {
 }
 
 /// Parent reference, typed by field: `parent: ( project: "app" )`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ParentRef {
     pub project: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GridConfig {
     pub size: u32,
@@ -149,7 +225,7 @@ pub struct GridConfig {
 
 /// One frame placement: re-render the SAME frame with orthogonal overrides
 /// (viewport x mode x state compose freely per placement).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Placement {
     pub id: String,
@@ -173,10 +249,12 @@ pub struct Placement {
 
 /// The frame document: envelope (metadata, theme, viewport, data, state,
 /// classes, frame-local components, frame states, breakpoints) + `root` node.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Frame {
-    pub schema_version: SchemaVersion,
+    /// IR dialect version; absent = inherits the project's `schema_version`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_version: Option<SchemaVersion>,
     /// Short, un-namespaced (`login`); Surreal id `frame:login` is derived.
     pub id: String,
     /// Editor label / layers tree.
@@ -209,7 +287,7 @@ pub struct Frame {
 }
 
 /// Theme reference: `theme: ( name: "brand", mode: "light" )`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ThemeRef {
     pub name: String,
@@ -218,7 +296,7 @@ pub struct ThemeRef {
 
 /// Frame data: `source` names the kind, the rest of the fields depend on it
 /// (`mock` + fixtures/schema, `inline` + value, `api` + endpoint).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FrameData {
     pub source: String,
@@ -235,7 +313,7 @@ pub struct FrameData {
 }
 
 /// One typed state variable: `path: ( type: "string", default: "" )`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StateVar {
     #[serde(rename = "type")]
@@ -244,17 +322,17 @@ pub struct StateVar {
 }
 
 /// A named paint bundle; a class entry may carry `states` too.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ClassDef {
-    pub style: BTreeMap<String, IrValue>,
+    pub style: Style,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub states: BTreeMap<String, StateLayer>,
 }
 
 /// A named frame state: state values plus id-keyed node patches.
 /// Not node interaction states — whole-document presentation scenarios.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FrameState {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -265,7 +343,7 @@ pub struct FrameState {
 
 /// A width range with id-keyed patches, applied by the canvas when the
 /// frame's effective viewport width is under `max`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Breakpoint {
     pub max: u32,
@@ -280,10 +358,12 @@ pub struct Breakpoint {
 /// The design system document: sections over the project's single theme.
 /// Each component entry = description column (inherited/overridden from the
 /// component) + live preview column.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DesignSystem {
-    pub schema_version: SchemaVersion,
+    /// IR dialect version; absent = inherits the project's `schema_version`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_version: Option<SchemaVersion>,
     pub meta: DsMeta,
     pub parent: ParentRef,
     /// The project's single theme; previews offer its modes.
@@ -301,7 +381,7 @@ pub struct DesignSystem {
     pub components: Vec<DsEntry>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DsMeta {
     pub id: String,
@@ -312,7 +392,7 @@ pub struct DsMeta {
 }
 
 /// A token-group section: `( theme: "brand", groups: ["color"] )`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TokenSection {
     pub theme: String,
@@ -321,7 +401,7 @@ pub struct TokenSection {
 
 /// One design system entry. `title`/`description`/`variations` override or
 /// extend what is inherited from the referenced component.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DsEntry {
     /// Component name from `components/` or a primitive name.
@@ -341,7 +421,7 @@ pub struct DsEntry {
 }
 
 /// Live preview config; per-entry layout (no global layout).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Preview {
     /// Modes the user can switch between; default = all modes of the theme.
@@ -355,50 +435,57 @@ pub struct Preview {
     pub frame: Option<PreviewFrame>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PreviewViewport {
     pub max_width: u32,
     pub max_height: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PreviewFrame {
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub props: BTreeMap<String, IrValue>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub style: BTreeMap<String, IrValue>,
+    #[serde(default, skip_serializing_if = "Props::is_empty")]
+    pub props: Props,
+    #[serde(default, skip_serializing_if = "Style::is_empty")]
+    pub style: Style,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::values::Viewport;
+    use crate::values::{Viewport, ViewportPreset};
 
     fn example(path: &str) -> String {
         std::fs::read_to_string(format!("{}/examples/{}", env!("CARGO_MANIFEST_DIR"), path))
             .unwrap()
     }
 
+    const PROJECT_JSON: &str = r##"{"Project":{"schema_version":"1.0.0","meta":{"id":"app","name":"App","author":"gui","created":"2025-12-14","updated":"2025-12-14"},"defaults":{"theme":"brand","mode":"light"},"boards":["boards/main.json"],"components_dir":"components","design_system":"design_system.json","assets_root":"assets"}}"##;
+    const BOARD_JSON: &str = r##"{"Board":{"schema_version":"1.0.0","meta":{"id":"main","title":"Main"},"parent":{"project":"app"},"layout":"absolute","background":"$color.canvas","grid":{"size":8,"visible":true},"frames":[{"id":"login-desktop","frame":"frames/login.json","position":{"x":0,"y":0}},{"id":"login-amoled-mobile","frame":"frames/login.json","position":{"x":1500,"y":0},"viewport":{"preset":"mobile"},"mode":"amoled"},{"id":"login-email-invalid","frame":"frames/login.json","position":{"x":0,"y":950},"state":"email-invalid"}]}}"##;
+    const LOGIN_JSON: &str = r##"{"Frame":{"schema_version":"1.0.0","id":"login","title":"Login","theme":{"name":"brand","mode":"light"},"viewport":{"preset":"desktop"},"state":{"form.email":{"type":"string","default":""},"form.email_error":{"type":"string","default":""}},"classes":{"btn":{"style":{"background":"$color.primary","color":"$color.on-primary","radius":"$radius.md"}},"screen":{"style":{"background":"$color.surface"}}},"states":{"email-invalid":{"state":{"form.email_error":"invalid"},"overrides":{"email":{"style":{"border-color":"$color.error"}}}}},"root":{"id":"root","type":"page","props":{"page":{"gap":"$space.2","layout":"column","padding":"$space.4","scroll":"none"}},"class":["screen"],"children":[{"id":"title","type":"text","props":{"text":{"content":"Welcome back","size":"$text.lg"}},"style":{"color":"$color.on-surface"}},{"id":"email","type":"text_input","props":{"text_input":{"input_type":"email","placeholder":"Email"}},"bindings":{"value":"@form.email"},"events":{"on_change":"on_email_change"},"a11y":{"label":"Email","role":"textbox"}},{"id":"submit","type":"custom_button","props":{"label":"Sign in","margin":"$space.4","variant":"primary"},"events":{"on_press":"submit_form"}}]}}}"##;
+    const SETTINGS_JSON: &str = r##"{"Frame":{"schema_version":"1.0.0","id":"settings","title":"Settings","theme":{"name":"brand","mode":"light"},"viewport":{"preset":"desktop"},"data":{"source":"inline","value":[{"code":"br","flag":"asset:flag-br","name":"Brazil"},{"code":"pt","flag":"asset:flag-pt","name":"Portugal"},{"code":"us","flag":"asset:flag-us","name":"United States"}]},"state":{"form.country":{"type":"string","default":"br"}},"root":{"id":"root","type":"page","props":{"page":{"gap":"$space.4","layout":"column","padding":"$space.4"}},"children":[{"id":"country","type":"select","props":{"select":{"placeholder":"Select country","width":{"mode":"fill"}}},"bindings":{"value":"@form.country"},"events":{"on_select":"on_country_select"},"options":{"over":"@data","as":"c","value":"@c.code","label":"@c.name","template":[{"id":"opt-row","type":"container","props":{"container":{"align":"center","gap":"$space.2","layout":"row","padding":"$space.2"}},"children":[{"id":"opt-flag","type":"image","props":{"image":{"fit":"cover","height":{"mode":"fixed","value":14},"src":"@c.flag","width":{"mode":"fixed","value":20}}}},{"id":"opt-label","type":"text","props":{"text":{"content":"@c.name"}},"style":{"typography":"$type.body"}}]}]},"a11y":{"label":"Country","role":"combobox"}}]}}}"##;
+    const SIGNUP_JSON: &str = r##"{"Frame":{"schema_version":"1.0.0","id":"signup","title":"Sign up","theme":{"name":"brand","mode":"light"},"viewport":{"preset":"desktop"},"state":{"form.plan":{"type":"string","default":"free"}},"root":{"id":"root","type":"page","props":{"page":{"gap":"$space.4","layout":"column","padding":"$space.4"}},"children":[{"id":"plan-group","type":"container","props":{"container":{"gap":"$space.1","layout":"column"}},"a11y":{"label":"Choose your plan","role":"radiogroup"},"children":[{"id":"plan-title","type":"text","props":{"text":{"content":"Choose your plan"}},"style":{"typography":"$type.heading-3"}},{"id":"plan-free","type":"radio_option","props":{"group":"plan","label":"Free","value":"free"},"bindings":{"value":"@form.plan"},"events":{"on_change":"on_plan_change"}},{"id":"plan-pro","type":"radio_option","props":{"group":"plan","label":"Pro","value":"pro"},"bindings":{"value":"@form.plan"},"events":{"on_change":"on_plan_change"}},{"id":"plan-team","type":"radio_option","props":{"group":"plan","label":"Team","value":"team"},"bindings":{"value":"@form.plan"},"events":{"on_change":"on_plan_change"}}]}]}}}"##;
+    const DS_JSON: &str = r##"{"DesignSystem":{"schema_version":"1.0.0","meta":{"id":"default","title":"Design System","description":"Core components of the App brand."},"parent":{"project":"app"},"theme":"brand","palette":{"theme":"brand","groups":["color"]},"typography":{"theme":"brand","groups":["type","font"]},"assets":["logo","logo-dark"],"components":[{"ref":"custom_button","preview":{"modes":["light","amoled"],"viewport":{"max_width":480,"max_height":320},"frame":{"props":{"container":{"align":"start","gap":"$space.3","layout":"column","padding":"$space.4"}},"style":{"background":"$color.canvas"}}}},{"ref":"chip","title":"Chip","description":"Compact label. Prefer a row/grid of chips for filters.","preview":{"frame":{"props":{"container":{"gap":"$space.2","layout":"row","padding":"$space.4"}}}},"variations":{"off":{"props":{"label":"Off"}},"on":{"props":{"label":"On"}}}}]}}"##;
+
     #[test]
     fn parses_project_document() {
-        let doc: Document = crate::ron_parse(&example("full-project/project.ron")).unwrap();
+        let doc: Document = Document::from_json(PROJECT_JSON).unwrap();
         let Document::Project(p) = doc else {
             panic!("expected Project");
         };
         assert_eq!(p.meta.id, "app");
         assert_eq!(p.defaults.theme, "brand");
         assert_eq!(p.defaults.mode, "light");
-        assert_eq!(p.boards, vec!["boards/main.ron"]);
-        assert_eq!(p.components_dir, "components");
-        assert_eq!(p.design_system.as_deref(), Some("design_system.ron"));
-        assert_eq!(p.assets_root, "assets");
+        assert_eq!(p.boards, vec!["boards/main.json"]);
+        assert_eq!(p.components_dir.as_deref(), Some("components"));
+        assert_eq!(p.design_system.as_deref(), Some("design_system.json"));
+        assert_eq!(p.assets_root.as_deref(), Some("assets"));
     }
 
     #[test]
     fn parses_board_with_placement_overrides() {
-        let doc: Document = crate::ron_parse(&example("full-project/boards/main.ron")).unwrap();
+        let doc: Document = Document::from_json(BOARD_JSON).unwrap();
         let Document::Board(b) = doc else {
             panic!("expected Board");
         };
@@ -413,12 +500,12 @@ mod tests {
             .iter()
             .find(|f| f.id == "login-amoled-mobile")
             .unwrap();
-        assert_eq!(mobile.frame, "frames/login.ron");
+        assert_eq!(mobile.frame, "frames/login.json");
         assert_eq!(mobile.position, Position { x: 1500, y: 0 });
         assert_eq!(
             mobile.viewport,
             Some(Viewport::Preset {
-                preset: "mobile".into()
+                preset: ViewportPreset::Mobile
             })
         );
         assert_eq!(mobile.mode.as_deref(), Some("amoled"));
@@ -433,7 +520,7 @@ mod tests {
 
     #[test]
     fn parses_frame_login() {
-        let doc: Document = crate::ron_parse(&example("full-project/frames/login.ron")).unwrap();
+        let doc: Document = Document::from_json(LOGIN_JSON).unwrap();
         let Document::Frame(f) = doc else {
             panic!("expected Frame");
         };
@@ -443,7 +530,7 @@ mod tests {
         assert_eq!(
             f.viewport,
             Viewport::Preset {
-                preset: "desktop".into()
+                preset: ViewportPreset::Desktop
             }
         );
         assert_eq!(f.state.len(), 2);
@@ -465,7 +552,7 @@ mod tests {
 
     #[test]
     fn parses_frame_settings_with_data_and_options() {
-        let doc: Document = crate::ron_parse(&example("full-project/frames/settings.ron")).unwrap();
+        let doc: Document = Document::from_json(SETTINGS_JSON).unwrap();
         let Document::Frame(f) = doc else {
             panic!("expected Frame");
         };
@@ -479,7 +566,7 @@ mod tests {
 
     #[test]
     fn parses_frame_signup_with_component_instances() {
-        let doc: Document = crate::ron_parse(&example("full-project/frames/signup.ron")).unwrap();
+        let doc: Document = Document::from_json(SIGNUP_JSON).unwrap();
         let Document::Frame(f) = doc else {
             panic!("expected Frame");
         };
@@ -502,8 +589,8 @@ mod tests {
 
     #[test]
     fn parses_frame_catalog_with_local_components() {
-        // The big de-para: data + classes + 8 frame-local components + repeats.
-        let doc: Document = crate::ron_parse(&example("component-catalog-ir/catalog.ron")).unwrap();
+        // The big de-para: data + classes + 7 frame-local components + repeats.
+        let doc: Document = Document::from_json(&example("component_catalog_proto/catalog.frame.json")).unwrap();
         let Document::Frame(f) = doc else {
             panic!("expected Frame");
         };
@@ -519,8 +606,52 @@ mod tests {
     }
 
     #[test]
+    fn parses_structure_document_without_schema_version() {
+        // Flatten structure files carry no schema_version; the version is
+        // centralized at the project root.
+        let doc = Document::from_json(
+            r#"{ "Board": { "meta": { "id": "main" }, "parent": { "project": "app" }, "frames": [] } }"#,
+        )
+        .unwrap();
+        let Document::Board(b) = doc else {
+            panic!("expected Board");
+        };
+        assert_eq!(b.schema_version, None);
+    }
+
+    #[test]
+    fn parses_root_schema_hint_and_rejects_it_inside_the_tag() {
+        // The `$schema` hint lives at the file root, next to the kind tag;
+        // it is tooling-only, not model state: accepted and dropped.
+        let doc = Document::from_json(
+            r#"{ "$schema": "../../schemas/ir.schema.json", "Theme": { "name": "brand", "mode": "light" } }"#,
+        )
+        .unwrap();
+        let Document::Theme(t) = &doc else {
+            panic!("expected Theme");
+        };
+        assert_eq!(t.schema_version, None);
+        // Serialization never emits the hint.
+        assert!(!doc.to_json().contains("$schema"));
+
+        // A non-string hint is a parse error.
+        assert!(
+            Document::from_json(r#"{ "$schema": 42, "Theme": { "name": "b", "mode": "light" } }"#)
+                .is_err()
+        );
+
+        // Inside the kind tag it is an unknown field (deny_unknown_fields).
+        assert!(
+            Document::from_json(
+                r#"{ "Theme": { "$schema": "../../schemas/ir.schema.json", "name": "brand", "mode": "light" } }"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn parses_design_system() {
-        let doc: Document = crate::ron_parse(&example("full-project/design_system.ron")).unwrap();
+        let doc: Document = Document::from_json(DS_JSON).unwrap();
         let Document::DesignSystem(ds) = doc else {
             panic!("expected DesignSystem");
         };
@@ -551,31 +682,31 @@ mod tests {
 
     #[test]
     fn frame_rejects_unknown_field() {
-        let err = crate::ron_parse::<Frame>(
-            r#"Frame( schema_version: "1.0.0", id: "x", unknown: true,
-                    theme: ( name: "brand", mode: "light" ),
-                    viewport: ( preset: "desktop" ),
-                    root: ( id: "root", type: "page" ) )"#,
+        let err = serde_json::from_str::<Frame>(
+            r#"{ "schema_version": "1.0.0", "id": "x", "unknown": true,
+                 "theme": { "name": "brand", "mode": "light" },
+                 "viewport": { "preset": "desktop" },
+                 "root": { "id": "root", "type": "page" } }"#,
         );
         assert!(err.is_err());
     }
 
     #[test]
     fn frame_states_and_breakpoints_parse() {
-        // Docs snippets (ir-lifecycle.md §1); login.ron declares the
+        // Docs snippets (ir-lifecycle.md §1); login.json declares the
         // `email-invalid` preset of the same shape.
-        let f: Frame = crate::ron_parse(
-            r#"Frame( schema_version: "1.0.0", id: "x",
-                     theme: ( name: "brand", mode: "light" ),
-                     viewport: ( preset: "desktop" ),
-                     states: {
-                         "menu-open": ( state: { "ui.menu_open": true },
-                                         overrides: { "sidebar": ( props: { "open": true } ) } ),
-                     },
-                     breakpoints: [
-                         ( max: 600, overrides: { "root": ( props: { "layout": "column" } ) } ),
-                     ],
-                     root: ( id: "root", type: "page" ) )"#,
+        let f: Frame = serde_json::from_str(
+            r#"{ "schema_version": "1.0.0", "id": "x",
+                 "theme": { "name": "brand", "mode": "light" },
+                 "viewport": { "preset": "desktop" },
+                 "states": {
+                     "menu-open": { "state": { "ui.menu_open": true },
+                                    "overrides": { "sidebar": { "props": { "open": true } } } }
+                 },
+                 "breakpoints": [
+                     { "max": 600, "overrides": { "root": { "props": { "container": { "layout": "column" } } } } }
+                 ],
+                 "root": { "id": "root", "type": "page" } }"#,
         )
         .unwrap();
         let menu = f.states.get("menu-open").unwrap();

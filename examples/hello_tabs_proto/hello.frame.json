@@ -1,0 +1,206 @@
+{
+  "$schema": "../../schemas/ir.schema.json",
+  "Frame": {
+    "id": "hello",
+    "title": "Hello",
+    "theme": {
+      "name": "brand",
+      "mode": "light"
+    },
+    "viewport": {
+      "preset": "mobile"
+    },
+    "root": {
+      "id": "root",
+      "type": "page",
+      "props": {
+        "page": {
+          "layout": "column"
+        }
+      },
+      "style": {
+        "background": "$color.surface"
+      },
+      "children": [
+        {
+          "id": "content",
+          "type": "container",
+          "props": {
+            "container": {
+              "layout": "column",
+              "align": "center",
+              "justify": "center",
+              "width": {
+                "mode": "fill"
+              },
+              "height": {
+                "mode": "fill"
+              }
+            }
+          },
+          "children": [
+            {
+              "id": "hello-text",
+              "type": "text",
+              "props": {
+                "text": {
+                  "content": "Hello, world!",
+                  "size": "$text.xl"
+                }
+              },
+              "style": {
+                "color": "$color.on-surface"
+              }
+            }
+          ]
+        },
+        {
+          "id": "tabbar-divider",
+          "type": "container",
+          "props": {
+            "container": {
+              "width": {
+                "mode": "fill"
+              },
+              "height": {
+                "mode": "fixed",
+                "value": 1
+              }
+            }
+          },
+          "style": {
+            "background": "$color.divider"
+          }
+        },
+        {
+          "id": "tabbar",
+          "type": "container",
+          "props": {
+            "container": {
+              "layout": "row",
+              "width": {
+                "mode": "fill"
+              },
+              "height": {
+                "mode": "fixed",
+                "value": 56
+              },
+              "padding": "$space.2"
+            }
+          },
+          "style": {
+            "background": "$color.surface-raised"
+          },
+          "children": [
+            {
+              "id": "tab-hello",
+              "type": "container",
+              "props": {
+                "container": {
+                  "layout": "column",
+                  "align": "center",
+                  "justify": "center",
+                  "gap": "$space.1",
+                  "width": {
+                    "mode": "fill"
+                  },
+                  "height": {
+                    "mode": "fill"
+                  }
+                }
+              },
+              "children": [
+                {
+                  "id": "tab-hello-dot",
+                  "type": "container",
+                  "props": {
+                    "container": {
+                      "width": {
+                        "mode": "fixed",
+                        "value": 6
+                      },
+                      "height": {
+                        "mode": "fixed",
+                        "value": 6
+                      }
+                    }
+                  },
+                  "style": {
+                    "background": "$color.primary",
+                    "radius": "$radius.full"
+                  }
+                },
+                {
+                  "id": "tab-hello-label",
+                  "type": "text",
+                  "props": {
+                    "text": {
+                      "content": "Hello",
+                      "size": "$text.sm"
+                    }
+                  },
+                  "style": {
+                    "color": "$color.primary"
+                  }
+                }
+              ]
+            },
+            {
+              "id": "tab-list",
+              "type": "container",
+              "props": {
+                "container": {
+                  "layout": "column",
+                  "align": "center",
+                  "justify": "center",
+                  "gap": "$space.1",
+                  "width": {
+                    "mode": "fill"
+                  },
+                  "height": {
+                    "mode": "fill"
+                  }
+                }
+              },
+              "children": [
+                {
+                  "id": "tab-list-dot",
+                  "type": "container",
+                  "props": {
+                    "container": {
+                      "width": {
+                        "mode": "fixed",
+                        "value": 6
+                      },
+                      "height": {
+                        "mode": "fixed",
+                        "value": 6
+                      }
+                    }
+                  },
+                  "style": {
+                    "background": "$color.on-surface-muted",
+                    "radius": "$radius.full"
+                  }
+                },
+                {
+                  "id": "tab-list-label",
+                  "type": "text",
+                  "props": {
+                    "text": {
+                      "content": "List",
+                      "size": "$text.sm"
+                    }
+                  },
+                  "style": {
+                    "color": "$color.on-surface-muted"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

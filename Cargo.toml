@@ -5,5 +5,8 @@ edition = "2024"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
-ron = "0.9"
 serde_json = "1"
+schemars = { version = "1.2.3", features = ["derive"] }
+
+[dev-dependencies]
+jsonschema = "0.66.1"

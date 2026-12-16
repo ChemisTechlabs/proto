@@ -1,0 +1,346 @@
+{
+  "$schema": "../../schemas/ir.schema.json",
+  "Theme": {
+    "name": "brand",
+    "mode": "light",
+    "description": "Brand light mode for the component catalog. Palette derived from the CSS custom properties of examples/component_catalog_html/styles.css; dimensions and typography from its rules. Defines every token ref used by catalog.frame.json.",
+    "groups": {
+      "color": {
+        "$type": "color",
+        "tokens": {
+          "accent": {
+            "$value": "#7c5cd6"
+          },
+          "bg": {
+            "$value": "#f4f6f9"
+          },
+          "code-bg": {
+            "$value": "#232b36"
+          },
+          "code-text": {
+            "$value": "#e6ecf3"
+          },
+          "danger": {
+            "$value": "#d64545"
+          },
+          "danger-soft": {
+            "$value": "#fdeaea"
+          },
+          "info": {
+            "$value": "#2f8fc4"
+          },
+          "info-soft": {
+            "$value": "#e4f3fb"
+          },
+          "inverse-bg": {
+            "$value": "#1f2833"
+          },
+          "inverse-text": {
+            "$value": "#ffffff"
+          },
+          "lay-bg": {
+            "$value": "#fbfcfe"
+          },
+          "muted": {
+            "$value": "#5d6a78"
+          },
+          "on-accent": {
+            "$value": "#ffffff"
+          },
+          "on-surface": {
+            "$value": "#1d2733"
+          },
+          "overlay": {
+            "$value": "#141b248c"
+          },
+          "primary": {
+            "$value": "#2f6fed"
+          },
+          "primary-soft": {
+            "$value": "#e3ecfd"
+          },
+          "sidebar-bg": {
+            "$value": "#1f2833"
+          },
+          "sidebar-brand": {
+            "$value": "#ffffff"
+          },
+          "sidebar-section": {
+            "$value": "#7d8b9b"
+          },
+          "sidebar-text": {
+            "$value": "#cdd6e0"
+          },
+          "success": {
+            "$value": "#2e9e5b"
+          },
+          "success-soft": {
+            "$value": "#e5f6ec"
+          },
+          "surface": {
+            "$value": "#ffffff"
+          },
+          "surface-alt": {
+            "$value": "#eef1f5"
+          },
+          "text": {
+            "$value": "#1d2733"
+          },
+          "warning": {
+            "$value": "#b97e0f"
+          },
+          "warning-soft": {
+            "$value": "#fdf3dd"
+          }
+        }
+      },
+      "border": {
+        "$type": "border",
+        "tokens": {
+          "accent": {
+            "$value": {
+              "color": "#7c5cd6",
+              "width": "4px",
+              "style": "solid"
+            }
+          },
+          "danger": {
+            "$value": {
+              "color": "#d64545",
+              "width": "1px",
+              "style": "solid"
+            }
+          },
+          "dashed": {
+            "$value": {
+              "color": "#b9c2cd",
+              "width": "1px",
+              "style": "dashed"
+            }
+          },
+          "dotted": {
+            "$value": {
+              "color": "#5d6a78",
+              "width": "1px",
+              "style": "dotted"
+            }
+          },
+          "info": {
+            "$value": {
+              "color": "#2f8fc4",
+              "width": "1px",
+              "style": "solid"
+            }
+          },
+          "primary": {
+            "$value": {
+              "color": "#2f6fed",
+              "width": "1px",
+              "style": "solid"
+            }
+          },
+          "strong": {
+            "$value": {
+              "color": "#b9c2cd",
+              "width": "1px",
+              "style": "solid"
+            }
+          },
+          "subtle": {
+            "$value": {
+              "color": "#d8dee6",
+              "width": "1px",
+              "style": "solid"
+            }
+          },
+          "success": {
+            "$value": {
+              "color": "#2e9e5b",
+              "width": "1px",
+              "style": "solid"
+            }
+          },
+          "warning": {
+            "$value": {
+              "color": "#b97e0f",
+              "width": "1px",
+              "style": "solid"
+            }
+          }
+        }
+      },
+      "gradient": {
+        "$type": "gradient",
+        "tokens": {
+          "card-media": {
+            "$value": {
+              "type": "linear",
+              "angle": 135,
+              "stops": [
+                {
+                  "color": "#2f6fed",
+                  "position": 0
+                },
+                {
+                  "color": "#6ea0ff",
+                  "position": 1
+                }
+              ]
+            }
+          }
+        }
+      },
+      "radius": {
+        "$type": "dimension",
+        "tokens": {
+          "full": {
+            "$value": "9999px"
+          },
+          "lg": {
+            "$value": "12px"
+          },
+          "md": {
+            "$value": "8px"
+          },
+          "sm": {
+            "$value": "5px"
+          }
+        }
+      },
+      "shadow": {
+        "$type": "shadow",
+        "tokens": {
+          "modal": {
+            "$value": {
+              "offsetX": "0px",
+              "offsetY": "8px",
+              "blur": "24px",
+              "spread": "0px",
+              "color": "#00000033"
+            }
+          }
+        }
+      },
+      "space": {
+        "$type": "dimension",
+        "tokens": {
+          "1": {
+            "$value": "4px"
+          },
+          "2": {
+            "$value": "8px"
+          },
+          "3": {
+            "$value": "12px"
+          },
+          "4": {
+            "$value": "16px"
+          },
+          "6": {
+            "$value": "24px"
+          }
+        }
+      },
+      "text": {
+        "$type": "dimension",
+        "tokens": {
+          "2xl": {
+            "$value": "20px"
+          },
+          "3xl": {
+            "$value": "25px"
+          },
+          "4xl": {
+            "$value": "32px"
+          },
+          "lg": {
+            "$value": "15px"
+          },
+          "sm": {
+            "$value": "13px"
+          },
+          "xl": {
+            "$value": "17px"
+          }
+        }
+      },
+      "type": {
+        "$type": "typography",
+        "tokens": {
+          "body-lg": {
+            "$value": {
+              "fontFamily": "Segoe UI",
+              "fontSize": "16px",
+              "fontWeight": 600,
+              "lineHeight": "22px"
+            }
+          },
+          "body-sm": {
+            "$value": {
+              "fontFamily": "Segoe UI",
+              "fontSize": "13px",
+              "fontWeight": 400,
+              "lineHeight": "20px"
+            }
+          },
+          "caption": {
+            "$value": {
+              "fontFamily": "Segoe UI",
+              "fontSize": "12px",
+              "fontWeight": 600,
+              "lineHeight": "16px"
+            }
+          },
+          "display": {
+            "$value": {
+              "fontFamily": "Segoe UI",
+              "fontSize": "27px",
+              "fontWeight": 700,
+              "lineHeight": "34px"
+            }
+          },
+          "heading-2": {
+            "$value": {
+              "fontFamily": "Segoe UI",
+              "fontSize": "25px",
+              "fontWeight": 650,
+              "lineHeight": "31px"
+            }
+          },
+          "heading-4": {
+            "$value": {
+              "fontFamily": "Segoe UI",
+              "fontSize": "17px",
+              "fontWeight": 700,
+              "lineHeight": "22px"
+            }
+          },
+          "label": {
+            "$value": {
+              "fontFamily": "Segoe UI",
+              "fontSize": "14px",
+              "fontWeight": 600,
+              "lineHeight": "20px"
+            }
+          },
+          "lead": {
+            "$value": {
+              "fontFamily": "Segoe UI",
+              "fontSize": "18px",
+              "fontWeight": 400,
+              "lineHeight": "28px"
+            }
+          },
+          "mono": {
+            "$value": {
+              "fontFamily": "Cascadia Code",
+              "fontSize": "13px",
+              "fontWeight": 400,
+              "lineHeight": "20px"
+            }
+          }
+        }
+      }
+    }
+  }
+}
