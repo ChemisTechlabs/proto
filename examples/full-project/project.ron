@@ -1,0 +1,28 @@
+// app — workspace entry point (project.ron).
+// References only: boards, components dir, design system, assets.
+// Nothing is embedded inline — assets and boards are files on disk.
+Project(
+    schema_version: "1.0.0",
+    meta: (
+        id: "app",
+        name: "App",
+        author: "gui",
+        created: "2025-12-14",
+        updated: "2025-12-14",
+    ),
+    // defaults for frames/placements that don't override.
+    // theme + mode only (theme references, not geometry):
+    // size lives exclusively on the frame's own `viewport`; the project
+    // carries metadata and references, never UI.
+    defaults: (
+        theme: "brand",                 // themes/brand.json (base) + themes/brand.<mode>.json
+        mode: "light",
+    ),
+    // explicit list; order = menu order; missing file = load error
+    boards: [ "boards/main.ron" ],
+    // project component registry: directory scanned at import; every *.ron
+    // is a versioned map id -> component; "_" prefixed files are reserved
+    components_dir: "components",
+    design_system: "design_system.ron",
+    assets_root: "assets",
+)

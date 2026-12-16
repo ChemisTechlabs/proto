@@ -1,0 +1,72 @@
+// components/radio_option.ron — one registry file of the project component registry.
+// components_dir in project.ron is scanned at import: every *.ron here holds
+// a map id -> component; "_" prefixed files are reserved system files.
+// Resolution: frame-local components > components/ dir > primitives.
+// See docs/ir-project.md §6 and docs/ir-components.md.
+ComponentRegistry(
+    schema_version: "1.0.0",
+    components: {
+        "radio_option": (
+            // generic documentation — travels with the component; the design system
+            // page inherits it (per-project overrides win when present)
+            title: "Radio option",
+            description: "Radio row with dot and label.",
+            usage: "Groups: same group + same two-way binding path per instance.",
+            // typed instance contract
+            props_schema: {
+                "label": "string", // visible text
+                "value": "string", // payload written into state when selected
+                "group": "string", // exclusivity group
+            },
+            // official presets; map id -> preset (props validated against props_schema at load)
+            variations: {
+                "selected": (
+                    title: "Selected",
+                    description: "Checked look.",
+                    props: {"label": "Free", "value": "free", "group": "plan"},
+                ),
+                "plain": (
+                    title: "Plain",
+                    description: "Unchecked default.",
+                    props: {"label": "Pro", "value": "pro", "group": "plan"},
+                ),
+            },
+            root: (
+                id: "self",
+                type: "radio", // primitive = the behavior contract
+                props: {
+                    "group": "@props.group",
+                    "value": "@props.value",
+                    "layout": "row", // visual composition is this component's own
+                    "gap": "$space.2",
+                    "padding": "$space.1",
+                },
+                states: {
+                    "checked": (
+                        style: {"border-color": "$color.primary"},
+                        nodes: {
+                            // state layer reaches the subtree by id
+                            "dot": (style: {"background": "$color.primary"}),
+                        },
+                    ),
+                    "hover": {"background": "$color.surface.hover"}, // sugar: self only
+                },
+                a11y: (label: "@props.label", role: "radio"),
+                events: {"on_change": "@events.on_change"}, // payload: on_change(value)
+                children: [
+                    (
+                        id: "dot",
+                        type: "container",
+                        props: {"width": "$size.4", "height": "$size.4"},
+                        style: {"radius": "$radius.full", "border": "$border.radio"},
+                    ),
+                    (
+                        id: "label",
+                        type: "text",
+                        props: {"content": "@props.label"},
+                    ),
+                ],
+            ),
+        ),
+    },
+)

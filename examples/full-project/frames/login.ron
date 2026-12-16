@@ -1,0 +1,82 @@
+// frame: login — proto IR document, IR v1. Complete page example.
+// Envelope = the page: metadata lives here, root is just the top node (no Page wrapper).
+Frame(
+    schema_version: "1.0.0",
+    id: "login",
+    title: "Login",
+    // theme = name + mode; files themes/brand.json (base) + themes/brand.<mode>.json;
+    // nodes only store token references
+    theme: ( name: "brand", mode: "light" ),
+    viewport: ( preset: "desktop" ),   // render rectangle of the frame (docs/ir-project.md §2)
+    // typed initial state; bindings resolve against these paths
+    state: {
+        "form.email": ( type: "string", default: "" ),
+        "form.email_error": ( type: "string", default: "" ),
+    },
+    // class registry: what `class: ["btn"]` resolves to
+    // cascade: theme defaults < class styles < local style
+    classes: {
+        "screen": (
+            style: { "background": "$color.surface" },
+        ),
+        "btn": (
+            style: { "background": "$color.primary", "color": "$color.on-primary", "radius": "$radius.md" },
+        ),
+    },
+    // custom_button lives in the project registry: components/custom_button.ron
+    // (resolution: frame-local components > components/ dir > primitives)
+    //
+    // named frame states — whole-document presentation scenarios
+    // (docs/ir-lifecycle.md §1); board placements select one by name
+    states: {
+        "email-invalid": (
+            state: { "form.email_error": "invalid" },
+            overrides: { "email": ( style: { "border-color": "$color.error" } ) },
+        ),
+    },
+    root: (
+        id: "root",
+        type: "page",
+        props: {
+            // layout and scroll are props of the container — never wrapper nodes
+            "layout": "column",
+            "scroll": "none",
+            "gap": "$space.2",
+            "padding": "$space.4",
+        },
+        class: ["screen"],
+        style: {},
+        children: [
+            (
+                id: "title",
+                type: "text",
+                props: { "content": "Welcome back", "size": "$text.lg" },
+                class: [],
+                style: { "color": "$color.on-surface" }, // local style beats class
+                children: [],
+            ),
+            (
+                id: "email",
+                type: "text_input",
+                props: { "placeholder": "Email", "input_type": "email" }, // format validation, distinct from binding
+                class: [],
+                style: {},
+                bindings: { "value": "@form.email" },    // named state ref, logic in Rhai
+                events: { "on_change": "on_email_change" }, // payload contract: on_change(text)
+                a11y: ( label: "Email", role: "textbox" ),  // label required on interactive primitives
+                children: [],
+            ),
+            (
+                // instance of custom_button — subtree is never repeated
+                id: "submit",
+                type: "custom_button",
+                // variant as prop, not class; margin = outer spacing, no wrapper container
+                props: { "label": "Sign in", "variant": "primary", "margin": "$space.4" },
+                class: [],
+                style: {},
+                events: { "on_press": "submit_form" },
+                children: [],
+            ),
+        ],
+    ),
+)

@@ -1,0 +1,46 @@
+// design system: default — first-class design system document (NOT a board).
+// Sections: title/description, palette, typography, assets, components.
+// Each component entry = description + live preview (user switches theme mode
+// and interacts). The preview layout is PER ENTRY — column for buttons,
+// row/grid for chips; there is no single global layout.
+DesignSystem(
+    schema_version: "1.0.0",
+    meta: (
+        id: "default",
+        title: "Design System",
+        description: "Core components of the App brand.",
+    ),
+    parent: ( project: "app" ),
+    theme: "brand",                                   // the project's single theme; previews offer its modes
+    palette: ( theme: "brand", groups: ["color"] ),   // palette section: swatches from these token groups
+    typography: ( theme: "brand", groups: ["type", "font"] ),  // fonts + type scale
+    assets: [ "logo", "logo-dark" ],
+    components: [
+        (
+            ref: "custom_button",   // title/description/variations inherited from the component
+            preview: (
+                modes: [ "light", "amoled" ],                  // default: all modes of the theme
+                viewport: ( max_width: 480, max_height: 320 ), // preview canvas limit; component sizes itself within it
+                frame: (                                       // container wrapping the component in the preview
+                    props: { "layout": "column", "gap": "$space.3", "padding": "$space.4", "align": "start" },
+                    style: { "background": "$color.canvas" },
+                ),
+            ),
+        ),
+        (
+            ref: "chip",
+            title: "Chip",
+            description: "Compact label. Prefer a row/grid of chips for filters.",
+            preview: (
+                frame: (
+                    props: { "layout": "row", "gap": "$space.2", "padding": "$space.4" },  // chips in a row
+                    style: {},
+                ),
+            ),
+            variations: {                          // extra per-project demos; map id -> preset
+                "on":  ( props: { "label": "On" } ),
+                "off": ( props: { "label": "Off" } ),
+            },
+        ),
+    ],
+)

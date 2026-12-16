@@ -1,0 +1,55 @@
+// components/custom_button.ron — one registry file of the project component registry.
+// components_dir in project.ron is scanned at import: every *.ron here holds
+// a map id -> component; "_" prefixed files are reserved system files.
+// Resolution: frame-local components > components/ dir > primitives.
+// See docs/ir-project.md §6 and docs/ir-components.md.
+ComponentRegistry(
+    schema_version: "1.0.0",
+    components: {
+        "custom_button": (
+            // generic documentation — travels with the component; the design system
+            // page inherits it (per-project overrides win when present)
+            title: "Button",
+            description: "Filled button for a single primary action per frame.",
+            usage: "One primary action per frame; ghost variant for tertiary actions.",
+            // variant is a typed prop of the button primitive, propagated via @props
+            props_schema: {"label": "string", "variant": "enum(primary, secondary, ghost)"},
+            // official presets; map id -> preset (props validated against props_schema at load)
+            variations: {
+                "primary": (
+                    title: "Primary",
+                    description: "Default filled action.",
+                    props: {"label": "Continue", "variant": "primary"},
+                ),
+                "secondary": (
+                    title: "Secondary",
+                    description: "Outlined cancel action.",
+                    props: {"label": "Cancel", "variant": "secondary"},
+                ),
+                "ghost": (
+                    title: "Ghost",
+                    description: "Tertiary, text-only look.",
+                    props: {"label": "Skip", "variant": "ghost"},
+                ),
+            },
+            root: (
+                id: "self",
+                type: "button",
+                props: {
+                    "label": "@props.label",
+                    "variant": "@props.variant",
+                }, // @props = instance props
+                class: ["btn"], // only the shared base style
+                states: {
+                    // interaction state layers, explicit
+                    "hover": {"background": "$color.primary.hover"},
+                    "pressed": {"background": "$color.primary.pressed"},
+                },
+                // label required on interactive primitives; the hole is filled by the
+                // instance (role defaults to `button`)
+                a11y: (label: "@props.label"),
+                events: {"on_press": "@events.on_press"}, // @events = instance events
+            ),
+        ),
+    },
+)

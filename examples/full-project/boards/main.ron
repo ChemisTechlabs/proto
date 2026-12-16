@@ -1,0 +1,31 @@
+// board: main — absolute canvas. Each placement composes the axes
+// theme mode x viewport x state over the SAME frame document (never a copy).
+Board(
+    schema_version: "1.0.0",
+    meta: ( id: "main", title: "Main" ),
+    parent: ( project: "app" ),
+    layout: "absolute",                  // board canvas; the only value in v1
+    background: "$color.canvas",
+    grid: ( size: 8, visible: true ),     // snap grid
+    frames: [
+        (
+            id: "login-desktop",
+            frame: "frames/login.ron",
+            position: ( x: 0, y: 0 ),
+            // no overrides: uses the frame's own viewport / mode / state
+        ),
+        (
+            id: "login-amoled-mobile",
+            frame: "frames/login.ron",
+            position: ( x: 1500, y: 0 ),
+            viewport: ( preset: "mobile" ),   // 390x844
+            mode: "amoled",                    // themes/brand.amoled.json
+        ),
+        (
+            id: "login-email-invalid",
+            frame: "frames/login.ron",
+            position: ( x: 0, y: 950 ),
+            state: "email-invalid",              // named frame state preset (declared in login.ron)
+        ),
+    ],
+)

@@ -1,0 +1,59 @@
+// frame: signup — uses the project-level radio_option component
+Frame(
+    schema_version: "1.0.0",
+    id: "signup",
+    title: "Sign up",
+    theme: ( name: "brand", mode: "light" ),
+    viewport: ( preset: "desktop" ),
+    state: {
+        "form.plan": ( type: "string", default: "free" ),
+    },
+    root: (
+        id: "root",
+        type: "page",
+        props: { "layout": "column", "gap": "$space.4", "padding": "$space.4" },
+        children: [
+            (
+                id: "plan-group",
+                type: "container",
+                props: { "layout": "column", "gap": "$space.1" },
+                a11y: ( label: "Choose your plan", role: "radiogroup" ),
+                children: [
+                    (
+                        id: "plan-title",
+                        type: "text",
+                        props: { "content": "Choose your plan" },
+                        class: [],
+                        // typography is paint: a style entry, never a prop
+                        style: { "typography": "$type.heading-3" },
+                        children: [],
+                    ),
+                    // 3 instances: same component, no subtree repeated.
+                    // Same group + same bound path; checked is derived per instance.
+                    // Optional empty fields (class/style/states/children) are omitted.
+                    (
+                        id: "plan-free",
+                        type: "radio_option",
+                        props: { "label": "Free", "value": "free", "group": "plan" },
+                        bindings: { "value": "@form.plan" },  // lands on the component root
+                        events: { "on_change": "on_plan_change" },
+                    ),
+                    (
+                        id: "plan-pro",
+                        type: "radio_option",
+                        props: { "label": "Pro", "value": "pro", "group": "plan" },
+                        bindings: { "value": "@form.plan" },
+                        events: { "on_change": "on_plan_change" },
+                    ),
+                    (
+                        id: "plan-team",
+                        type: "radio_option",
+                        props: { "label": "Team", "value": "team", "group": "plan" },
+                        bindings: { "value": "@form.plan" },
+                        events: { "on_change": "on_plan_change" },
+                    ),
+                ],
+            ),
+        ],
+    ),
+)

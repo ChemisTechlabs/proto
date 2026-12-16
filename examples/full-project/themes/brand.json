@@ -1,0 +1,58 @@
+{
+  "$name": "brand",
+  "$version": "1.0.0",
+  "$description": "Base tokens for theme 'brand'. Modes override via brand.<mode>.json (e.g. brand.amoled.json).",
+  "color": {
+    "$type": "color",
+    "surface":        { "$value": "#ffffff" },
+    "surface-raised": { "$value": "#fafafa" },
+    "canvas":         { "$value": "#f0f0f2" },
+    "on-surface":     { "$value": "#1a1a1a" },
+    "primary":        { "$value": "#4f46e5" },
+    "on-primary":     { "$value": "#ffffff" },
+    "divider":        { "$value": "#e4e4e7" },
+    "error":          { "$value": "#dc2626" }
+  },
+  "space": {
+    "$type": "dimension",
+    "1": { "$value": "4px" },
+    "2": { "$value": "8px" },
+    "3": { "$value": "12px" },
+    "4": { "$value": "16px" }
+  },
+  "radius": {
+    "$type": "dimension",
+    "md":   { "$value": "8px" },
+    "lg":   { "$value": "12px" },
+    "full": { "$value": "9999px" }
+  },
+  "shadow": {
+    "menu": {
+      "$type": "shadow",
+      "$value": {
+        "offsetX": "0px",
+        "offsetY": "8px",
+        "blur": "24px",
+        "spread": "0px",
+        "color": "#00000033"
+      }
+    }
+  },
+  "border": {
+    "subtle": {
+      "$type": "border",
+      "$value": { "color": "#e4e4e7", "width": "1px", "style": "solid" }
+    }
+  },
+  "type": {
+    "body": {
+      "$type": "typography",
+      "$value": {
+        "fontFamily": "Inter",
+        "fontSize": "14px",
+        "fontWeight": 400,
+        "lineHeight": "20px"
+      }
+    }
+  }
+}
