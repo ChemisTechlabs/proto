@@ -23,6 +23,7 @@ pub struct ComponentRegistry {
     /// IR dialect version; absent = inherits the project's `schema_version`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema_version: Option<SchemaVersion>,
+    /// Component definitions of this registry file, keyed by id.
     pub components: BTreeMap<String, Component>,
 }
 
@@ -71,10 +72,13 @@ pub struct Component {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Variation {
+    /// Display title of the preset for the design system page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// Description of the preset shown on the design system page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// Preset prop values, validated against the component's `props_schema`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub props: BTreeMap<String, IrValue>,
 }

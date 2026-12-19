@@ -524,7 +524,9 @@ pub enum Viewport {
 /// Position on the absolute board canvas (px).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Position {
+    /// Horizontal board coordinate, in px.
     pub x: i64,
+    /// Vertical board coordinate, in px.
     pub y: i64,
 }
 

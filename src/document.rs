@@ -125,6 +125,7 @@ pub struct Project {
     /// IR dialect version. Centralized here: required on the project root,
     /// optional (inherited) on every other document.
     pub schema_version: SchemaVersion,
+    /// Workspace metadata (id, name, author, timestamps).
     pub meta: ProjectMeta,
     /// Theme/mode defaults for frames and placements that don't override.
     /// No viewport: size lives exclusively on the frame.
@@ -157,9 +158,13 @@ pub struct Project {
 pub struct ProjectMeta {
     /// Short, un-namespaced (`app`); the Surreal id `project:app` is derived.
     pub id: String,
+    /// Display name of the project.
     pub name: String,
+    /// Author handle or name.
     pub author: String,
+    /// Creation date (`yyyy-mm-dd`).
     pub created: String,
+    /// Last update date (`yyyy-mm-dd`).
     pub updated: String,
 }
 
@@ -185,6 +190,7 @@ pub struct Board {
     /// IR dialect version; absent = inherits the project's `schema_version`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema_version: Option<SchemaVersion>,
+    /// Board metadata (id, optional title).
     pub meta: BoardMeta,
     /// Typed parent reference.
     pub parent: ParentRef,
@@ -204,7 +210,9 @@ pub struct Board {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BoardMeta {
+    /// Short, un-namespaced (`main`); the Surreal id `board:main` is derived.
     pub id: String,
+    /// Optional display title of the board.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
 }
@@ -213,13 +221,16 @@ pub struct BoardMeta {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ParentRef {
+    /// Id of the project this document belongs to (`"app"`).
     pub project: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GridConfig {
+    /// Snap grid cell size (px).
     pub size: u32,
+    /// Whether the grid is visible while editing.
     pub visible: bool,
 }
 
@@ -228,9 +239,11 @@ pub struct GridConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Placement {
+    /// Short placement id, unique within the board (`"login-desktop"`).
     pub id: String,
     /// Path/id of the frame document.
     pub frame: String,
+    /// `( x, y )` offset on the absolute canvas.
     pub position: Position,
     /// Override of the frame's viewport (selects, never declares).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -290,7 +303,9 @@ pub struct Frame {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ThemeRef {
+    /// Theme name (`"brand"`); selects the theme document.
     pub name: String,
+    /// Mode name (`"light"`); selects one mode document of the theme.
     pub mode: String,
 }
 
@@ -299,9 +314,12 @@ pub struct ThemeRef {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FrameData {
+    /// Data source kind: `"mock"`, `"inline"`, or `"api"`.
     pub source: String,
+    /// Path to the mock fixtures file (`source: "mock"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fixtures: Option<String>,
+    /// Path to the schema validating the fixtures (`source: "mock"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<String>,
     /// Embedded data (`source: "inline"`): a map of collections or a list.
@@ -316,8 +334,10 @@ pub struct FrameData {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StateVar {
+    /// Value type name (`"string"`, `"number"`, `"bool"`); serialized as `type`.
     #[serde(rename = "type")]
     pub kind: String,
+    /// Initial value of the state variable.
     pub default: IrValue,
 }
 
@@ -325,7 +345,9 @@ pub struct StateVar {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ClassDef {
+    /// Base paint bundle of the class.
     pub style: Style,
+    /// Interaction state layers, keyed by state name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub states: BTreeMap<String, StateLayer>,
 }
@@ -335,8 +357,10 @@ pub struct ClassDef {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FrameState {
+    /// State variable values of this preset, keyed by state path.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub state: BTreeMap<String, IrValue>,
+    /// Id-keyed node patches applied while this state is active.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub overrides: BTreeMap<String, NodePatch>,
 }
@@ -346,7 +370,9 @@ pub struct FrameState {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Breakpoint {
+    /// Apply the overrides when the effective viewport width is below this (px).
     pub max: u32,
+    /// Id-keyed node patches applied within this width range.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub overrides: BTreeMap<String, NodePatch>,
 }
@@ -364,7 +390,9 @@ pub struct DesignSystem {
     /// IR dialect version; absent = inherits the project's `schema_version`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema_version: Option<SchemaVersion>,
+    /// Design system metadata (id, title, description).
     pub meta: DsMeta,
+    /// Typed parent reference to the project.
     pub parent: ParentRef,
     /// The project's single theme; previews offer its modes.
     pub theme: String,
@@ -384,9 +412,12 @@ pub struct DesignSystem {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DsMeta {
+    /// Short, un-namespaced (`default`); the Surreal record id is derived from it.
     pub id: String,
+    /// Display title of the design system page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// Short description of the design system.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
 }
@@ -395,7 +426,9 @@ pub struct DsMeta {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TokenSection {
+    /// Theme name the token groups are read from.
     pub theme: String,
+    /// Token group names rendered in this section (e.g. `["color"]`).
     pub groups: Vec<String>,
 }
 
@@ -413,6 +446,7 @@ pub struct DsEntry {
     /// Per-project usage override; defaults to the component's `description`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// Live preview config for this entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview: Option<Preview>,
     /// Extra per-project demos on top of the component's official variations.
@@ -438,15 +472,19 @@ pub struct Preview {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PreviewViewport {
+    /// Maximum preview canvas width (px); the component sizes itself within it.
     pub max_width: u32,
+    /// Maximum preview canvas height (px).
     pub max_height: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PreviewFrame {
+    /// Container props wrapping the component in the preview.
     #[serde(default, skip_serializing_if = "Props::is_empty")]
     pub props: Props,
+    /// Container style wrapping the component in the preview.
     #[serde(default, skip_serializing_if = "Style::is_empty")]
     pub style: Style,
 }

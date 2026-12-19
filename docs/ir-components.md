@@ -69,8 +69,7 @@ a node whose `type` is the component name — the subtree is never repeated.
 
 ## Example: `radio_option` in the project registry
 
-Validated files: [../examples/full-project/components/radio_option.json](../examples/full-project/components/radio_option.json)
-and [../examples/full-project/frames/signup.json](../examples/full-project/frames/signup.json).
+Inline snippet below (no example workspace carries a project registry yet).
 
 ```json
 // components/radio_option.json (project registry file)
@@ -153,6 +152,4 @@ and [../examples/full-project/frames/signup.json](../examples/full-project/frame
 }
 ```
 
-The same pattern with `variant` propagation lives in the project registry file
-[../examples/full-project/components/custom_button.json](../examples/full-project/components/custom_button.json),
-used by [../examples/full-project/frames/login.json](../examples/full-project/frames/login.json).
+The same pattern with `variant` propagation lives in a project registry file (inline snippet above), used by frame instances.

@@ -348,6 +348,7 @@ fn parse_node_props(id: &str, kind: &str, raw: serde_json::Value) -> Result<Prop
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct A11y {
+    /// Required accessible label of interactive primitives.
     pub label: String,
     /// Defaults from the node type when omitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -371,8 +372,11 @@ pub struct Repeat {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SelectItem {
+    /// Value written to the binding when the option is selected.
     pub value: IrValue,
+    /// Text displayed for this option.
     pub label: String,
+    /// When true, the option cannot be selected; defaults to false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disabled: Option<bool>,
 }
@@ -445,8 +449,10 @@ pub enum StateLayer {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NodePatch {
+    /// Partial props overlay merged on top of the node's own props.
     #[serde(default, skip_serializing_if = "Props::is_empty")]
     pub props: Props,
+    /// Partial style overlay merged on top of the node's own style.
     #[serde(default, skip_serializing_if = "Style::is_empty")]
     pub style: Style,
 }

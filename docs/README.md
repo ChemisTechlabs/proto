@@ -35,13 +35,13 @@ IR reference (tasks #1, #2):
 
 CLI surface (`src/main.rs`):
 
-- `proto <document.json>` — parse and describe one document.
+- `proto <document.json>` — parse and describe one document (path must end in `.json`).
 - `proto validate <project-dir>` — load a project directory, print every
   finding as `severity path: [Kind] message`; exit 0 (no errors) / 1
   (validation errors) / 2 (load errors).
-- `proto schema [--check] [path]` — print the combined schema, write it to
+- `proto schema [--check | path]` — print the combined schema, write it to
   `path`, or `--check` the committed `schemas/ir.schema.json` against the
-  generated one (CI drift gate).
+  generated one (CI drift gate); `--check` and `path` are alternative forms.
 
 The canonical example-document list is the `EXAMPLE_DOCUMENTS` manifest in
 `src/lib.rs` tests — every example IR document as `(path, expected root kind)`,

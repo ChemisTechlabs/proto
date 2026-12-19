@@ -164,11 +164,11 @@ Flutter `Stack` by index; SwiftUI by order). No `z_index`.
 
 ### `image` — leaf
 
-| prop                | required            | type                                             | description                                                                        |
-| ------------------- | ------------------- | ------------------------------------------------ | ---------------------------------------------------------------------------------- |
-| `src`               | yes                 | asset id                                         | project asset registry (see [ir-data-events.md](ir-data-events.md)); bitmap or SVG |
-| `fit`               | no (default `fill`) | `fill \| cover \| contain \| none \| scale-down` | object-fit                                                                         |
-| `crop` / `position` | no                  | rect / point                                     | local import cropping                                                              |
+| prop       | required            | type                                             | description                                                                                                              |
+| ---------- | ------------------- | ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------ |
+| `src`      | yes                 | asset id                                         | project asset registry — **planned**, not yet implemented (see [ir-data-events.md](ir-data-events.md) §4); bitmap or SVG |
+| `fit`      | no (default `fill`) | `fill \| cover \| contain \| none \| scale-down` | object-fit                                                                                                               |
+| `position` | no                  | point                                            | local import focal point                                                                                                 |
 
 ### `overlay` — box, escapes the flow
 
@@ -190,13 +190,14 @@ layer (Flutter literally calls it `Overlay`; web: top layer).
 
 ### `button` — box + press contract
 
-| prop      | required       | type / valid values                     | description                                                                                         |
-| --------- | -------------- | --------------------------------------- | --------------------------------------------------------------------------------------------------- |
-| `label`   | no             | string                                  | convenience text (gpui-kit `Button::label`); children are free for custom composition               |
-| `variant` | no             | `primary \| secondary \| ghost`         | typed prop, never a class; renderer maps to gpui-kit `.primary()` etc.; theme maps variant → tokens |
-| events    | —              | `on_press()`                            |                                                                                                     |
-| states    | —              | `hover`, `pressed`, `focus`, `disabled` |                                                                                                     |
-| a11y      | label required | role `button`                           |                                                                                                     |
+| prop       | required             | type / valid values                     | description                                                                                           |
+| ---------- | -------------------- | --------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| `label`    | no                   | string                                  | convenience text (gpui-kit `Button::label`); children are free for custom composition                 |
+| `variant`  | no                   | `primary \| secondary \| ghost`         | typed prop, never a class; renderer maps to gpui-kit `.primary()` etc.; theme maps variant → tokens   |
+| `disabled` | no (default `false`) | bool                                    | initial disabled state (data, not paint; the `disabled` interaction state stays in the styling layer) |
+| events     | —                    | `on_press()`                            |                                                                                                       |
+| states     | —                    | `hover`, `pressed`, `focus`, `disabled` |                                                                                                       |
+| a11y       | label required       | role `button`                           |                                                                                                       |
 
 ```json
 {
@@ -221,6 +222,8 @@ cursor, selection, clipboard, mobile keyboard). Canvas embeds a real text elemen
 | `input_type`  | no (default `text`)  | `text \| email \| password \| number \| search` | format validation + keyboard hint; `password` obscures                                                    |
 | `multiline`   | no (default `false`) | bool                                            | canvas maps to `Textarea`/`Editor` class element; exporters branch (SwiftUI `TextEditor`, web `textarea`) |
 | `validator`   | no                   | `"fn:name"`                                     | optional Rhai fn → bool; drives the `invalid` state (with `input_type` rules)                             |
+| `readonly`    | no (default `false`) | bool                                            | start read-only (the user cannot edit; the value still binds)                                             |
+| `disabled`    | no (default `false`) | bool                                            | initial disabled state (data, not paint)                                                                  |
 | bindings      | —                    | `"value": "@form.x"`                            | **two-way** (UI → state on `on_change`)                                                                   |
 | events        | —                    | `on_change(text)`, `on_submit(text)`            |                                                                                                           |
 | states        | —                    | `hover`, `focus`, `disabled`, `invalid`         |                                                                                                           |
@@ -228,13 +231,14 @@ cursor, selection, clipboard, mobile keyboard). Canvas embeds a real text elemen
 
 ### `select` — leaf + value-selection contract
 
-| prop          | required       | type                                            | description |
-| ------------- | -------------- | ----------------------------------------------- | ----------- |
-| `placeholder` | no             | string                                          |             |
-| bindings      | —              | `"value": "@form.x"`                            | two-way     |
-| events        | —              | `on_select(value)`                              |             |
-| states        | —              | `hover`, `pressed`, `focus`, `disabled`, `open` |             |
-| a11y          | label required | role `combobox`/`listbox`                       |             |
+| prop          | required             | type                                                 | description                              |
+| ------------- | -------------------- | ---------------------------------------------------- | ---------------------------------------- |
+| `placeholder` | no                   | string                                               |                                          |
+| `disabled`    | no (default `false`) | bool                                                 | initial disabled state (data, not paint) |
+| bindings      | —                    | `"value": "@form.x"`                                 | two-way                                  |
+| events        | —                    | `on_select(value)`                                   |                                          |
+| states        | —                    | `hover`, `pressed`, `focus`, `disabled`, `open`      |                                          |
+| a11y          | label required       | role `combobox` (default; explicit override allowed) |                                          |
 
 **`options` field** (sibling of `props`, like `repeat`): the option list is
 **data, not nodes**. Three forms:
@@ -271,18 +275,16 @@ option items are checked against the bound declared state var's kind; the
 check skips silently when the state var is undeclared/unknown or the options
 are in mapped/ref form (runtime refs, not statically checkable).
 
-Example with flag icons:
-[../examples/full-project/frames/settings.json](../examples/full-project/frames/settings.json).
-
 ### `checkbox` / `switch` — box + toggle contract
 
-| prop     | required       | type                                                            | description                            |
-| -------- | -------------- | --------------------------------------------------------------- | -------------------------------------- |
-| `label`  | no             | string                                                          | convenience; visuals are free children |
-| bindings | —              | `"checked": "@form.x"`                                          | two-way (bool)                         |
-| events   | —              | `on_change(checked: bool)`                                      |                                        |
-| states   | —              | `hover`, `pressed`, `focus`, `disabled`, `checked`, `unchecked` |                                        |
-| a11y     | label required | role `checkbox` / `switch`                                      |                                        |
+| prop       | required             | type                                                            | description                              |
+| ---------- | -------------------- | --------------------------------------------------------------- | ---------------------------------------- |
+| `label`    | no                   | string                                                          | convenience; visuals are free children   |
+| `disabled` | no (default `false`) | bool                                                            | initial disabled state (data, not paint) |
+| bindings   | —                    | `"checked": "@form.x"`                                          | two-way (bool)                           |
+| events     | —                    | `on_change(checked: bool)`                                      |                                          |
+| states     | —                    | `hover`, `pressed`, `focus`, `disabled`, `checked`, `unchecked` |                                          |
+| a11y       | label required       | role `checkbox` / `switch`                                      |                                          |
 
 ### `radio` — box + group-exclusivity contract
 
@@ -291,25 +293,25 @@ two-way `value` binding must bind the **same state path** (enforced);
 selecting writes the radio's own `value` into it; the runtime
 unchecks the others; `checked` is derived per node (`bound == own value`).
 
-| prop     | required       | type                                                            | description                               |
-| -------- | -------------- | --------------------------------------------------------------- | ----------------------------------------- |
-| `group`  | yes            | string                                                          | exclusivity group (gpui-kit `RadioGroup`) |
-| `value`  | yes            | string                                                          | payload written into state when selected  |
-| bindings | —              | `"value": "@form.plan"`                                         | two-way, shared across the group          |
-| events   | —              | `on_change(value)`                                              | the radio's own value                     |
-| states   | —              | `hover`, `pressed`, `focus`, `disabled`, `checked`, `unchecked` |                                           |
-| a11y     | label required | role `radio`; enclosing container gets `radiogroup`             |                                           |
+| prop       | required             | type                                                            | description                               |
+| ---------- | -------------------- | --------------------------------------------------------------- | ----------------------------------------- |
+| `group`    | yes                  | string                                                          | exclusivity group (gpui-kit `RadioGroup`) |
+| `value`    | yes                  | string                                                          | payload written into state when selected  |
+| `disabled` | no (default `false`) | bool                                                            | initial disabled state (data, not paint)  |
+| bindings   | —                    | `"value": "@form.plan"`                                         | two-way, shared across the group          |
+| events     | —                    | `on_change(value)`                                              | the radio's own value                     |
+| states     | —                    | `hover`, `pressed`, `focus`, `disabled`, `checked`, `unchecked` |                                           |
+| a11y       | label required       | role `radio`; enclosing container gets `radiogroup`             |                                           |
 
-Full component + usage example: [ir-components.md](ir-components.md) and
-[../examples/full-project/components/radio_option.json](../examples/full-project/components/radio_option.json) /
-[../examples/full-project/frames/signup.json](../examples/full-project/frames/signup.json).
+Full component + usage example: [ir-components.md](ir-components.md) (inline snippets).
 
 ### `slider` — leaf + drag-quantization contract
 
-| prop                   | required         | type                                     | description      |
-| ---------------------- | ---------------- | ---------------------------------------- | ---------------- |
-| `min` / `max` / `step` | no (0 / 100 / 1) | number                                   |                  |
-| bindings               | —                | `"value": "@form.x"`                     | two-way (number) |
-| events                 | —                | `on_change(number)`                      |                  |
-| states                 | —                | `hover`, `focus`, `disabled`, `dragging` |                  |
-| a11y                   | label required   | role `slider`                            |                  |
+| prop                   | required             | type                                     | description                              |
+| ---------------------- | -------------------- | ---------------------------------------- | ---------------------------------------- |
+| `min` / `max` / `step` | no (0 / 100 / 1)     | number                                   |                                          |
+| `disabled`             | no (default `false`) | bool                                     | initial disabled state (data, not paint) |
+| bindings               | —                    | `"value": "@form.x"`                     | two-way (number)                         |
+| events                 | —                    | `on_change(number)`                      |                                          |
+| states                 | —                    | `hover`, `focus`, `disabled`, `dragging` |                                          |
+| a11y                   | label required       | role `slider`                            |                                          |

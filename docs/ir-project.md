@@ -54,12 +54,10 @@ Validated flatten example: [../examples/hello_tabs_proto/](../examples/hello_tab
 SurrealDB always stores the normalized JSON form. Assets are referenced by
 path/id and are **never inlined into the IR documents** — JSON has no binary embedding.
 
-Every `.json` document opens with its **root kind tag** — `Project(...)`,
-`Board(...)`, `Frame(...)`, `DesignSystem(...)`, `Theme(...)`,
-`ComponentRegistry(...)` —
-and the JSON twin carries the same tag as `{"<Kind>": ...}`, optionally
-preceded by a `$schema` hint at the file root
-([ir.md](ir.md) Formats). The tag lets the loader parse any file without being
+Every `.json` document opens with its **root kind tag** — `{"Project": ...}`,
+`{"Board": ...}`, `{"Frame": ...}`, `{"DesignSystem": ...}`, `{"Theme": ...}`,
+`{"ComponentRegistry": ...}` — optionally preceded by a `$schema` hint at the
+file root ([ir.md](ir.md) Formats). The tag lets the loader parse any file without being
 told its type first; ids are short and un-namespaced in files, and the
 SurrealDB record id is derived on ingest (table per kind).
 
@@ -88,12 +86,12 @@ finding. Validation only checks that an explicit size is non-zero.
 
 - Frame envelope: `viewport: ( preset: "desktop" )` or explicit size.
 - A board placement may **override** `viewport` (plus `mode` and `state`) to
-  show variants of the same frame — e.g. amoled mobile is the same frame with
-  `viewport: ( preset: "mobile" )` + `mode: "amoled"`, never a copy. Calling a
-  frame more than once in a board, each instance at its own size, is exactly
-  what the override is for (example:
-  [boards/main.json](../examples/full-project/boards/main.json)); the axes
-  `viewport` × `mode` × `state` compose freely per placement.
+  show variants of the same frame — e.g. the watch placement in
+  [hello.board.json](../examples/hello_tabs_proto/hello.board.json) re-renders
+  the same frame at an explicit `viewport: ( width: 396, height: 484 )`, never a
+  copy. Calling a frame more than once in a board, each instance at its own
+  size, is exactly what the override is for; the axes `viewport` × `mode` ×
+  `state` compose freely per placement.
 - Breakpoints key off the frame's **effective** viewport width — the
   placement's `viewport?` override when present, otherwise the frame's own
   `viewport` ([ir-lifecycle.md](ir-lifecycle.md)).
@@ -156,14 +154,14 @@ are variations inside it (`light`, `dark`, `amoled`, `catppuccin-latte`,
 subset of tokens in typed structs (`src/theme.rs`), so the generated schema
 covers the token content:
 
-| field            | required | type              | description                                                                        |
-| ---------------- | -------- | ----------------- | ---------------------------------------------------------------------------------- |
-| `schema_version` | yes      | semver            |                                                                                    |
-| `name`           | yes      | string            | theme name (`brand`); shared by the base and every override mode                   |
-| `mode`           | yes      | string            | mode name (`light`, `amoled`); the base mode document is the one with no `extends` |
-| `extends`        | no       | theme name        | base theme for an override mode; absent on the base mode document                  |
-| `description`    | no       | string            |                                                                                    |
-| `groups`         | no       | map group → group | token content, one level of groups                                                 |
+| field            | required | type              | description                                                                             |
+| ---------------- | -------- | ----------------- | --------------------------------------------------------------------------------------- |
+| `schema_version` | no       | semver            | optional; absent = inherits the project's version (centralized at the project root, §3) |
+| `name`           | yes      | string            | theme name (`brand`); shared by the base and every override mode                        |
+| `mode`           | yes      | string            | mode name (`light`, `amoled`); the base mode document is the one with no `extends`      |
+| `extends`        | no       | theme name        | base theme for an override mode; absent on the base mode document                       |
+| `description`    | no       | string            | human-readable description of the theme document                                        |
+| `groups`         | no       | map group → group | token content, one level of groups                                                      |
 
 Token content (DTCG subset, **one level of groups**): each group carries an
 optional inherited `$type` and a `tokens` map of name → leaf; each leaf
@@ -178,6 +176,8 @@ groups, `$extensions`, and `$root` are outside the subset.
 mode document of theme `brand` (`extends` absent; its `mode` — `light`
 here — is the mode frames reference by default); `themes/brand.<mode>.json`
 → the override document `(name: "brand", mode: <mode>, extends: "brand")`.
+Flatten exports use `<name>.theme.json` / `<name>.<mode>.theme.json` with the
+same mapping (§3).
 Workspace validation indexes the loaded theme documents by `(name, mode)`
 and rejects duplicates and missing bases (`ThemeSet::new`, `src/theme.rs`).
 
@@ -212,7 +212,7 @@ Validated example: [../examples/hello_tabs_proto/hello.board.json](../examples/h
 | field            | required                  | type                 | description                                                                             |
 | ---------------- | ------------------------- | -------------------- | --------------------------------------------------------------------------------------- |
 | `schema_version` | no                        | semver               | optional; absent = inherits the project's version (centralized at the project root, §3) |
-| `meta`           | yes                       | `( id, title, ... )` | e.g. `"main"`                                                                           |
+| `meta`           | yes                       | `( id, title? )`     | e.g. `"main"`                                                                           |
 | `parent`         | yes                       | `( project: "app" )` |                                                                                         |
 | `layout`         | no (default `"absolute"`) | `"absolute"`         | board canvas; frames positioned freely; only value supported in v1                      |
 | `background`     | no                        | token ref            | canvas background, e.g. `"$color.canvas"`                                               |
@@ -326,7 +326,7 @@ scan and the document pass — are collapsed.
 
 ## 7. Design system document (first-class, not a board)
 
-Validated example: [../examples/full-project/design_system.json](../examples/full-project/design_system.json).
+No example workspace carries a design system document yet; the snippets below show the shape.
 
 A design system is a document with sections — title/description, palette,
 fonts/typography, assets, and components. Each component entry is two columns:
@@ -400,7 +400,7 @@ component can be tried functioning, not just seen.
 ```
 
 The `chip` entry is the living example of the ref contract: no registry
-declares `chip`, so `proto validate examples/full-project` reports a warning
+declares `chip`, so validation reports a warning
 ("design-system entry ref `chip` does not resolve to a registered component or
 primitive") and exits 0 — the entry stays in the document and surfaces at
 render time.

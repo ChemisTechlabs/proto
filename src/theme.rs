@@ -53,6 +53,7 @@ pub struct Theme {
     /// Base theme name for an override mode; `None` on the base mode document.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extends: Option<String>,
+    /// Human-readable description of this theme document.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     /// Token content: one level of groups keyed by group name.
@@ -88,6 +89,7 @@ pub struct TokenLeaf {
     /// string (`"{group.name}"`, followed by [`ThemeSet::resolve_token`]).
     #[serde(rename = "$value")]
     pub value: IrValue,
+    /// DTCG `$description`: optional human-readable description of the token.
     #[serde(rename = "$description", default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
 }

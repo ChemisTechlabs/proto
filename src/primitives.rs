@@ -321,6 +321,7 @@ pub struct StackPosition {
     /// Anchor node id; `None` means the default center anchor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anchor: Option<String>,
+    /// Optional pixel offset from the anchor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offset: Option<crate::values::Position>,
 }
@@ -361,9 +362,13 @@ pub enum ButtonVariant {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Rect {
+    /// Left edge, in pixels.
     pub x: Number,
+    /// Top edge, in pixels.
     pub y: Number,
+    /// Width, in pixels.
     pub width: Number,
+    /// Height, in pixels.
     pub height: Number,
 }
 
@@ -371,7 +376,9 @@ pub struct Rect {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Point {
+    /// Horizontal focal coordinate.
     pub x: Number,
+    /// Vertical focal coordinate.
     pub y: Number,
 }
 
@@ -683,6 +690,7 @@ props_struct! {
             label: String,
             /// Typed look, mapped to theme tokens by the renderer.
             variant: ButtonVariant,
+            /// Start disabled (data, not paint).
             disabled: bool,
             box,
             sizing,
@@ -708,6 +716,7 @@ props_struct! {
             validator: FnName,
             /// Start read-only (the user cannot edit; the value still binds).
             readonly: bool,
+            /// Start disabled (data, not paint).
             disabled: bool,
             sizing,
         }
@@ -720,7 +729,9 @@ props_struct! {
     pub struct SelectProps {
         required {}
         optional {
+            /// Placeholder text shown when no value is selected.
             placeholder: String,
+            /// Start disabled (data, not paint).
             disabled: bool,
             sizing,
         }
@@ -734,6 +745,7 @@ props_struct! {
         optional {
             /// Convenience text; visuals are free children.
             label: String,
+            /// Start disabled (data, not paint).
             disabled: bool,
             box,
             sizing,
@@ -752,6 +764,7 @@ props_struct! {
             value: String,
         }
         optional {
+            /// Start disabled (data, not paint).
             disabled: bool,
             box,
             sizing,
@@ -765,7 +778,9 @@ props_struct! {
     pub struct SwitchProps {
         required {}
         optional {
+            /// Convenience text.
             label: String,
+            /// Start disabled (data, not paint).
             disabled: bool,
             box,
             sizing,
@@ -784,6 +799,7 @@ props_struct! {
             max: Number = Number::Int(100) => max_or_default,
             /// Default 1.
             step: Number = Number::Int(1) => step_or_default,
+            /// Start disabled (data, not paint).
             disabled: bool,
             sizing,
         }

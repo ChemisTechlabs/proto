@@ -16,9 +16,7 @@
         }
       },
       "additionalProperties": false,
-      "required": [
-        "Project"
-      ]
+      "required": ["Project"]
     },
     {
       "description": "Absolute canvas holding placements of frames.",
@@ -33,9 +31,7 @@
         }
       },
       "additionalProperties": false,
-      "required": [
-        "Board"
-      ]
+      "required": ["Board"]
     },
     {
       "description": "The IR document itself: envelope + node tree. Boxed: the frame is by\nfar the largest variant and `Document` moves around as a whole.",
@@ -50,9 +46,7 @@
         }
       },
       "additionalProperties": false,
-      "required": [
-        "Frame"
-      ]
+      "required": ["Frame"]
     },
     {
       "description": "Design system page: palette, typography, component entries.",
@@ -67,9 +61,7 @@
         }
       },
       "additionalProperties": false,
-      "required": [
-        "DesignSystem"
-      ]
+      "required": ["DesignSystem"]
     },
     {
       "description": "Typed theme document: one mode of a theme's tokens (DTCG subset).",
@@ -84,9 +76,7 @@
         }
       },
       "additionalProperties": false,
-      "required": [
-        "Theme"
-      ]
+      "required": ["Theme"]
     },
     {
       "description": "A registry file: version + map id -> component.",
@@ -101,9 +91,7 @@
         }
       },
       "additionalProperties": false,
-      "required": [
-        "ComponentRegistry"
-      ]
+      "required": ["ComponentRegistry"]
     }
   ],
   "$defs": {
@@ -112,30 +100,21 @@
       "type": "object",
       "properties": {
         "label": {
+          "description": "Required accessible label of interactive primitives.",
           "type": "string"
         },
         "role": {
           "description": "Defaults from the node type when omitted.",
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": ["string", "null"]
         }
       },
       "additionalProperties": false,
-      "required": [
-        "label"
-      ]
+      "required": ["label"]
     },
     "Align": {
       "description": "Cross-axis alignment of a box's children.",
       "type": "string",
-      "enum": [
-        "start",
-        "center",
-        "end",
-        "stretch"
-      ]
+      "enum": ["start", "center", "end", "stretch"]
     },
     "Board": {
       "description": "A board: absolute canvas (`layout: \"absolute\"`, the only value in v1).\nFrames are referenced through placements, never copied; frame documents\ncarry no `parent` back-reference.",
@@ -143,10 +122,7 @@
       "properties": {
         "background": {
           "description": "Canvas background token ref.",
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": ["string", "null"]
         },
         "frames": {
           "description": "Placements: the only frame references in the workspace.",
@@ -168,12 +144,10 @@
         },
         "layout": {
           "description": "Board canvas; defaults to `\"absolute\"`.",
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": ["string", "null"]
         },
         "meta": {
+          "description": "Board metadata (id, optional title).",
           "$ref": "#/$defs/BoardMeta"
         },
         "parent": {
@@ -193,40 +167,35 @@
         }
       },
       "additionalProperties": false,
-      "required": [
-        "meta",
-        "parent",
-        "frames"
-      ]
+      "required": ["meta", "parent", "frames"]
     },
     "BoardMeta": {
       "type": "object",
       "properties": {
         "id": {
+          "description": "Short, un-namespaced (`main`); the Surreal id `board:main` is derived.",
           "type": "string"
         },
         "title": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "description": "Optional display title of the board.",
+          "type": ["string", "null"]
         }
       },
       "additionalProperties": false,
-      "required": [
-        "id"
-      ]
+      "required": ["id"]
     },
     "Breakpoint": {
       "description": "A width range with id-keyed patches, applied by the canvas when the\nframe's effective viewport width is under `max`.",
       "type": "object",
       "properties": {
         "max": {
+          "description": "Apply the overrides when the effective viewport width is below this (px).",
           "type": "integer",
           "format": "uint32",
           "minimum": 0
         },
         "overrides": {
+          "description": "Id-keyed node patches applied within this width range.",
           "type": "object",
           "additionalProperties": {
             "$ref": "#/$defs/NodePatch"
@@ -234,9 +203,7 @@
         }
       },
       "additionalProperties": false,
-      "required": [
-        "max"
-      ]
+      "required": ["max"]
     },
     "ButtonProps": {
       "description": "`button` — box + press contract. `disabled` is the initial state; the\n`disabled` interaction state stays the styling layer.",
@@ -276,6 +243,7 @@
           ]
         },
         "disabled": {
+          "description": "Start disabled (data, not paint).",
           "anyOf": [
             {
               "$ref": "#/$defs/Prop_boolean"
@@ -478,11 +446,7 @@
     "ButtonVariant": {
       "description": "Typed look of a `button`; never a class (docs/ir-styles.md §2).",
       "type": "string",
-      "enum": [
-        "primary",
-        "secondary",
-        "ghost"
-      ]
+      "enum": ["primary", "secondary", "ghost"]
     },
     "CheckboxProps": {
       "description": "`checkbox` — box + toggle contract (two-way `checked` binding).",
@@ -522,6 +486,7 @@
           ]
         },
         "disabled": {
+          "description": "Start disabled (data, not paint).",
           "anyOf": [
             {
               "$ref": "#/$defs/Prop_boolean"
@@ -715,19 +680,19 @@
       "type": "object",
       "properties": {
         "states": {
+          "description": "Interaction state layers, keyed by state name.",
           "type": "object",
           "additionalProperties": {
             "$ref": "#/$defs/StateLayer"
           }
         },
         "style": {
+          "description": "Base paint bundle of the class.",
           "$ref": "#/$defs/Style"
         }
       },
       "additionalProperties": false,
-      "required": [
-        "style"
-      ]
+      "required": ["style"]
     },
     "Component": {
       "description": "A custom component: prop schema plus root node, built from primitives.\n\nMetadata (`title`, `description`, `usage`) is generic and travels with the\ncomponent (template sharing); the design system page inherits it\n(docs/ir-project.md §7). `variations` are the official presets, validated\nagainst `props_schema` at load.",
@@ -735,10 +700,7 @@
       "properties": {
         "description": {
           "description": "Generic description.",
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": ["string", "null"]
         },
         "events": {
           "description": "The component's event contract: event name -> one-line payload\ndescription (e.g. `\"on_press\" -> \"No payload; fired on press.\"`).\n`@events.x` holes in the body must be declared here, and a component\ninstance's `events` keys must be within this map (docs/ir-data-events.md\n§2: composites expose their own event names, forwarded to composing\nprimitives via `@events.x`). Default empty.",
@@ -760,17 +722,11 @@
         },
         "title": {
           "description": "Display title; inherited by the design system entry.",
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": ["string", "null"]
         },
         "usage": {
           "description": "Generic usage guidance.",
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": ["string", "null"]
         },
         "variations": {
           "description": "Official presets; map id -> preset (id is the address, order is not data).",
@@ -781,16 +737,14 @@
         }
       },
       "additionalProperties": false,
-      "required": [
-        "props_schema",
-        "root"
-      ]
+      "required": ["props_schema", "root"]
     },
     "ComponentRegistry": {
       "description": "A registry file (`components/*.json`, or the frame-local `components` map):\na version + a keyed map `id -> component`.\n\nThe id is the map key — short, un-namespaced; the SurrealDB record id\n(`component:<id>`) is derived on ingest. Uniqueness is structural: a\nduplicated id across files is a load error. The IR dialect version is\ncentralized at the project root (`project.json`); a registry may still\ncarry its own `schema_version`, gated when present.",
       "type": "object",
       "properties": {
         "components": {
+          "description": "Component definitions of this registry file, keyed by id.",
           "type": "object",
           "additionalProperties": {
             "$ref": "#/$defs/Component"
@@ -809,9 +763,7 @@
         }
       },
       "additionalProperties": false,
-      "required": [
-        "components"
-      ]
+      "required": ["components"]
     },
     "ContainerProps": {
       "description": "`container` — one rectangle: layout, scroll and spacing are props, never\nwrapper nodes. `page` is the conventional root alias and shares this\ncontract.",
@@ -1024,10 +976,7 @@
       "properties": {
         "assets": {
           "description": "Asset ids (logos/icons) shown in the DS.",
-          "type": [
-            "array",
-            "null"
-          ],
+          "type": ["array", "null"],
           "items": {
             "type": "string"
           }
@@ -1040,6 +989,7 @@
           }
         },
         "meta": {
+          "description": "Design system metadata (id, title, description).",
           "$ref": "#/$defs/DsMeta"
         },
         "palette": {
@@ -1054,6 +1004,7 @@
           ]
         },
         "parent": {
+          "description": "Typed parent reference to the project.",
           "$ref": "#/$defs/ParentRef"
         },
         "schema_version": {
@@ -1084,12 +1035,7 @@
         }
       },
       "additionalProperties": false,
-      "required": [
-        "meta",
-        "parent",
-        "theme",
-        "components"
-      ]
+      "required": ["meta", "parent", "theme", "components"]
     },
     "DsEntry": {
       "description": "One design system entry. `title`/`description`/`variations` override or\nextend what is inherited from the referenced component.",
@@ -1097,12 +1043,10 @@
       "properties": {
         "description": {
           "description": "Per-project usage override; defaults to the component's `description`.",
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": ["string", "null"]
         },
         "preview": {
+          "description": "Live preview config for this entry.",
           "anyOf": [
             {
               "$ref": "#/$defs/Preview"
@@ -1118,10 +1062,7 @@
         },
         "title": {
           "description": "Display title; defaults to the component's `title`.",
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": ["string", "null"]
         },
         "variations": {
           "description": "Extra per-project demos on top of the component's official variations.",
@@ -1132,33 +1073,26 @@
         }
       },
       "additionalProperties": false,
-      "required": [
-        "ref"
-      ]
+      "required": ["ref"]
     },
     "DsMeta": {
       "type": "object",
       "properties": {
         "description": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "description": "Short description of the design system.",
+          "type": ["string", "null"]
         },
         "id": {
+          "description": "Short, un-namespaced (`default`); the Surreal record id is derived from it.",
           "type": "string"
         },
         "title": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "description": "Display title of the design system page.",
+          "type": ["string", "null"]
         }
       },
       "additionalProperties": false,
-      "required": [
-        "id"
-      ]
+      "required": ["id"]
     },
     "FnName": {
       "description": "A named Rhai function reference (`fn:name`), used by `text_input.validator`.",
@@ -1239,10 +1173,7 @@
         },
         "title": {
           "description": "Editor label / layers tree.",
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": ["string", "null"]
         },
         "viewport": {
           "description": "Render rectangle; required — only the frame has a real size.",
@@ -1250,12 +1181,7 @@
         }
       },
       "additionalProperties": false,
-      "required": [
-        "id",
-        "theme",
-        "viewport",
-        "root"
-      ]
+      "required": ["id", "theme", "viewport", "root"]
     },
     "FrameData": {
       "description": "Frame data: `source` names the kind, the rest of the fields depend on it\n(`mock` + fixtures/schema, `inline` + value, `api` + endpoint).",
@@ -1263,24 +1189,18 @@
       "properties": {
         "endpoint": {
           "description": "Production endpoint (`source: \"api\"`).",
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": ["string", "null"]
         },
         "fixtures": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "description": "Path to the mock fixtures file (`source: \"mock\"`).",
+          "type": ["string", "null"]
         },
         "schema": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "description": "Path to the schema validating the fixtures (`source: \"mock\"`).",
+          "type": ["string", "null"]
         },
         "source": {
+          "description": "Data source kind: `\"mock\"`, `\"inline\"`, or `\"api\"`.",
           "type": "string"
         },
         "value": {
@@ -1296,21 +1216,21 @@
         }
       },
       "additionalProperties": false,
-      "required": [
-        "source"
-      ]
+      "required": ["source"]
     },
     "FrameState": {
       "description": "A named frame state: state values plus id-keyed node patches.\nNot node interaction states — whole-document presentation scenarios.",
       "type": "object",
       "properties": {
         "overrides": {
+          "description": "Id-keyed node patches applied while this state is active.",
           "type": "object",
           "additionalProperties": {
             "$ref": "#/$defs/NodePatch"
           }
         },
         "state": {
+          "description": "State variable values of this preset, keyed by state path.",
           "type": "object",
           "additionalProperties": {
             "$ref": "#/$defs/IrValue"
@@ -1323,19 +1243,18 @@
       "type": "object",
       "properties": {
         "size": {
+          "description": "Snap grid cell size (px).",
           "type": "integer",
           "format": "uint32",
           "minimum": 0
         },
         "visible": {
+          "description": "Whether the grid is visible while editing.",
           "type": "boolean"
         }
       },
       "additionalProperties": false,
-      "required": [
-        "size",
-        "visible"
-      ]
+      "required": ["size", "visible"]
     },
     "GridTrack": {
       "description": "One grid track: `{ \"track\": \"fill\" }`, `{ \"track\": \"fixed\", \"value\": 120 }`,\n`{ \"track\": \"adaptive\", \"min\": 140 }`.",
@@ -1351,10 +1270,7 @@
               "$ref": "#/$defs/Number"
             }
           },
-          "required": [
-            "track",
-            "value"
-          ]
+          "required": ["track", "value"]
         },
         {
           "type": "object",
@@ -1364,9 +1280,7 @@
               "const": "fill"
             }
           },
-          "required": [
-            "track"
-          ]
+          "required": ["track"]
         },
         {
           "type": "object",
@@ -1379,10 +1293,7 @@
               "const": "adaptive"
             }
           },
-          "required": [
-            "track",
-            "min"
-          ]
+          "required": ["track", "min"]
         }
       ]
     },
@@ -1495,20 +1406,12 @@
         }
       },
       "additionalProperties": false,
-      "required": [
-        "src"
-      ]
+      "required": ["src"]
     },
     "InputType": {
       "description": "Keyboard/validation kind of a `text_input`.",
       "type": "string",
-      "enum": [
-        "text",
-        "email",
-        "password",
-        "number",
-        "search"
-      ]
+      "enum": ["text", "email", "password", "number", "search"]
     },
     "IrValue": {
       "description": "Untyped value of a style entry, a state default, or inline data.\n\nProp values are typed by [`crate::primitives::Props`]; this type remains\nfor style entries, state defaults, select option values, variation props,\nand inline `data.value`. Map vs list mirrors the JSON form: maps are keyed\nby id (order is not data), lists keep declared order.\n\nThe `Int`/`Float` split is **semantic**, not syntactic sugar: whole\nnumbers must be written as bare integers, and `1` vs `1.0` are distinct\nvalues for diffing (a patch that changes `1` to `1.0` is a real change).\nNon-finite floats (NaN, ±∞) cannot arrive from JSON; values built in code\nare meant to be rejected by validation (a later wave adds that check).",
@@ -1550,23 +1453,12 @@
     "Justify": {
       "description": "Main-axis distribution of a box's children.",
       "type": "string",
-      "enum": [
-        "start",
-        "center",
-        "end",
-        "between",
-        "around"
-      ]
+      "enum": ["start", "center", "end", "between", "around"]
     },
     "Layout": {
       "description": "Main-axis layout of a box (docs/ir-styles.md §1).",
       "type": "string",
-      "enum": [
-        "row",
-        "column",
-        "grid",
-        "stack"
-      ]
+      "enum": ["row", "column", "grid", "stack"]
     },
     "Measure": {
       "description": "`min/max_width/height`: a token ref or a literal number.",
@@ -1669,26 +1561,22 @@
         },
         "visible": {
           "description": "Two spellings, no expressions: `@path` (a state ref) or `fn:name` (a\nnamed Rhai fn) — the `fn:` prefix distinguishes a function reference\nfrom a state path.",
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": ["string", "null"]
         }
       },
       "additionalProperties": false,
-      "required": [
-        "id",
-        "type"
-      ]
+      "required": ["id", "type"]
     },
     "NodePatch": {
       "description": "Id-keyed node patch used by state layers, frame states, and breakpoints.\nA patch is a partial overlay applied on top of the node at runtime, so\n`props`/`style` are the typed partial shapes (all fields optional).\n\nA patch has no `type` field to dispatch on, so `props` disambiguation is\ncontent-based ([`Props`]'s own `Deserialize`: a single-key object whose\nkey is a primitive name parses as tagged primitive props, anything else as\na component map) and is checked against the target node's type at\nvalidation time (a later wave implements that check).",
       "type": "object",
       "properties": {
         "props": {
+          "description": "Partial props overlay merged on top of the node's own props.",
           "$ref": "#/$defs/Props"
         },
         "style": {
+          "description": "Partial style overlay merged on top of the node's own style.",
           "$ref": "#/$defs/Style"
         }
       },
@@ -1710,13 +1598,7 @@
     "ObjectFit": {
       "description": "Object-fit of an `image`.",
       "type": "string",
-      "enum": [
-        "fill",
-        "cover",
-        "contain",
-        "none",
-        "scale-down"
-      ]
+      "enum": ["fill", "cover", "contain", "none", "scale-down"]
     },
     "OverlayProps": {
       "description": "`overlay` — box that escapes the flow: window-relative placement, focus\ntrap, modal export (docs/ir-primitives.md, `overlay`).",
@@ -1950,13 +1832,12 @@
       "type": "object",
       "properties": {
         "project": {
+          "description": "Id of the project this document belongs to (`\"app\"`).",
           "type": "string"
         }
       },
       "additionalProperties": false,
-      "required": [
-        "project"
-      ]
+      "required": ["project"]
     },
     "Placement": {
       "description": "One frame placement: re-render the SAME frame with orthogonal overrides\n(viewport x mode x state compose freely per placement).",
@@ -1967,24 +1848,20 @@
           "type": "string"
         },
         "id": {
+          "description": "Short placement id, unique within the board (`\"login-desktop\"`).",
           "type": "string"
         },
         "mode": {
           "description": "Override of the frame's theme mode.",
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": ["string", "null"]
         },
         "position": {
+          "description": "`( x, y )` offset on the absolute canvas.",
           "$ref": "#/$defs/Position"
         },
         "state": {
           "description": "Named frame state to preview.",
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": ["string", "null"]
         },
         "viewport": {
           "description": "Override of the frame's viewport (selects, never declares).",
@@ -1999,46 +1876,40 @@
         }
       },
       "additionalProperties": false,
-      "required": [
-        "id",
-        "frame",
-        "position"
-      ]
+      "required": ["id", "frame", "position"]
     },
     "Point": {
       "description": "Focal point of an `image` (`image.position`).",
       "type": "object",
       "properties": {
         "x": {
+          "description": "Horizontal focal coordinate.",
           "$ref": "#/$defs/Number"
         },
         "y": {
+          "description": "Vertical focal coordinate.",
           "$ref": "#/$defs/Number"
         }
       },
       "additionalProperties": false,
-      "required": [
-        "x",
-        "y"
-      ]
+      "required": ["x", "y"]
     },
     "Position": {
       "description": "Position on the absolute board canvas (px).",
       "type": "object",
       "properties": {
         "x": {
+          "description": "Horizontal board coordinate, in px.",
           "type": "integer",
           "format": "int64"
         },
         "y": {
+          "description": "Vertical board coordinate, in px.",
           "type": "integer",
           "format": "int64"
         }
       },
-      "required": [
-        "x",
-        "y"
-      ]
+      "required": ["x", "y"]
     },
     "Preview": {
       "description": "Live preview config; per-entry layout (no global layout).",
@@ -2057,10 +1928,7 @@
         },
         "modes": {
           "description": "Modes the user can switch between; default = all modes of the theme.",
-          "type": [
-            "array",
-            "null"
-          ],
+          "type": ["array", "null"],
           "items": {
             "type": "string"
           }
@@ -2083,9 +1951,11 @@
       "type": "object",
       "properties": {
         "props": {
+          "description": "Container props wrapping the component in the preview.",
           "$ref": "#/$defs/Props"
         },
         "style": {
+          "description": "Container style wrapping the component in the preview.",
           "$ref": "#/$defs/Style"
         }
       },
@@ -2095,21 +1965,20 @@
       "type": "object",
       "properties": {
         "max_height": {
+          "description": "Maximum preview canvas height (px).",
           "type": "integer",
           "format": "uint32",
           "minimum": 0
         },
         "max_width": {
+          "description": "Maximum preview canvas width (px); the component sizes itself within it.",
           "type": "integer",
           "format": "uint32",
           "minimum": 0
         }
       },
       "additionalProperties": false,
-      "required": [
-        "max_width",
-        "max_height"
-      ]
+      "required": ["max_width", "max_height"]
     },
     "PrimitiveProps": {
       "description": "The props of a primitive node, externally tagged by the primitive name:\n`\"props\": {\"button\": {\"label\": \"Save\", \"variant\": \"primary\"}}`.\n\n`page` shares the `container` contract. Each variant is its own `$defs`\nentry in the combined schema.",
@@ -2122,9 +1991,7 @@
             }
           },
           "additionalProperties": false,
-          "required": [
-            "page"
-          ]
+          "required": ["page"]
         },
         {
           "type": "object",
@@ -2134,9 +2001,7 @@
             }
           },
           "additionalProperties": false,
-          "required": [
-            "container"
-          ]
+          "required": ["container"]
         },
         {
           "type": "object",
@@ -2146,9 +2011,7 @@
             }
           },
           "additionalProperties": false,
-          "required": [
-            "text"
-          ]
+          "required": ["text"]
         },
         {
           "type": "object",
@@ -2158,9 +2021,7 @@
             }
           },
           "additionalProperties": false,
-          "required": [
-            "image"
-          ]
+          "required": ["image"]
         },
         {
           "type": "object",
@@ -2170,9 +2031,7 @@
             }
           },
           "additionalProperties": false,
-          "required": [
-            "overlay"
-          ]
+          "required": ["overlay"]
         },
         {
           "type": "object",
@@ -2182,9 +2041,7 @@
             }
           },
           "additionalProperties": false,
-          "required": [
-            "button"
-          ]
+          "required": ["button"]
         },
         {
           "type": "object",
@@ -2194,9 +2051,7 @@
             }
           },
           "additionalProperties": false,
-          "required": [
-            "text_input"
-          ]
+          "required": ["text_input"]
         },
         {
           "type": "object",
@@ -2206,9 +2061,7 @@
             }
           },
           "additionalProperties": false,
-          "required": [
-            "select"
-          ]
+          "required": ["select"]
         },
         {
           "type": "object",
@@ -2218,9 +2071,7 @@
             }
           },
           "additionalProperties": false,
-          "required": [
-            "checkbox"
-          ]
+          "required": ["checkbox"]
         },
         {
           "type": "object",
@@ -2230,9 +2081,7 @@
             }
           },
           "additionalProperties": false,
-          "required": [
-            "radio"
-          ]
+          "required": ["radio"]
         },
         {
           "type": "object",
@@ -2242,9 +2091,7 @@
             }
           },
           "additionalProperties": false,
-          "required": [
-            "switch"
-          ]
+          "required": ["switch"]
         },
         {
           "type": "object",
@@ -2254,9 +2101,7 @@
             }
           },
           "additionalProperties": false,
-          "required": [
-            "slider"
-          ]
+          "required": ["slider"]
         }
       ]
     },
@@ -2266,10 +2111,7 @@
       "properties": {
         "assets_root": {
           "description": "Base dir for the asset registry. Absent = no assets.",
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": ["string", "null"]
         },
         "boards": {
           "description": "Explicit board list; order = menu order; missing file = load error.\nThe list is the board set: boards load exclusively from it.",
@@ -2280,10 +2122,7 @@
         },
         "components_dir": {
           "description": "Directory scanned at import for project components. Absent = no\nproject component registry.",
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": ["string", "null"]
         },
         "defaults": {
           "description": "Theme/mode defaults for frames and placements that don't override.\nNo viewport: size lives exclusively on the frame.",
@@ -2291,22 +2130,17 @@
         },
         "design_system": {
           "description": "Path to the design system document.",
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": ["string", "null"]
         },
         "frames": {
           "description": "Explicit frame list (paths). Absent = the loader discovers frame\ndocuments by scanning the project directory.",
-          "type": [
-            "array",
-            "null"
-          ],
+          "type": ["array", "null"],
           "items": {
             "type": "string"
           }
         },
         "meta": {
+          "description": "Workspace metadata (id, name, author, timestamps).",
           "$ref": "#/$defs/ProjectMeta"
         },
         "schema_version": {
@@ -2315,22 +2149,14 @@
         },
         "themes": {
           "description": "Explicit theme list (paths). Absent = the loader discovers theme\ndocuments by scanning the project directory.",
-          "type": [
-            "array",
-            "null"
-          ],
+          "type": ["array", "null"],
           "items": {
             "type": "string"
           }
         }
       },
       "additionalProperties": false,
-      "required": [
-        "schema_version",
-        "meta",
-        "defaults",
-        "boards"
-      ]
+      "required": ["schema_version", "meta", "defaults", "boards"]
     },
     "ProjectDefaults": {
       "type": "object",
@@ -2345,18 +2171,17 @@
         }
       },
       "additionalProperties": false,
-      "required": [
-        "theme",
-        "mode"
-      ]
+      "required": ["theme", "mode"]
     },
     "ProjectMeta": {
       "type": "object",
       "properties": {
         "author": {
+          "description": "Author handle or name.",
           "type": "string"
         },
         "created": {
+          "description": "Creation date (`yyyy-mm-dd`).",
           "type": "string"
         },
         "id": {
@@ -2364,20 +2189,16 @@
           "type": "string"
         },
         "name": {
+          "description": "Display name of the project.",
           "type": "string"
         },
         "updated": {
+          "description": "Last update date (`yyyy-mm-dd`).",
           "type": "string"
         }
       },
       "additionalProperties": false,
-      "required": [
-        "id",
-        "name",
-        "author",
-        "created",
-        "updated"
-      ]
+      "required": ["id", "name", "author", "created", "updated"]
     },
     "Prop_Align": {
       "anyOf": [
@@ -2645,6 +2466,7 @@
           ]
         },
         "disabled": {
+          "description": "Start disabled (data, not paint).",
           "anyOf": [
             {
               "$ref": "#/$defs/Prop_boolean"
@@ -2829,35 +2651,31 @@
         }
       },
       "additionalProperties": false,
-      "required": [
-        "group",
-        "value"
-      ]
+      "required": ["group", "value"]
     },
     "Rect": {
       "description": "Local cropping rectangle of an imported `image`.",
       "type": "object",
       "properties": {
         "height": {
+          "description": "Height, in pixels.",
           "$ref": "#/$defs/Number"
         },
         "width": {
+          "description": "Width, in pixels.",
           "$ref": "#/$defs/Number"
         },
         "x": {
+          "description": "Left edge, in pixels.",
           "$ref": "#/$defs/Number"
         },
         "y": {
+          "description": "Top edge, in pixels.",
           "$ref": "#/$defs/Number"
         }
       },
       "additionalProperties": false,
-      "required": [
-        "x",
-        "y",
-        "width",
-        "height"
-      ]
+      "required": ["x", "y", "width", "height"]
     },
     "Repeat": {
       "description": "Declarative iteration: `{ \"repeat\": { \"over\": \"@data.users\", \"as\": \"row\", \"key\": \"id\" } }`.",
@@ -2877,11 +2695,7 @@
         }
       },
       "additionalProperties": false,
-      "required": [
-        "over",
-        "as",
-        "key"
-      ]
+      "required": ["over", "as", "key"]
     },
     "SchemaVersion": {
       "description": "Document schema version (semver: major = incompatible, minor = additive).\n\nSerialized as a plain string. The migration chain (`v1 -> v2 -> ...`)\ndispatches on this value at load.",
@@ -2890,35 +2704,27 @@
     "Scroll": {
       "description": "Scroll behaviour of a box; the canvas draws the scrollbar itself.",
       "type": "string",
-      "enum": [
-        "none",
-        "vertical",
-        "horizontal",
-        "both"
-      ]
+      "enum": ["none", "vertical", "horizontal", "both"]
     },
     "SelectItem": {
       "description": "One static option item of a `select`.",
       "type": "object",
       "properties": {
         "disabled": {
-          "type": [
-            "boolean",
-            "null"
-          ]
+          "description": "When true, the option cannot be selected; defaults to false.",
+          "type": ["boolean", "null"]
         },
         "label": {
+          "description": "Text displayed for this option.",
           "type": "string"
         },
         "value": {
+          "description": "Value written to the binding when the option is selected.",
           "$ref": "#/$defs/IrValue"
         }
       },
       "additionalProperties": false,
-      "required": [
-        "value",
-        "label"
-      ]
+      "required": ["value", "label"]
     },
     "SelectOptions": {
       "description": "`select` option list — data, not nodes (docs/ir-primitives.md, `select`).\n\nThree forms: a plain data ref, a data-driven mapping (optionally with a\nper-option node `template`), or static inline `items`.\n\n`deny_unknown_fields` sits on the enum container: serde applies it to\neach struct variant of an untagged enum, so mixed-shape objects (keys\nfrom two forms at once) are parse errors instead of silently dropping\nkeys.",
@@ -2937,16 +2743,10 @@
             },
             "disabled": {
               "description": "Optional disabled mapping (`@c.disabled`).",
-              "type": [
-                "string",
-                "null"
-              ]
+              "type": ["string", "null"]
             },
             "items": {
-              "type": [
-                "array",
-                "null"
-              ],
+              "type": ["array", "null"],
               "items": {
                 "$ref": "#/$defs/SelectItem"
               }
@@ -2956,17 +2756,11 @@
             },
             "over": {
               "description": "Data ref source; or `items` as in [`SelectOptions::Inline`].",
-              "type": [
-                "string",
-                "null"
-              ]
+              "type": ["string", "null"]
             },
             "template": {
               "description": "Node tree rendered per option; scope `@<alias>` + `@option.*`.",
-              "type": [
-                "array",
-                "null"
-              ],
+              "type": ["array", "null"],
               "items": {
                 "$ref": "#/$defs/Node"
               }
@@ -2977,11 +2771,7 @@
             }
           },
           "additionalProperties": false,
-          "required": [
-            "as",
-            "value",
-            "label"
-          ]
+          "required": ["as", "value", "label"]
         },
         {
           "description": "`{ \"items\": [...] }`",
@@ -2995,9 +2785,7 @@
             }
           },
           "additionalProperties": false,
-          "required": [
-            "items"
-          ]
+          "required": ["items"]
         }
       ]
     },
@@ -3006,6 +2794,7 @@
       "type": "object",
       "properties": {
         "disabled": {
+          "description": "Start disabled (data, not paint).",
           "anyOf": [
             {
               "$ref": "#/$defs/Prop_boolean"
@@ -3071,6 +2860,7 @@
           ]
         },
         "placeholder": {
+          "description": "Placeholder text shown when no value is selected.",
           "anyOf": [
             {
               "$ref": "#/$defs/Prop_string"
@@ -3120,10 +2910,7 @@
               "$ref": "#/$defs/Number"
             }
           },
-          "required": [
-            "mode",
-            "value"
-          ]
+          "required": ["mode", "value"]
         },
         {
           "description": "Expand to what the parent gives.",
@@ -3134,9 +2921,7 @@
               "const": "fill"
             }
           },
-          "required": [
-            "mode"
-          ]
+          "required": ["mode"]
         },
         {
           "description": "Intrinsic size.",
@@ -3147,9 +2932,7 @@
               "const": "hug"
             }
           },
-          "required": [
-            "mode"
-          ]
+          "required": ["mode"]
         }
       ]
     },
@@ -3158,6 +2941,7 @@
       "type": "object",
       "properties": {
         "disabled": {
+          "description": "Start disabled (data, not paint).",
           "anyOf": [
             {
               "$ref": "#/$defs/Prop_boolean"
@@ -3291,12 +3075,10 @@
       "properties": {
         "anchor": {
           "description": "Anchor node id; `None` means the default center anchor.",
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": ["string", "null"]
         },
         "offset": {
+          "description": "Optional pixel offset from the anchor.",
           "anyOf": [
             {
               "$ref": "#/$defs/Position"
@@ -3326,9 +3108,7 @@
               "$ref": "#/$defs/Style"
             }
           },
-          "required": [
-            "style"
-          ]
+          "required": ["style"]
         },
         {
           "description": "Sugar form: style entries applied to the node itself.",
@@ -3341,17 +3121,16 @@
       "type": "object",
       "properties": {
         "default": {
+          "description": "Initial value of the state variable.",
           "$ref": "#/$defs/IrValue"
         },
         "type": {
+          "description": "Value type name (`\"string\"`, `\"number\"`, `\"bool\"`); serialized as `type`.",
           "type": "string"
         }
       },
       "additionalProperties": false,
-      "required": [
-        "type",
-        "default"
-      ]
+      "required": ["type", "default"]
     },
     "Style": {
       "description": "Per-node (or per-class) paint overrides. Every field is optional; an empty\nstyle serializes as `{}` and is omitted by the parent structs. Unknown\nkeys are parse errors (`deny_unknown_fields`).",
@@ -3530,6 +3309,7 @@
           ]
         },
         "disabled": {
+          "description": "Start disabled (data, not paint).",
           "anyOf": [
             {
               "$ref": "#/$defs/Prop_boolean"
@@ -3573,6 +3353,7 @@
           ]
         },
         "label": {
+          "description": "Convenience text.",
           "anyOf": [
             {
               "$ref": "#/$defs/Prop_string"
@@ -3722,6 +3503,7 @@
       "type": "object",
       "properties": {
         "disabled": {
+          "description": "Start disabled (data, not paint).",
           "anyOf": [
             {
               "$ref": "#/$defs/Prop_boolean"
@@ -3942,26 +3724,19 @@
         }
       },
       "additionalProperties": false,
-      "required": [
-        "content"
-      ]
+      "required": ["content"]
     },
     "Theme": {
       "description": "A typed theme document: one mode of one theme (`{\"Theme\": {...}}`).\n\nThe base mode document carries `extends: None`; an override mode document\nnames its base theme in `extends`. A [`ThemeRef`] `{ name, mode }`\nselects exactly one document — the one indexed by that pair; an unknown\nname or mode is an error, never a silent fallback — which then cascades\nper token over its `extends` base.",
       "type": "object",
       "properties": {
         "description": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "description": "Human-readable description of this theme document.",
+          "type": ["string", "null"]
         },
         "extends": {
           "description": "Base theme name for an override mode; `None` on the base mode document.",
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": ["string", "null"]
         },
         "groups": {
           "description": "Token content: one level of groups keyed by group name.",
@@ -3991,27 +3766,23 @@
         }
       },
       "additionalProperties": false,
-      "required": [
-        "name",
-        "mode"
-      ]
+      "required": ["name", "mode"]
     },
     "ThemeRef": {
       "description": "Theme reference: `theme: ( name: \"brand\", mode: \"light\" )`.",
       "type": "object",
       "properties": {
         "mode": {
+          "description": "Mode name (`\"light\"`); selects one mode document of the theme.",
           "type": "string"
         },
         "name": {
+          "description": "Theme name (`\"brand\"`); selects the theme document.",
           "type": "string"
         }
       },
       "additionalProperties": false,
-      "required": [
-        "name",
-        "mode"
-      ]
+      "required": ["name", "mode"]
     },
     "Token": {
       "description": "A DTCG token reference (`$group.name`). The prefix is checked at parse; the\nreference itself is resolved in pipeline step 6.",
@@ -4023,10 +3794,7 @@
       "properties": {
         "$type": {
           "description": "DTCG `$type` inherited by every leaf without its own `$type`.",
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": ["string", "null"]
         },
         "tokens": {
           "description": "Token name -> leaf.",
@@ -4043,17 +3811,12 @@
       "type": "object",
       "properties": {
         "$description": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "description": "DTCG `$description`: optional human-readable description of the token.",
+          "type": ["string", "null"]
         },
         "$type": {
           "description": "Per-leaf `$type` override of the group's `$type`.",
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": ["string", "null"]
         },
         "$value": {
           "description": "The token value: a scalar, a composite map/list, or a DTCG alias\nstring (`\"{group.name}\"`, followed by [`ThemeSet::resolve_token`]).",
@@ -4061,51 +3824,45 @@
         }
       },
       "additionalProperties": false,
-      "required": [
-        "$value"
-      ]
+      "required": ["$value"]
     },
     "TokenSection": {
       "description": "A token-group section: `( theme: \"brand\", groups: [\"color\"] )`.",
       "type": "object",
       "properties": {
         "groups": {
+          "description": "Token group names rendered in this section (e.g. `[\"color\"]`).",
           "type": "array",
           "items": {
             "type": "string"
           }
         },
         "theme": {
+          "description": "Theme name the token groups are read from.",
           "type": "string"
         }
       },
       "additionalProperties": false,
-      "required": [
-        "theme",
-        "groups"
-      ]
+      "required": ["theme", "groups"]
     },
     "Variation": {
       "description": "A named preset of a component: documentation plus a props bundle.\n\nShared by the component's official `variations` and the design system\nentry's extra per-project demos. Props are validated against\n`props_schema` at load.",
       "type": "object",
       "properties": {
         "description": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "description": "Description of the preset shown on the design system page.",
+          "type": ["string", "null"]
         },
         "props": {
+          "description": "Preset prop values, validated against the component's `props_schema`.",
           "type": "object",
           "additionalProperties": {
             "$ref": "#/$defs/IrValue"
           }
         },
         "title": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "description": "Display title of the preset for the design system page.",
+          "type": ["string", "null"]
         }
       },
       "additionalProperties": false
@@ -4122,9 +3879,7 @@
             }
           },
           "additionalProperties": false,
-          "required": [
-            "preset"
-          ]
+          "required": ["preset"]
         },
         {
           "description": "`{ \"width\": 1440, \"height\": 900 }`",
@@ -4142,22 +3897,14 @@
             }
           },
           "additionalProperties": false,
-          "required": [
-            "width",
-            "height"
-          ]
+          "required": ["width", "height"]
         }
       ]
     },
     "ViewportPreset": {
       "description": "Named viewport preset (docs/ir-project.md §2): desktop 1440x900,\nlaptop 1280x800, tablet 834x1112, mobile 390x844. Unknown presets are\nparse errors, so the validator's preset list check is redundant with\nthis enum.",
       "type": "string",
-      "enum": [
-        "desktop",
-        "laptop",
-        "tablet",
-        "mobile"
-      ]
+      "enum": ["desktop", "laptop", "tablet", "mobile"]
     }
   }
 }
