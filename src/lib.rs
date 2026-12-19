@@ -14,6 +14,8 @@
 //!
 //! Reference: docs/ir.md and the per-topic pages under docs/.
 
+#[cfg(feature = "gui")]
+pub mod canvas;
 pub mod component;
 pub mod document;
 pub mod loader;
@@ -108,7 +110,8 @@ mod tests {
             assert_eq!(doc.kind(), *kind, "{path}");
         }
 
-        let doc = Document::from_json(&example("component_catalog_proto/catalog.frame.json")).unwrap();
+        let doc =
+            Document::from_json(&example("component_catalog_proto/catalog.frame.json")).unwrap();
         assert_eq!(doc.kind(), "Frame");
         assert_eq!(doc.id(), Some("catalog"));
     }

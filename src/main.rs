@@ -10,7 +10,7 @@
 //!   every validation finding; exit 0 when no Error-severity finding exists,
 //!   1 otherwise, 2 on load errors.
 
-use proto::{Document, IrError, Severity, schema, validate_workspace};
+use proto::{Document, Severity, schema, validate_workspace};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -127,7 +127,7 @@ fn validate_command(dir: &str) -> ExitCode {
     let findings = validate_workspace(&workspace);
     let mut errors = 0usize;
     for finding in &findings {
-        println!("{}", format_finding(finding));
+        println!("{}", finding.format_finding());
         if finding.severity == Severity::Error {
             errors += 1;
         }
@@ -137,24 +137,6 @@ fn validate_command(dir: &str) -> ExitCode {
     } else {
         ExitCode::FAILURE
     }
-}
-
-/// One finding line: `severity path: [Kind] message`; warnings carry the
-/// distinct `warning` prefix.
-fn format_finding(finding: &IrError) -> String {
-    let location = if finding.path.is_empty() {
-        "[document]".to_string()
-    } else {
-        finding.path.join("/")
-    };
-    let severity = match finding.severity {
-        Severity::Error => "error",
-        Severity::Warning => "warning",
-    };
-    format!(
-        "{severity} {location}: [{:?}] {}",
-        finding.kind, finding.message
-    )
 }
 
 /// One-line summary of a parsed document.
@@ -218,29 +200,5 @@ mod tests {
         ] {
             assert_eq!(parse_args(&args(list)), Err(USAGE), "{list:?}");
         }
-    }
-
-    #[test]
-    fn finding_lines_carry_severity_path_kind_and_message() {
-        let error = IrError::new(
-            &["root".into(), "title".into()],
-            proto::IrErrorKind::BadData,
-            "boom",
-        );
-        assert_eq!(format_finding(&error), "error root/title: [BadData] boom");
-        let warning = IrError::warning(
-            &["components".into(), "0".into()],
-            proto::IrErrorKind::UnresolvedRef,
-            "boom",
-        );
-        assert_eq!(
-            format_finding(&warning),
-            "warning components/0: [UnresolvedRef] boom"
-        );
-        let document_level = IrError::new(&[], proto::IrErrorKind::BadVersion, "boom");
-        assert_eq!(
-            format_finding(&document_level),
-            "error [document]: [BadVersion] boom"
-        );
     }
 }

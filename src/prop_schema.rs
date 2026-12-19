@@ -184,7 +184,10 @@ impl RecordShape {
     /// matching value and no undeclared fields.
     fn check_record(&self, item: &IrValue) -> Result<(), String> {
         let IrValue::Map(entries) = item else {
-            return Err(format!("expected a record map, found {}", value_shape(item)));
+            return Err(format!(
+                "expected a record map, found {}",
+                value_shape(item)
+            ));
         };
         for (name, expr) in &self.fields {
             match entries.get(name) {
@@ -311,9 +314,7 @@ impl<'a> Parser<'a> {
         if self.read_keyword("list")? {
             return self.parse_list();
         }
-        Err(self.error(
-            "expected `string`, `number`, `bool`, `enum(...)` or `list<{...}>`",
-        ))
+        Err(self.error("expected `string`, `number`, `bool`, `enum(...)` or `list<{...}>`"))
     }
 
     fn parse_enum(&mut self) -> Result<TypeExpr, SchemaError> {
@@ -419,7 +420,8 @@ mod tests {
         );
 
         // Field types recurse.
-        let TypeExpr::List(shape) = parse("list<{ kind: enum(a, b), tags: list<{ name: string }> }>")
+        let TypeExpr::List(shape) =
+            parse("list<{ kind: enum(a, b), tags: list<{ name: string }> }>")
         else {
             panic!("expected a list expression");
         };
@@ -427,10 +429,7 @@ mod tests {
             shape.fields.get("kind"),
             Some(&TypeExpr::Enum(vec!["a".into(), "b".into()]))
         );
-        assert!(matches!(
-            shape.fields.get("tags"),
-            Some(TypeExpr::List(_))
-        ));
+        assert!(matches!(shape.fields.get("tags"), Some(TypeExpr::List(_))));
     }
 
     #[test]
@@ -438,20 +437,20 @@ mod tests {
         for source in [
             "",
             "  ",
-            "text",                 // unknown scalar
-            "stringy",              // keyword prefix of a longer identifier
-            "enum",                 // missing parentheses
-            "enum()",               // empty member list
-            "enum(a,)",             // trailing comma
-            "enum(a",               // unclosed
-            "enum(a) extra",        // trailing characters
-            "enum(a, b",            // unclosed enum
-            "list",                 // missing shape
-            "list<{}>",             // empty record
-            "list<{ label }",       // missing colon and type
-            "list<{ label: }",      // missing field type
-            "list<{ label: string", // unclosed
-            "list<{ 1label: string }>",          // bad field name
+            "text",                                   // unknown scalar
+            "stringy",                                // keyword prefix of a longer identifier
+            "enum",                                   // missing parentheses
+            "enum()",                                 // empty member list
+            "enum(a,)",                               // trailing comma
+            "enum(a",                                 // unclosed
+            "enum(a) extra",                          // trailing characters
+            "enum(a, b",                              // unclosed enum
+            "list",                                   // missing shape
+            "list<{}>",                               // empty record
+            "list<{ label }",                         // missing colon and type
+            "list<{ label: }",                        // missing field type
+            "list<{ label: string",                   // unclosed
+            "list<{ 1label: string }>",               // bad field name
             "list<{ label: string, label: number }>", // duplicate field
         ] {
             assert!(
@@ -478,8 +477,14 @@ mod tests {
 
         let list = parse("list<{ label: string }>");
         let value = IrValue::List(vec![
-            IrValue::Map(BTreeMap::from([("label".into(), IrValue::Str("Name".into()))])),
-            IrValue::Map(BTreeMap::from([("label".into(), IrValue::Str("Role".into()))])),
+            IrValue::Map(BTreeMap::from([(
+                "label".into(),
+                IrValue::Str("Name".into()),
+            )])),
+            IrValue::Map(BTreeMap::from([(
+                "label".into(),
+                IrValue::Str("Role".into()),
+            )])),
         ]);
         assert!(list.check_value(&value).is_ok());
         assert!(list.check_value(&IrValue::List(vec![])).is_ok());
@@ -489,9 +494,21 @@ mod tests {
     fn checker_skips_runtime_references() {
         // Ref-shaped strings are resolved at runtime; their type is unknown
         // at validation time, so every expression accepts them.
-        for source in ["string", "number", "bool", "enum(a, b)", "list<{ label: string }>"] {
+        for source in [
+            "string",
+            "number",
+            "bool",
+            "enum(a, b)",
+            "list<{ label: string }>",
+        ] {
             let expr = parse(source);
-            for reference in ["@form.email", "@g.title", "@data.users", "$color.primary", "fn:pick"] {
+            for reference in [
+                "@form.email",
+                "@g.title",
+                "@data.users",
+                "$color.primary",
+                "fn:pick",
+            ] {
                 assert!(
                     expr.check_value(&IrValue::Str(reference.into())).is_ok(),
                     "{source} should skip `{reference}`"
@@ -512,8 +529,13 @@ mod tests {
         assert!(bool_.check_value(&IrValue::Str("yes".into())).is_err());
 
         let enum_ = parse("enum(primary, secondary, ghost)");
-        let err = enum_.check_value(&IrValue::Str("danger".into())).unwrap_err();
-        assert!(err.contains("danger") && err.contains("primary"), "got: {err}");
+        let err = enum_
+            .check_value(&IrValue::Str("danger".into()))
+            .unwrap_err();
+        assert!(
+            err.contains("danger") && err.contains("primary"),
+            "got: {err}"
+        );
         assert!(enum_.check_value(&IrValue::Int(1)).is_err());
 
         let list = parse("list<{ label: string }>");

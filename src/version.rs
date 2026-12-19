@@ -67,9 +67,6 @@ mod tests {
         let migrated = VersionedIr::V1(document.clone()).migrate_to_latest();
         assert_eq!(migrated, document);
         // And the migrated document still round-trips through the wire form.
-        assert_eq!(
-            Document::from_json(&migrated.to_json()).unwrap(),
-            document
-        );
+        assert_eq!(Document::from_json(&migrated.to_json()).unwrap(), document);
     }
 }

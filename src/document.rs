@@ -628,7 +628,8 @@ mod tests {
     #[test]
     fn parses_frame_catalog_with_local_components() {
         // The big de-para: data + classes + 7 frame-local components + repeats.
-        let doc: Document = Document::from_json(&example("component_catalog_proto/catalog.frame.json")).unwrap();
+        let doc: Document =
+            Document::from_json(&example("component_catalog_proto/catalog.frame.json")).unwrap();
         let Document::Frame(f) = doc else {
             panic!("expected Frame");
         };

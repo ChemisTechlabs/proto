@@ -2,11 +2,25 @@
 name = "proto"
 version = "0.1.0"
 edition = "2024"
+default-run = "proto"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 schemars = { version = "1.2.3", features = ["derive"] }
+gpui-kit = { version = "1", optional = true }
+
+[features]
+default = []
+gui = ["dep:gpui-kit"]
+# Drives the proto-canvas window from a script (gpui-kit driver). Implies
+# `gui`; needs debug assertions and GPUI_KIT_DRIVER=stdin or socket:<path>.
+driver = ["gui", "gpui-kit/driver"]
+
+[[bin]]
+name = "proto-canvas"
+path = "src/bin/proto-canvas.rs"
+required-features = ["gui"]
 
 [dev-dependencies]
 jsonschema = "0.66.1"

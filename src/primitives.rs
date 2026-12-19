@@ -1082,10 +1082,7 @@ mod tests {
         let Props::Primitive(PrimitiveProps::Button(b)) = &p else {
             panic!("expected button props, got {p:?}");
         };
-        assert_eq!(
-            b.label,
-            Some(Prop::Value("Save".to_string()))
-        );
+        assert_eq!(b.label, Some(Prop::Value("Save".to_string())));
         assert_eq!(b.variant, Some(Prop::Value(ButtonVariant::Primary)));
         assert_eq!(p.names(), vec!["label", "variant"]);
     }
@@ -1110,7 +1107,8 @@ mod tests {
     #[test]
     fn holes_are_captured_in_typed_props() {
         // custom_button body: variant is a hole, label is a hole.
-        let p: Props = json(r#"{"button": {"label": "@props.label", "variant": "@props.variant"}}"#);
+        let p: Props =
+            json(r#"{"button": {"label": "@props.label", "variant": "@props.variant"}}"#);
         let Props::Primitive(PrimitiveProps::Button(b)) = &p else {
             panic!("expected button props");
         };
@@ -1136,9 +1134,14 @@ mod tests {
     #[test]
     fn wrong_value_kind_is_a_parse_error() {
         // placeholder is a string prop; a number is rejected by Prop<String>.
-        assert!(serde_json::from_str::<PrimitiveProps>(r#"{"select": {"placeholder": 5}}"#).is_err());
+        assert!(
+            serde_json::from_str::<PrimitiveProps>(r#"{"select": {"placeholder": 5}}"#).is_err()
+        );
         // variant outside the closed enum is rejected (and is not a hole).
-        assert!(serde_json::from_str::<PrimitiveProps>(r#"{"button": {"variant": "diagonal"}}"#).is_err());
+        assert!(
+            serde_json::from_str::<PrimitiveProps>(r#"{"button": {"variant": "diagonal"}}"#)
+                .is_err()
+        );
     }
 
     #[test]
@@ -1161,17 +1164,20 @@ mod tests {
 
     #[test]
     fn token_and_spacing_shapes() {
-        let p: Props = json(r#"{"container": {"gap": "$space.2", "padding": ["$space.1", "$space.2"]}}"#);
+        let p: Props =
+            json(r#"{"container": {"gap": "$space.2", "padding": ["$space.1", "$space.2"]}}"#);
         let Props::Primitive(PrimitiveProps::Container(c)) = &p else {
             panic!("expected container props");
         };
         assert!(matches!(c.gap, Some(Prop::Value(Token(_)))));
-        assert!(matches!(
-            c.padding,
-            Some(Prop::Value(Spacing::Edges(_)))
-        ));
+        assert!(matches!(c.padding, Some(Prop::Value(Spacing::Edges(_)))));
         // A token ref must start with `$`.
-        assert!(serde_json::from_str::<Props>(r#"{"container": {"gap": "space.2"}}"#.to_string().as_str()).is_err());
+        assert!(
+            serde_json::from_str::<Props>(
+                r#"{"container": {"gap": "space.2"}}"#.to_string().as_str()
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -1184,7 +1190,10 @@ mod tests {
         // itself), not double-wrapped.
         assert_eq!(r.group, Prop::Value("plan".to_string()));
         assert_eq!(r.value, Prop::Value("pro".to_string()));
-        assert!(serde_json::from_str::<Props>(r#"{"radio": {"group": "plan"}}"#.to_string().as_str()).is_err());
+        assert!(
+            serde_json::from_str::<Props>(r#"{"radio": {"group": "plan"}}"#.to_string().as_str())
+                .is_err()
+        );
     }
 
     #[test]
@@ -1307,7 +1316,9 @@ mod tests {
 
     #[test]
     fn props_round_trip_through_json() {
-        let p: Props = json(r#"{"text_input": {"placeholder": "Email", "input_type": "email", "disabled": true}}"#);
+        let p: Props = json(
+            r#"{"text_input": {"placeholder": "Email", "input_type": "email", "disabled": true}}"#,
+        );
         let s = serde_json::to_string(&p).unwrap();
         let back: Props = serde_json::from_str(&s).unwrap();
         assert_eq!(p, back);

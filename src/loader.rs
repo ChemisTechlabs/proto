@@ -348,10 +348,8 @@ mod tests {
     fn temp_dir(tag: &str) -> PathBuf {
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!(
-            "proto-loader-{}-{tag}-{n}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("proto-loader-{}-{tag}-{n}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -435,7 +433,11 @@ mod tests {
                 expected,
                 found,
             } => {
-                assert!(path.ends_with("boards/main.json"), "got: {}", path.display());
+                assert!(
+                    path.ends_with("boards/main.json"),
+                    "got: {}",
+                    path.display()
+                );
                 assert_eq!(*expected, "Board");
                 assert_eq!(*found, "Frame");
             }
@@ -443,7 +445,10 @@ mod tests {
         }
         let shown = err.to_string();
         assert!(shown.contains("boards/main.json"), "got: {shown}");
-        assert!(shown.contains("expected a Board document, found Frame"), "got: {shown}");
+        assert!(
+            shown.contains("expected a Board document, found Frame"),
+            "got: {shown}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -543,7 +548,10 @@ mod tests {
                     collect_token_refs(&value, &mut refs);
                 }
             }
-            assert!(!refs.is_empty(), "{example_dir}: no token refs found — test is vacuous");
+            assert!(
+                !refs.is_empty(),
+                "{example_dir}: no token refs found — test is vacuous"
+            );
 
             for theme in &ws.themes {
                 let theme_ref = crate::document::ThemeRef {
@@ -551,9 +559,13 @@ mod tests {
                     mode: theme.mode.clone(),
                 };
                 for reference in &refs {
-                    set.resolve_token(&theme_ref, reference).unwrap_or_else(|e| {
-                        panic!("`{reference}` does not resolve in mode `{}`: {e}", theme.mode)
-                    });
+                    set.resolve_token(&theme_ref, reference)
+                        .unwrap_or_else(|e| {
+                            panic!(
+                                "`{reference}` does not resolve in mode `{}`: {e}",
+                                theme.mode
+                            )
+                        });
                 }
             }
         }
@@ -624,7 +636,11 @@ mod tests {
         let err = load_project(&dir).unwrap_err();
         match &err {
             LoadError::Io { path, .. } => {
-                assert!(path.ends_with("boards/main.json"), "got: {}", path.display());
+                assert!(
+                    path.ends_with("boards/main.json"),
+                    "got: {}",
+                    path.display()
+                );
             }
             other => panic!("expected Io, got {other:?}"),
         }

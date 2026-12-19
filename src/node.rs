@@ -340,7 +340,9 @@ fn parse_node_props(id: &str, kind: &str, raw: serde_json::Value) -> Result<Prop
     } else {
         BTreeMap::<String, IrValue>::deserialize(raw)
             .map(Props::Component)
-            .map_err(|err| format!("node `{id}` (type `{kind}`): invalid component props map: {err}"))
+            .map_err(|err| {
+                format!("node `{id}` (type `{kind}`): invalid component props map: {err}")
+            })
     }
 }
 
@@ -692,15 +694,15 @@ mod tests {
         assert!(err.contains("title") && err.contains("text"), "got: {err}");
 
         // Non-object props on a primitive node.
-        assert!(serde_json::from_str::<Node>(
-            r#"{ "id": "save", "type": "button", "props": "hello" }"#
-        )
-        .is_err());
+        assert!(
+            serde_json::from_str::<Node>(r#"{ "id": "save", "type": "button", "props": "hello" }"#)
+                .is_err()
+        );
         // `props: null` stays an error, not absent.
-        assert!(serde_json::from_str::<Node>(
-            r#"{ "id": "save", "type": "button", "props": null }"#
-        )
-        .is_err());
+        assert!(
+            serde_json::from_str::<Node>(r#"{ "id": "save", "type": "button", "props": null }"#)
+                .is_err()
+        );
     }
 
     #[test]
@@ -759,9 +761,7 @@ mod tests {
         );
         // State layer: with Style closed, `{"nodes": ...}` no longer parses
         // as sugar (it is not the full form either: `style` is required).
-        assert!(
-            serde_json::from_str::<StateLayer>(r#"{ "nodes": { "dot": {} } }"#).is_err()
-        );
+        assert!(serde_json::from_str::<StateLayer>(r#"{ "nodes": { "dot": {} } }"#).is_err());
     }
 
     #[test]

@@ -90,8 +90,8 @@ fn declare_root_schema_hint(schema: &mut schemars::Schema) {
 
 /// The combined schema as pretty-printed JSON.
 pub fn ir_schema_json() -> String {
-    let mut out = serde_json::to_string_pretty(&ir_schema())
-        .expect("schema serialization is infallible");
+    let mut out =
+        serde_json::to_string_pretty(&ir_schema()).expect("schema serialization is infallible");
     out.push('\n');
     out
 }
@@ -99,7 +99,7 @@ pub fn ir_schema_json() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::validate::{IrErrorKind, Severity, validate_in, ValidationContext};
+    use crate::validate::{IrErrorKind, Severity, ValidationContext, validate_in};
 
     #[test]
     fn combined_schema_has_one_defs_entry_per_struct() {
@@ -315,14 +315,12 @@ mod tests {
 
     #[test]
     fn negative_corpus_outcomes_are_pinned_per_layer() {
-        let schema_value: serde_json::Value =
-            serde_json::from_str(&ir_schema_json()).unwrap();
+        let schema_value: serde_json::Value = serde_json::from_str(&ir_schema_json()).unwrap();
         let validator = jsonschema::validator_for(&schema_value).unwrap();
 
         for case in NEGATIVE_CORPUS {
             // Layer 1: the generated schema (structural superset).
-            let instance: serde_json::Value =
-                serde_json::from_str(case.document).unwrap();
+            let instance: serde_json::Value = serde_json::from_str(case.document).unwrap();
             assert_eq!(
                 validator.validate(&instance).is_ok(),
                 case.schema_valid,

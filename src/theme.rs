@@ -90,7 +90,11 @@ pub struct TokenLeaf {
     #[serde(rename = "$value")]
     pub value: IrValue,
     /// DTCG `$description`: optional human-readable description of the token.
-    #[serde(rename = "$description", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "$description",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub description: Option<String>,
 }
 
@@ -138,7 +142,10 @@ impl fmt::Display for TokenError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             TokenError::MalformedRef(r) => {
-                write!(f, "malformed token reference `{r}` (expected `$group.name`)")
+                write!(
+                    f,
+                    "malformed token reference `{r}` (expected `$group.name`)"
+                )
             }
             TokenError::UnknownTheme(name) => write!(f, "unknown theme `{name}`"),
             TokenError::UnknownMode { theme, mode } => {
@@ -208,9 +215,7 @@ impl ThemeSet {
                     mode: doc.mode.clone(),
                 });
             }
-            if doc.extends.is_none()
-                && bases.insert(doc.name.clone(), doc.mode.clone()).is_some()
-            {
+            if doc.extends.is_none() && bases.insert(doc.name.clone(), doc.mode.clone()).is_some() {
                 return Err(TokenError::DuplicateBase(doc.name.clone()));
             }
         }
@@ -273,20 +278,22 @@ impl ThemeSet {
             return Err(TokenError::AliasCycle(path));
         }
         visiting.push(path);
-        let result = self.lookup(theme, group, token).and_then(|leaf| match &leaf.value {
-            IrValue::Str(s) if s.starts_with('{') && s.ends_with('}') => {
-                let inner = &s[1..s.len() - 1];
-                // Reuse the TokenRef shape rules for the alias inner path.
-                if !TokenRef::is_valid(&format!("${inner}")) {
-                    return Err(TokenError::MalformedRef(s.clone()));
+        let result = self
+            .lookup(theme, group, token)
+            .and_then(|leaf| match &leaf.value {
+                IrValue::Str(s) if s.starts_with('{') && s.ends_with('}') => {
+                    let inner = &s[1..s.len() - 1];
+                    // Reuse the TokenRef shape rules for the alias inner path.
+                    if !TokenRef::is_valid(&format!("${inner}")) {
+                        return Err(TokenError::MalformedRef(s.clone()));
+                    }
+                    let Some((g, t)) = split_path(inner) else {
+                        return Err(TokenError::MalformedRef(s.clone()));
+                    };
+                    self.resolve(theme, g, t, visiting)
                 }
-                let Some((g, t)) = split_path(inner) else {
-                    return Err(TokenError::MalformedRef(s.clone()));
-                };
-                self.resolve(theme, g, t, visiting)
-            }
-            value => Ok(value.clone()),
-        });
+                value => Ok(value.clone()),
+            });
         visiting.pop();
         result
     }
@@ -442,15 +449,17 @@ mod tests {
     #[test]
     fn unknown_fields_are_rejected() {
         // Theme level.
-        assert!(serde_json::from_str::<Theme>(
-            r#"{ "schema_version": "1.0.0", "name": "brand", "mode": "light", "bogus": true }"#
-        )
-        .is_err());
+        assert!(
+            serde_json::from_str::<Theme>(
+                r#"{ "schema_version": "1.0.0", "name": "brand", "mode": "light", "bogus": true }"#
+            )
+            .is_err()
+        );
         // Group level.
-        assert!(serde_json::from_str::<TokenGroup>(
-            r#"{ "$type": "color", "tokens": {}, "bogus": 1 }"#
-        )
-        .is_err());
+        assert!(
+            serde_json::from_str::<TokenGroup>(r#"{ "$type": "color", "tokens": {}, "bogus": 1 }"#)
+                .is_err()
+        );
         // Leaf level.
         assert!(
             serde_json::from_str::<TokenLeaf>(r##"{ "$value": "#ffffff", "bogus": 1 }"##).is_err()

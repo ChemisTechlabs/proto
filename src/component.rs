@@ -93,8 +93,7 @@ mod tests {
 
     #[test]
     fn parses_custom_button_registry() {
-        let doc: Document =
-            Document::from_json(CUSTOM_BUTTON_JSON).unwrap();
+        let doc: Document = Document::from_json(CUSTOM_BUTTON_JSON).unwrap();
         let Document::ComponentRegistry(reg) = doc else {
             panic!("expected ComponentRegistry");
         };
@@ -130,10 +129,7 @@ mod tests {
         else {
             panic!("expected typed button props, got {:?}", c.root.props);
         };
-        assert_eq!(
-            b.label.as_ref().unwrap().hole(),
-            Some("@props.label")
-        );
+        assert_eq!(b.label.as_ref().unwrap().hole(), Some("@props.label"));
         assert_eq!(
             c.root.events.get("on_press"),
             Some(&"@events.on_press".to_string())
@@ -142,8 +138,7 @@ mod tests {
 
     #[test]
     fn parses_radio_option_registry() {
-        let doc: Document =
-            Document::from_json(RADIO_OPTION_JSON).unwrap();
+        let doc: Document = Document::from_json(RADIO_OPTION_JSON).unwrap();
         let Document::ComponentRegistry(reg) = doc else {
             panic!("expected ComponentRegistry");
         };
@@ -253,7 +248,10 @@ mod tests {
                  "root": { "id": "self", "type": "container" } }"#,
         )
         .unwrap();
-        assert_eq!(c.events.get("on_select").map(|s| s.as_str()), Some("The picked date."));
+        assert_eq!(
+            c.events.get("on_select").map(|s| s.as_str()),
+            Some("The picked date.")
+        );
         let json = serde_json::to_string(&c).unwrap();
         let back: Component = serde_json::from_str(&json).unwrap();
         assert_eq!(c, back);

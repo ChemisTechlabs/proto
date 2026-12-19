@@ -521,6 +521,23 @@ pub enum Viewport {
     Size { width: u32, height: u32 },
 }
 
+impl Viewport {
+    /// Effective pixel size `(width, height)`. Presets map to the dimensions
+    /// documented in docs/ir-project.md §2; an explicit size returns its
+    /// own dimensions.
+    pub fn size(&self) -> (u32, u32) {
+        match self {
+            Viewport::Preset { preset } => match preset {
+                ViewportPreset::Desktop => (1440, 900),
+                ViewportPreset::Laptop => (1280, 800),
+                ViewportPreset::Tablet => (834, 1112),
+                ViewportPreset::Mobile => (390, 844),
+            },
+            Viewport::Size { width, height } => (*width, *height),
+        }
+    }
+}
+
 /// Position on the absolute board canvas (px).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Position {
@@ -686,9 +703,12 @@ mod tests {
     #[test]
     fn viewport_preset_and_explicit() {
         let v: Viewport = json(r#"{ "preset": "mobile" }"#);
-        assert_eq!(v, Viewport::Preset {
-            preset: ViewportPreset::Mobile
-        });
+        assert_eq!(
+            v,
+            Viewport::Preset {
+                preset: ViewportPreset::Mobile
+            }
+        );
         assert_eq!(ViewportPreset::Mobile.as_str(), "mobile");
 
         let v: Viewport = json(r#"{ "width": 1440, "height": 900 }"#);
@@ -713,9 +733,23 @@ mod tests {
             serde_json::from_str::<Viewport>(r#"{ "preset": "desktop", "width": 100 }"#).is_err()
         );
         assert!(
-            serde_json::from_str::<Viewport>(r#"{ "width": 100, "height": 100, "preset": "desktop" }"#)
-                .is_err()
+            serde_json::from_str::<Viewport>(
+                r#"{ "width": 100, "height": 100, "preset": "desktop" }"#
+            )
+            .is_err()
         );
+    }
+
+    #[test]
+    fn viewport_size_covers_all_presets_and_explicit_size() {
+        let preset = |name: &str| -> Viewport { json(&format!(r#"{{ "preset": "{name}" }}"#)) };
+        assert_eq!(preset("desktop").size(), (1440, 900));
+        assert_eq!(preset("laptop").size(), (1280, 800));
+        assert_eq!(preset("tablet").size(), (834, 1112));
+        assert_eq!(preset("mobile").size(), (390, 844));
+
+        let explicit: Viewport = json(r#"{ "width": 396, "height": 484 }"#);
+        assert_eq!(explicit.size(), (396, 484));
     }
 
     #[test]
@@ -813,7 +847,9 @@ mod tests {
         assert!(
             !defs.keys().any(|k| k.starts_with("Prop2") || k == "Prop"),
             "order-dependent Prop $defs names remain: {:?}",
-            defs.keys().filter(|k| k.starts_with("Prop")).collect::<Vec<_>>()
+            defs.keys()
+                .filter(|k| k.starts_with("Prop"))
+                .collect::<Vec<_>>()
         );
     }
 

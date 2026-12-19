@@ -228,6 +228,22 @@ impl IrError {
             message: message.into(),
         }
     }
+
+    /// One finding line: `severity path: [Kind] message`; warnings carry the
+    /// distinct `warning` prefix. Shared by the CLI (`proto validate`) and the
+    /// canvas GUI so both render findings identically.
+    pub fn format_finding(&self) -> String {
+        let location = if self.path.is_empty() {
+            "[document]".to_string()
+        } else {
+            self.path.join("/")
+        };
+        let severity = match self.severity {
+            Severity::Error => "error",
+            Severity::Warning => "warning",
+        };
+        format!("{severity} {location}: [{:?}] {}", self.kind, self.message)
+    }
 }
 
 impl fmt::Display for IrError {
@@ -240,7 +256,11 @@ impl fmt::Display for IrError {
         match self.severity {
             Severity::Error => write!(f, "{}: [{:?}] {}", location, self.kind, self.message),
             Severity::Warning => {
-                write!(f, "{}: [warning:{:?}] {}", location, self.kind, self.message)
+                write!(
+                    f,
+                    "{}: [warning:{:?}] {}",
+                    location, self.kind, self.message
+                )
             }
         }
     }
@@ -353,7 +373,12 @@ impl ProjectComponents {
             for (name, expression) in &component.props_schema {
                 if let Err(e) = TypeExpr::parse(expression) {
                     errors.push(IrError::new(
-                        &["components".into(), id.clone(), "props_schema".into(), name.clone()],
+                        &[
+                            "components".into(),
+                            id.clone(),
+                            "props_schema".into(),
+                            name.clone(),
+                        ],
                         IrErrorKind::BadData,
                         format!("prop `{name}` of `{id}`: {e}"),
                     ));
@@ -563,7 +588,11 @@ pub fn validate_workspace(ws: &Workspace) -> Vec<IrError> {
         for board_path in &project.boards {
             if !ws.boards.iter().any(|(path, _)| path == board_path) {
                 errors.push(IrError::new(
-                    &["project".to_string(), "boards".to_string(), board_path.clone()],
+                    &[
+                        "project".to_string(),
+                        "boards".to_string(),
+                        board_path.clone(),
+                    ],
                     IrErrorKind::DanglingRef,
                     format!("project lists board `{board_path}`, which is not loaded"),
                 ));
@@ -625,11 +654,7 @@ pub fn validate_workspace(ws: &Workspace) -> Vec<IrError> {
                 && !ws.themes.is_empty()
             {
                 let name = &frame.theme.name;
-                if !ws
-                    .themes
-                    .iter()
-                    .any(|t| &t.name == name && &t.mode == mode)
-                {
+                if !ws.themes.iter().any(|t| &t.name == name && &t.mode == mode) {
                     let mut path = base.clone();
                     path.push("mode".to_string());
                     errors.push(IrError::new(
@@ -658,10 +683,9 @@ pub fn validate_workspace(ws: &Workspace) -> Vec<IrError> {
             ));
         }
         if !ws.themes.is_empty() {
-            for (section_name, section) in [
-                ("palette", &ds.palette),
-                ("typography", &ds.typography),
-            ] {
+            for (section_name, section) in
+                [("palette", &ds.palette), ("typography", &ds.typography)]
+            {
                 if let Some(section) = section
                     && !ws.themes.iter().any(|t| t.name == section.theme)
                 {
@@ -686,14 +710,7 @@ pub fn validate_workspace(ws: &Workspace) -> Vec<IrError> {
     // pass (e.g. a malformed props_schema, a primitive-colliding id);
     // collapse exact duplicates.
     let mut seen = BTreeSet::new();
-    errors.retain(|e| {
-        seen.insert((
-            e.path.clone(),
-            e.kind,
-            e.severity,
-            e.message.clone(),
-        ))
-    });
+    errors.retain(|e| seen.insert((e.path.clone(), e.kind, e.severity, e.message.clone())));
 
     errors
 }
@@ -1313,16 +1330,13 @@ fn check_theme(theme: &Theme, errors: &mut Vec<IrError>) {
                 let starts = s.starts_with('{');
                 let ends = s.ends_with('}');
                 if starts || ends {
-                    let well_formed = starts
-                        && ends
-                        && s.len() > 2
-                        && {
-                            let inner = &s[1..s.len() - 1];
-                            TokenRef::is_valid(&format!("${inner}"))
-                                && inner.split_once('.').is_some_and(|(g, t)| {
-                                    !g.is_empty() && !t.is_empty() && !t.contains('.')
-                                })
-                        };
+                    let well_formed = starts && ends && s.len() > 2 && {
+                        let inner = &s[1..s.len() - 1];
+                        TokenRef::is_valid(&format!("${inner}"))
+                            && inner.split_once('.').is_some_and(|(g, t)| {
+                                !g.is_empty() && !t.is_empty() && !t.contains('.')
+                            })
+                    };
                     if !well_formed {
                         errors.push(IrError::new(
                             &path,
@@ -1742,7 +1756,9 @@ fn check_frame_data(
     themes: Option<(&ThemeSet, &ThemeRef)>,
     errors: &mut Vec<IrError>,
 ) {
-    let Some(data) = data else { return; };
+    let Some(data) = data else {
+        return;
+    };
     let path = vec!["data".to_string()];
     match data.source.as_str() {
         "inline" => {
@@ -1926,11 +1942,7 @@ fn check_frame_states(
 /// Class paint bundles: value checks on the class style and on each state
 /// layer's own style. The id-keyed `nodes` patches of a full layer are
 /// verified against the root body in `check_frame` (same body rule).
-fn check_classes(
-    frame: &Frame,
-    themes: Option<(&ThemeSet, &ThemeRef)>,
-    errors: &mut Vec<IrError>,
-) {
+fn check_classes(frame: &Frame, themes: Option<(&ThemeSet, &ThemeRef)>, errors: &mut Vec<IrError>) {
     let ref_ctx = RefCtx {
         schema: None,
         events_decl: None,
@@ -2824,7 +2836,12 @@ impl<'a, 'e> Walker<'a, 'e> {
     /// undeclared, the kind unknown, the options are a ref/mapped form (their
     /// values are runtime refs, not statically checkable), or the body is a
     /// registry component (the using frame's state is unknown there).
-    fn check_select_option_types(&mut self, node: &Node, resolved: Option<Target>, path: &[String]) {
+    fn check_select_option_types(
+        &mut self,
+        node: &Node,
+        resolved: Option<Target>,
+        path: &[String],
+    ) {
         let Some(state_vars) = self.state_vars else {
             return;
         };
@@ -2924,9 +2941,7 @@ impl<'a, 'e> Walker<'a, 'e> {
                 }
                 match &node.props {
                     Props::Component(map) => match map.get("group") {
-                        Some(IrValue::Str(group)) if !group.starts_with('@') => {
-                            Some(group.clone())
-                        }
+                        Some(IrValue::Str(group)) if !group.starts_with('@') => Some(group.clone()),
                         _ => None,
                     },
                     _ => None,
@@ -3340,6 +3355,30 @@ mod tests {
         );
     }
 
+    #[test]
+    fn finding_lines_carry_severity_path_kind_and_message() {
+        let error = IrError::new(
+            &["root".into(), "title".into()],
+            IrErrorKind::BadData,
+            "boom",
+        );
+        assert_eq!(error.format_finding(), "error root/title: [BadData] boom");
+        let warning = IrError::warning(
+            &["components".into(), "0".into()],
+            IrErrorKind::UnresolvedRef,
+            "boom",
+        );
+        assert_eq!(
+            warning.format_finding(),
+            "warning components/0: [UnresolvedRef] boom"
+        );
+        let document_level = IrError::new(&[], IrErrorKind::BadVersion, "boom");
+        assert_eq!(
+            document_level.format_finding(),
+            "error [document]: [BadVersion] boom"
+        );
+    }
+
     /// No Error-severity finding (warnings are allowed).
     fn assert_valid(findings: &[IrError]) {
         let errors: Vec<_> = findings
@@ -3399,12 +3438,14 @@ mod tests {
         // The `chip` entry resolves to nothing in scope: a Warning-severity
         // UnresolvedRef finding, which must not fail validate(). The
         // `custom_button` entry resolves through the project namespace.
-        let registry = Document::from_json(r#"{ "ComponentRegistry": {
+        let registry = Document::from_json(
+            r#"{ "ComponentRegistry": {
             "components": { "custom_button": {
                 "props_schema": {},
                 "root": { "id": "self", "type": "container" }
             } }
-        } }"#)
+        } }"#,
+        )
         .unwrap();
         let mut components = ProjectComponents::new();
         components
@@ -3414,12 +3455,14 @@ mod tests {
             components,
             themes: None,
         };
-        let doc = Document::from_json(r#"{ "DesignSystem": {
+        let doc = Document::from_json(
+            r#"{ "DesignSystem": {
             "meta": { "id": "default" },
             "parent": { "project": "app" },
             "theme": "brand",
             "components": [ { "ref": "custom_button" }, { "ref": "chip" } ]
-        } }"#)
+        } }"#,
+        )
         .unwrap();
         let findings = validate_in(&doc, &ctx);
         assert_valid(&findings);
@@ -3513,7 +3556,9 @@ mod tests {
         project
             .add_document("components/_internal.json", &doc)
             .unwrap();
-        project.add_document("components/_other.json", &doc).unwrap();
+        project
+            .add_document("components/_other.json", &doc)
+            .unwrap();
         assert!(project.is_empty());
     }
 
@@ -4057,7 +4102,8 @@ mod tests {
         .unwrap_err();
         assert!(errors.iter().any(|e| {
             e.kind == IrErrorKind::DanglingRef
-                && e.message.contains("overlay `anchor` targets node id `missing`")
+                && e.message
+                    .contains("overlay `anchor` targets node id `missing`")
         }));
 
         // A valid anchor resolves.
@@ -4089,8 +4135,7 @@ mod tests {
         } }"#;
         let errors = findings(source);
         assert!(errors.iter().any(|e| {
-            e.kind == IrErrorKind::BadPatch
-                && e.message.contains("patch props are tagged `button`")
+            e.kind == IrErrorKind::BadPatch && e.message.contains("patch props are tagged `button`")
         }));
         // A matching tag validates.
         let ok = r#"{ "Frame": {
@@ -4132,7 +4177,11 @@ mod tests {
         assert!(errors.iter().any(|e| {
             e.kind == IrErrorKind::BadPatch && e.message.contains("patch prop `bogus`")
         }));
-        assert!(!errors.iter().any(|e| e.message.contains("patch prop `title`")));
+        assert!(
+            !errors
+                .iter()
+                .any(|e| e.message.contains("patch prop `title`"))
+        );
     }
 
     #[test]
@@ -4172,7 +4221,8 @@ mod tests {
         } }"#;
         let errors = findings(source);
         assert!(errors.iter().any(|e| {
-            e.kind == IrErrorKind::BadState && e.message.contains("frame state `s` sets `form.typo`")
+            e.kind == IrErrorKind::BadState
+                && e.message.contains("frame state `s` sets `form.typo`")
         }));
         assert!(!errors.iter().any(|e| e.message.contains("`form.email`")));
     }
@@ -4196,7 +4246,8 @@ mod tests {
         let errors = findings(source);
         assert!(errors.iter().any(|e| {
             e.kind == IrErrorKind::BadState
-                && e.message.contains("state var `d` has unknown kind `boolean`")
+                && e.message
+                    .contains("state var `d` has unknown kind `boolean`")
         }));
         assert!(errors.iter().any(|e| {
             e.kind == IrErrorKind::TypeMismatch
@@ -4230,14 +4281,26 @@ mod tests {
         )));
         // Violations.
         let errors = findings(&frame(r#"{ "source": "inline" }"#));
-        assert_message(&errors, "`data.source` is `inline` but `data.value` is missing");
+        assert_message(
+            &errors,
+            "`data.source` is `inline` but `data.value` is missing",
+        );
         let errors = findings(&frame(
             r#"{ "source": "mock", "fixtures": "f.json", "endpoint": "e" }"#,
         ));
-        assert_message(&errors, "`data.source` is `mock`: `endpoint` belongs to `api`");
+        assert_message(
+            &errors,
+            "`data.source` is `mock`: `endpoint` belongs to `api`",
+        );
         let errors = findings(&frame(r#"{ "source": "api", "value": 1 }"#));
-        assert_message(&errors, "`data.source` is `api` but `data.endpoint` is missing");
-        assert_message(&errors, "`data.source` is `api`: `value` belongs to `inline`");
+        assert_message(
+            &errors,
+            "`data.source` is `api` but `data.endpoint` is missing",
+        );
+        assert_message(
+            &errors,
+            "`data.source` is `api`: `value` belongs to `inline`",
+        );
         let errors = findings(&frame(r#"{ "source": "blob", "value": 1 }"#));
         assert_message(&errors, "unknown `data.source` `blob`");
     }
@@ -4257,8 +4320,7 @@ mod tests {
         } }"#;
         let errors = findings(source);
         assert!(errors.iter().any(|e| {
-            e.kind == IrErrorKind::DanglingRef
-                && e.message.contains("class `nope` is not declared")
+            e.kind == IrErrorKind::DanglingRef && e.message.contains("class `nope` is not declared")
         }));
         assert!(!errors.iter().any(|e| e.message.contains("class `btn`")));
     }
@@ -4273,7 +4335,8 @@ mod tests {
         .unwrap_err();
         assert!(errors.iter().any(|e| {
             e.kind == IrErrorKind::MissingRequiredProp
-                && e.message.contains("`layout` is `grid` but `columns` is not declared")
+                && e.message
+                    .contains("`layout` is `grid` but `columns` is not declared")
         }));
         validate(&frame_with_root(
             r#"{ "id": "root", "type": "page", "children": [
@@ -4333,7 +4396,10 @@ mod tests {
                ] }"#,
         ))
         .unwrap_err();
-        assert_message(&errors, "prop `wrap` is only valid on `row`/`column` layouts");
+        assert_message(
+            &errors,
+            "prop `wrap` is only valid on `row`/`column` layouts",
+        );
 
         validate(&frame_with_root(
             r#"{ "id": "root", "type": "page", "children": [
@@ -4369,7 +4435,8 @@ mod tests {
         let errors = validate(&Document::from_json(&source("@form.other")).unwrap()).unwrap_err();
         assert!(errors.iter().any(|e| {
             e.kind == IrErrorKind::BadState
-                && e.message.contains("radio group `plan` binds different state paths")
+                && e.message
+                    .contains("radio group `plan` binds different state paths")
         }));
 
         // Same group, same path: valid.
@@ -4387,7 +4454,8 @@ mod tests {
         .unwrap_err();
         assert!(errors.iter().any(|e| {
             e.kind == IrErrorKind::TypeMismatch
-                && e.message.contains("prop `gap` must reference the `$space.*` token group")
+                && e.message
+                    .contains("prop `gap` must reference the `$space.*` token group")
         }));
 
         validate(&frame_with_root(
@@ -4413,9 +4481,11 @@ mod tests {
         // Programmatically built: JSON could never carry this.
         frame.root.children[0].style.opacity = Some(IrValue::Float(f64::NAN));
         let errors = validate_in(&doc, &ValidationContext::default());
-        assert!(errors.iter().any(|e| {
-            e.kind == IrErrorKind::BadData && e.message.contains("non-finite float")
-        }));
+        assert!(
+            errors.iter().any(|e| {
+                e.kind == IrErrorKind::BadData && e.message.contains("non-finite float")
+            })
+        );
 
         // A finite float validates.
         let Document::Frame(frame) = &mut doc else {
@@ -4443,8 +4513,9 @@ mod tests {
         let errors = findings(source);
         assert!(errors.iter().any(|e| {
             e.kind == IrErrorKind::TypeMismatch
-                && e.message
-                    .contains("does not match the kind `number` of the bound state var `form.count`")
+                && e.message.contains(
+                    "does not match the kind `number` of the bound state var `form.count`",
+                )
         }));
         // One error per mismatched item, none for the matching one.
         assert_eq!(
@@ -4528,7 +4599,8 @@ mod tests {
         assert!(errors.iter().any(|e| {
             e.kind == IrErrorKind::UnresolvedRef
                 && e.severity == Severity::Error
-                && e.message.contains("token ref `$color.missing` does not resolve")
+                && e.message
+                    .contains("token ref `$color.missing` does not resolve")
         }));
 
         // Without themes the same document is shape-check-only: no findings.
@@ -4548,7 +4620,8 @@ mod tests {
         let errors = validate_in(&doc, &ctx_with_themes());
         assert!(errors.iter().any(|e| {
             e.kind == IrErrorKind::UnresolvedRef
-                && e.message.contains("frame theme `brand` mode `dark` is not loaded")
+                && e.message
+                    .contains("frame theme `brand` mode `dark` is not loaded")
         }));
         // Without themes: no theme-context checks at all.
         assert_valid(&validate_in(&doc, &ValidationContext::default()));
@@ -4751,9 +4824,17 @@ mod tests {
         } }"#;
         let doc = Document::from_json(source).unwrap();
         let findings = validate_in(&doc, &ValidationContext::default());
-        assert!(!findings.iter().any(|e| e.message.contains("on_change` hole")
-            || e.message.contains("@events.on_change` is not declared")), "{findings:#?}");
-        assert_message(&findings, "`@events.on_toggle` is not declared in the component's `events`");
+        assert!(
+            !findings
+                .iter()
+                .any(|e| e.message.contains("on_change` hole")
+                    || e.message.contains("@events.on_change` is not declared")),
+            "{findings:#?}"
+        );
+        assert_message(
+            &findings,
+            "`@events.on_toggle` is not declared in the component's `events`",
+        );
 
         // The `fn:` prefix belongs to visibility/validator refs, not events.
         let errors = validate(&frame_with_root(
@@ -5035,7 +5116,10 @@ mod tests {
                ] }"#,
         ))
         .unwrap_err();
-        assert_message(&errors, "`@option.*` ref `@option.label` is only valid inside a select option template");
+        assert_message(
+            &errors,
+            "`@option.*` ref `@option.label` is only valid inside a select option template",
+        );
     }
 
     #[test]
@@ -5148,7 +5232,10 @@ mod tests {
         let doc = Document::from_json(source).unwrap();
         let errors = validate(&doc).unwrap_err();
         assert_eq!(errors.len(), 1, "{errors:#?}");
-        assert_message(&errors, "event `on_close` is not declared in the `events` of component `card`");
+        assert_message(
+            &errors,
+            "event `on_close` is not declared in the `events` of component `card`",
+        );
         assert_eq!(errors[0].kind, IrErrorKind::BadEventRef);
     }
 
@@ -5222,7 +5309,9 @@ mod tests {
         } }"#;
         let doc = Document::from_json(source).unwrap();
         let mut project = ProjectComponents::new();
-        let errors = project.add_document("components/mixed.json", &doc).unwrap_err();
+        let errors = project
+            .add_document("components/mixed.json", &doc)
+            .unwrap_err();
         assert_message(&errors, "malformed type expression `strng`");
         assert!(errors.iter().any(|e| e.kind == IrErrorKind::BadData));
         // All-or-nothing: the well-formed component of the same file is not
@@ -5283,7 +5372,8 @@ mod tests {
         validate(&doc).unwrap_or_else(|e| panic!("{e:#?}"));
 
         // Ref-valued props skip the type check (resolved at runtime).
-        let doc = Document::from_json(&source(r#"{ "label": "@form.title", "count": "@form.n" }"#)).unwrap();
+        let doc = Document::from_json(&source(r#"{ "label": "@form.title", "count": "@form.n" }"#))
+            .unwrap();
         // `@form.title`/`@form.n` are undeclared state paths in this frame —
         // scope errors, not type errors.
         let findings = validate_in(&doc, &ValidationContext::default());
@@ -5295,7 +5385,10 @@ mod tests {
         // Mismatches.
         let doc = Document::from_json(&source(r#"{ "label": 5 }"#)).unwrap();
         let errors = validate(&doc).unwrap_err();
-        assert_message(&errors, "instance prop `label` of `card`: expected string, found an integer");
+        assert_message(
+            &errors,
+            "instance prop `label` of `card`: expected string, found an integer",
+        );
 
         let doc = Document::from_json(&source(r#"{ "count": "three" }"#)).unwrap();
         let errors = validate(&doc).unwrap_err();
@@ -5307,7 +5400,10 @@ mod tests {
 
         let doc = Document::from_json(&source(r#"{ "variant": "ghost" }"#)).unwrap();
         let errors = validate(&doc).unwrap_err();
-        assert_message(&errors, "`ghost` is not one of the enum members (primary, secondary)");
+        assert_message(
+            &errors,
+            "`ghost` is not one of the enum members (primary, secondary)",
+        );
 
         let doc = Document::from_json(&source(r#"{ "columns": [ { "label": 1 } ] }"#)).unwrap();
         let errors = validate(&doc).unwrap_err();
@@ -5340,11 +5436,16 @@ mod tests {
         } }"#;
         let doc = Document::from_json(source).unwrap();
         let errors = validate(&doc).unwrap_err();
-        assert_message(&errors, "variation prop `label` of `card`: expected string, found an integer");
+        assert_message(
+            &errors,
+            "variation prop `label` of `card`: expected string, found an integer",
+        );
         assert_message(&errors, "`ghost` is not one of the enum members");
         assert!(
-            !errors.iter().any(|e| e.message.contains("variation prop `label`")
-                && e.path == ["components", "card", "variations", "ok"]),
+            !errors
+                .iter()
+                .any(|e| e.message.contains("variation prop `label`")
+                    && e.path == ["components", "card", "variations", "ok"]),
             "{errors:#?}"
         );
     }
@@ -5449,7 +5550,10 @@ mod tests {
         };
         let findings = validate_workspace(&ws);
         // Dangling placement.frame.
-        assert_message(&findings, "placement `frame` ref `frames/missing.json` does not resolve");
+        assert_message(
+            &findings,
+            "placement `frame` ref `frames/missing.json` does not resolve",
+        );
         // Bad parent.project.
         assert_message(&findings, "board `parent.project` is `other-project`");
         assert!(
@@ -5491,7 +5595,10 @@ mod tests {
             themes: Vec::new(),
         };
         let findings = validate_workspace(&ws);
-        assert_message(&findings, "project lists board `boards/ghost.json`, which is not loaded");
+        assert_message(
+            &findings,
+            "project lists board `boards/ghost.json`, which is not loaded",
+        );
     }
 
     #[test]
@@ -5733,7 +5840,13 @@ mod tests {
         assert_message(&findings, "unknown `$type` `colour`");
 
         // Malformed alias-shaped $value strings.
-        for value in ["{color.primary", "color.primary}", "{color}", "{color.a.b}", "{}"] {
+        for value in [
+            "{color.primary",
+            "color.primary}",
+            "{color}",
+            "{color.a.b}",
+            "{}",
+        ] {
             let doc = theme_doc(
                 &format!(r#"{{ "color": {{ "tokens": {{ "x": {{ "$value": "{value}" }} }} }} }}"#),
                 None,

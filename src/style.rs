@@ -38,7 +38,11 @@ pub struct Style {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub border: Option<IrValue>,
     /// Border color token ref (`$color.*`).
-    #[serde(rename = "border-color", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "border-color",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub border_color: Option<IrValue>,
     /// Text/foreground color token ref (`$color.*`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -47,7 +51,11 @@ pub struct Style {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub justify: Option<IrValue>,
     /// Line height (`$number.*` token or literal).
-    #[serde(rename = "line-height", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "line-height",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub line_height: Option<IrValue>,
     /// Opacity (`$number.*` token or literal 0-1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -172,9 +180,18 @@ mod tests {
                 "typography": "$type.body"
             }"#,
         );
-        assert_eq!(s.background.as_ref().and_then(|v| v.as_str()), Some("$color.surface-raised"));
-        assert_eq!(s.border_color.as_ref().and_then(|v| v.as_str()), Some("$color.primary"));
-        assert_eq!(s.radius.as_ref().and_then(|v| v.as_str()), Some("$radius.lg"));
+        assert_eq!(
+            s.background.as_ref().and_then(|v| v.as_str()),
+            Some("$color.surface-raised")
+        );
+        assert_eq!(
+            s.border_color.as_ref().and_then(|v| v.as_str()),
+            Some("$color.primary")
+        );
+        assert_eq!(
+            s.radius.as_ref().and_then(|v| v.as_str()),
+            Some("$radius.lg")
+        );
         assert!(s.shadow.is_some() && s.typography.is_some());
         assert_eq!(
             s.names(),
@@ -192,9 +209,8 @@ mod tests {
     fn style_rejects_unknown_keys() {
         // The vocabulary is closed: unknown keys are parse errors, not
         // forward-compatible extras.
-        let err = serde_json::from_str::<Style>(
-            r#"{"background": "$color.surface", "custom-paint": 1}"#,
-        );
+        let err =
+            serde_json::from_str::<Style>(r#"{"background": "$color.surface", "custom-paint": 1}"#);
         assert!(err.is_err(), "unknown style key must not parse: {err:?}");
     }
 
