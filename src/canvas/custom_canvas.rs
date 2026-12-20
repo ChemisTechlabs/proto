@@ -903,10 +903,12 @@ fn node_to_proto(
         match l.layout {
             Layout::Row | Layout::Column => {
                 if let Some(gap) = l.gap {
-                    match l.layout {
-                        Layout::Row => style.gap.width = DefiniteLength::from(px(gap)),
-                        _ => style.gap.height = DefiniteLength::from(px(gap)),
-                    }
+                    // Production `.gap(px(gap))` (frame_render.rs:1549-1551)
+                    // sets BOTH axes — main and cross — so the cross-axis
+                    // gap is set here too. Wrapped rows/columns are covered
+                    // by the same arm (`wrap` is handled below).
+                    style.gap.width = DefiniteLength::from(px(gap));
+                    style.gap.height = DefiniteLength::from(px(gap));
                 }
                 style.align_items = Some(match l.align {
                     Align::Start => AlignItems::Start,
@@ -1575,6 +1577,13 @@ pub struct Probe {
     /// `(path, effective content-mask bounds)` per painted quad, for
     /// overflow-clipping observations.
     pub paint_clips: RefCell<Vec<(String, Bounds<Pixels>)>>,
+    /// `(path, effective content-mask bounds)` at drop-shadow paint
+    /// time. Shadows paint in the ANCESTOR mask — before the node's own
+    /// `with_content_mask` — so the exterior shadow is not clipped by
+    /// the node's own bounds; unlike `paint_clips` (recorded at
+    /// background-quad paint time, inside the own mask), this records
+    /// the mask the shadow actually paints under.
+    pub shadow_clips: RefCell<Vec<(String, Bounds<Pixels>)>>,
     /// Number of glyphs emitted through `paint_glyph` during the last
     /// paint (cleared at the start of every paint, like the vectors).
     pub glyph_count: Cell<usize>,
@@ -1876,6 +1885,7 @@ impl Element for CustomCanvas {
         if let Some(probe) = &probe {
             probe.paint_order.borrow_mut().clear();
             probe.paint_clips.borrow_mut().clear();
+            probe.shadow_clips.borrow_mut().clear();
             probe.painted_borders.borrow_mut().clear();
             probe.glyph_count.set(0);
         }
@@ -2538,29 +2548,41 @@ fn paint_tree(
             ..
         } => {
             let corner_radii = scaled_corner_radii(*radius, scale, node.screen);
+            // Drop shadows paint BEFORE the background quad, at the
+            // current z-index (gpui window.rs:5355-5358), with every
+            // metric scaled by the zoom like other IR geometry. They
+            // paint in the CURRENT ANCESTOR mask — BEFORE this node's
+            // own `with_content_mask` below — so the exterior shadow is
+            // not clipped by the node's own bounds (production's
+            // `.shadow()` paints the div's shadow outside its own
+            // clip). Background, border and children stay inside the
+            // own mask exactly as before.
+            if !shadows.is_empty() {
+                let scaled_shadows: Vec<BoxShadow> = shadows
+                    .iter()
+                    .map(|s| BoxShadow {
+                        color: s.color,
+                        offset: point(
+                            px(s.offset.x.as_f32() * scale),
+                            px(s.offset.y.as_f32() * scale),
+                        ),
+                        blur_radius: px(s.blur_radius.as_f32() * scale),
+                        spread_radius: px(s.spread_radius.as_f32() * scale),
+                        inset: s.inset,
+                    })
+                    .collect();
+                if let Some(probe) = probe {
+                    probe
+                        .shadow_clips
+                        .borrow_mut()
+                        .push((node.path.clone(), window.content_mask().bounds));
+                }
+                window.paint_drop_shadows(node.screen, corner_radii, &scaled_shadows);
+            }
             let mask = gpui_kit::ContentMask {
                 bounds: node.screen,
             };
             window.with_content_mask(Some(mask), |window| {
-                // Drop shadows paint BEFORE the background quad, at the
-                // current z-index (gpui window.rs:5355-5358), with every
-                // metric scaled by the zoom like other IR geometry.
-                if !shadows.is_empty() {
-                    let scaled_shadows: Vec<BoxShadow> = shadows
-                        .iter()
-                        .map(|s| BoxShadow {
-                            color: s.color,
-                            offset: point(
-                                px(s.offset.x.as_f32() * scale),
-                                px(s.offset.y.as_f32() * scale),
-                            ),
-                            blur_radius: px(s.blur_radius.as_f32() * scale),
-                            spread_radius: px(s.spread_radius.as_f32() * scale),
-                            inset: s.inset,
-                        })
-                        .collect();
-                    window.paint_drop_shadows(node.screen, corner_radii, &scaled_shadows);
-                }
                 let background: Background = match background {
                     Some(background) => background.clone(),
                     None => transparent_black().into(),
@@ -4227,6 +4249,98 @@ mod tests {
         .unwrap();
     }
 
+    /// Root 100x60 clipping a strictly-inside 40x30 child that carries
+    /// a drop shadow.
+    fn shadow_tree() -> ProtoNode {
+        let mut root_style = base_style();
+        root_style.display = Display::Flex;
+        root_style.flex_direction = FlexDirection::Column;
+        root_style.size = size(Length::from(px(100.0)), Length::from(px(60.0)));
+        let mut child_style = base_style();
+        child_style.size = size(Length::from(px(40.0)), Length::from(px(30.0)));
+        ProtoNode::Box(ProtoBox {
+            path: "root".into(),
+            style: root_style,
+            background: Some(Background::from(Hsla::from(gpui_kit::rgb(0xffffff)))),
+            border: None,
+            radius: 0.0,
+            shadows: Vec::new(),
+            clip_children: true,
+            scroll: None,
+            children: vec![ProtoNode::Box(ProtoBox {
+                path: "root/child".into(),
+                style: child_style,
+                background: Some(Background::from(Hsla::from(gpui_kit::rgb(0xff0000)))),
+                border: None,
+                radius: 0.0,
+                shadows: vec![BoxShadow {
+                    color: Hsla::from(gpui_kit::rgb(0x000000)),
+                    offset: point(px(4.0), px(4.0)),
+                    blur_radius: px(8.0),
+                    spread_radius: px(0.0),
+                    inset: false,
+                }],
+                clip_children: true,
+                scroll: None,
+                children: vec![],
+            })],
+        })
+    }
+
+    #[gpui_kit::test]
+    async fn drop_shadow_paints_outside_the_nodes_own_content_mask(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::test::TestWindowExt as _;
+        // F3: the exterior drop shadow must NOT be clipped by the
+        // node's own content mask. The shadow paints in the ANCESTOR
+        // mask (the root's clip), before the child's own
+        // `with_content_mask`; the child's background quad still
+        // paints INSIDE the child's own mask, exactly as before.
+        let probe = Rc::new(Probe::default());
+        let (handle, _view) = open_host_tree(cx, 1.0, probe.clone(), shadow_tree()).await;
+        cx.update_window(handle, |_view, window, cx| {
+            window.render_frame(cx);
+            let screen = probe.screen_rects.borrow().clone();
+            let (_, root_rect) = screen.iter().find(|(p, _)| p == "root").expect("root");
+            let (_, child_rect) = screen
+                .iter()
+                .find(|(p, _)| p == "root/child")
+                .expect("child");
+            assert!(
+                child_rect.size.width.as_f32() < root_rect.size.width.as_f32(),
+                "sanity: the child must be strictly inside the root"
+            );
+            // The shadow paints under the ANCESTOR (root) mask, not the
+            // child's own mask — fails when the shadow is painted inside
+            // the child's own `with_content_mask`.
+            let shadow_clips = probe.shadow_clips.borrow().clone();
+            assert_eq!(shadow_clips.len(), 1, "exactly one shadow painted");
+            let (shadow_path, shadow_clip) = &shadow_clips[0];
+            assert_eq!(shadow_path, "root/child");
+            assert_eq!(
+                *shadow_clip, *root_rect,
+                "shadow must paint under the ancestor (root) mask"
+            );
+            assert_ne!(
+                *shadow_clip, *child_rect,
+                "shadow must NOT be clipped by the child's own mask"
+            );
+            // The background quad still paints INSIDE the child's own
+            // mask, unchanged.
+            let clips = probe.paint_clips.borrow().clone();
+            let (_, child_clip) = clips
+                .iter()
+                .find(|(p, _)| p == "root/child")
+                .expect("child paint clip");
+            assert_eq!(
+                *child_clip, *child_rect,
+                "child background must still paint under its own mask"
+            );
+        })
+        .unwrap();
+    }
+
     /// Root 200x100 with absolutely-positioned OVERLAPPING siblings:
     /// box a, box b (same rect, later sibling), and a text leaf.
     fn overlapping_siblings_tree() -> ProtoNode {
@@ -5366,6 +5480,63 @@ mod tests {
         assert_eq!(row.style.gap.width, DefiniteLength::from(px(4.0)));
         assert!(row.style.align_items.is_none());
         assert!(row.style.justify_content.is_none());
+    }
+
+    #[test]
+    fn row_and_column_gap_set_both_axes_like_production_gap_shorthand() {
+        // Production `.gap(px(gap))` (frame_render.rs:1549-1551) sets
+        // BOTH axes; the converter must mirror that for Row AND Column,
+        // wrapped or not, without touching any other layout property.
+        for (layout, direction) in [
+            (Layout::Row, FlexDirection::Row),
+            (Layout::Column, FlexDirection::Column),
+        ] {
+            for wrap in [false, true] {
+                let mut plan = box_plan("root/flex", 100.0, 60.0, layout, None, vec![]);
+                {
+                    let l = plan.layout.as_mut().unwrap();
+                    l.gap = Some(4.0);
+                    l.wrap = wrap;
+                }
+                let Some(ProtoNode::Box(b)) =
+                    plan_to_proto_in(&NodePlan::Node(plan), &col_parent(), 1.0)
+                else {
+                    panic!("flex box must convert")
+                };
+                assert_eq!(
+                    b.style.gap.width,
+                    DefiniteLength::from(px(4.0)),
+                    "{layout:?} gap.width (wrap={wrap})"
+                );
+                assert_eq!(
+                    b.style.gap.height,
+                    DefiniteLength::from(px(4.0)),
+                    "{layout:?} gap.height (wrap={wrap})"
+                );
+                // No other layout property changes.
+                assert_eq!(b.style.flex_direction, direction);
+                assert_eq!(
+                    b.style.flex_wrap,
+                    if wrap {
+                        gpui_kit::FlexWrap::Wrap
+                    } else {
+                        gpui_kit::FlexWrap::NoWrap
+                    }
+                );
+                assert_eq!(b.style.align_items, Some(AlignItems::Start));
+                assert_eq!(b.style.justify_content, Some(AlignContent::Start));
+                assert_eq!(b.style.size.width, Length::from(px(100.0)));
+                assert_eq!(b.style.size.height, Length::from(px(60.0)));
+            }
+        }
+        // `gap: None` leaves both axes at the base style.
+        let plan = box_plan("root/flex", 100.0, 60.0, Layout::Row, None, vec![]);
+        let Some(ProtoNode::Box(b)) = plan_to_proto_in(&NodePlan::Node(plan), &col_parent(), 1.0)
+        else {
+            panic!("flex box must convert")
+        };
+        assert_eq!(b.style.gap.width, base_style().gap.width);
+        assert_eq!(b.style.gap.height, base_style().gap.height);
     }
 
     #[test]
