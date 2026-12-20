@@ -79,3 +79,7 @@ node_modules/
 # surrealkit.toml target.local points at ./data/proto-db (repo-relative);
 # the runtime app data dir lives outside the repo.
 data/
+
+# Entire CLI local state (session metadata lives on dedicated git refs,
+# not in the working tree)
+.entire/
