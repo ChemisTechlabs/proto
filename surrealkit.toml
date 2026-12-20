@@ -1,0 +1,20 @@
+# SurrealKit project configuration for the proto embedded store.
+#
+# Topology (docs/ir-project.md §8): one SurrealKV engine embedded in the app
+# process, one engine directory in the app data directory, one namespace and
+# one database for all projects (fixed labels proto/proto). Namespace and
+# database are created at app bootstrap (DEFINE NAMESPACE / DEFINE DATABASE);
+# this target only declares where `sync` applies database/schema/.
+#
+# The embedded engine takes an exclusive lock: run the CLI only while the app
+# is closed, pointing this target's host at the app data directory:
+#   surrealkit --target local sync
+# Inside the app, the schema is applied at startup via the surrealkit Rust
+# library (embed_schema!), which needs no lock outside the process.
+
+[target.local]
+host = "surrealkv://./data/proto-db"
+ns = "proto"
+db = "proto"
+primary = true
+auth_level = "none"

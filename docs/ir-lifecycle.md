@@ -135,8 +135,8 @@ history, never rewritten in place.
 
 **Storage decision**: files and the wire keep the externally-tagged root
 wrapper (`{"Frame": {...}}`); the database stores the inner content with the
-kind encoded by the table/record id (`frame:login`,
-`component:custom_button`) — see [ir-project.md](ir-project.md) §8.
+kind encoded by the table name, with a generated record id and the short id in
+a `name` field — see [ir-project.md](ir-project.md) §8.
 
 ## 4. Open points
 

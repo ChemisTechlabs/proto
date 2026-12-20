@@ -59,7 +59,8 @@ Every `.json` document opens with its **root kind tag** — `{"Project": ...}`,
 `{"ComponentRegistry": ...}` — optionally preceded by a `$schema` hint at the
 file root ([ir.md](ir.md) Formats). The tag lets the loader parse any file without being
 told its type first; ids are short and un-namespaced in files, and the
-SurrealDB record id is derived on ingest (table per kind).
+SurrealDB record id is generated on ingest, with the short id stored in a
+`name` field (table per kind, §8).
 
 ## 2. Viewport — who owns what
 
@@ -260,9 +261,10 @@ a registry document — a versioned map `id → Component`
 } }
 ```
 
-- The id is the map key — short, un-namespaced; `component:<id>` is the
-  SurrealDB record id derived on ingest. Uniqueness is structural: one key
-  per map; an id duplicated across files is a load error.
+- The id is the map key — short, un-namespaced; on ingest it becomes the
+  `name` field of a `component` record with a generated record id (§8).
+  Uniqueness is structural: one key per map; an id duplicated across files is
+  a load error.
 - The IR dialect version is **centralized at the project root** (§3); a registry
   may still carry its own `schema_version`, gated when present
   ([ir-lifecycle.md](ir-lifecycle.md) §3).
@@ -406,27 +408,221 @@ render time.
 
 ## 8. Storage and collaboration (recorded decisions)
 
-Recorded decisions for the SurrealDB backend (task #3). The IR layer
-implements none of this yet; they are recorded now so the canvas, the loader
-and the exporters do not encode opposite assumptions.
+Recorded decisions for the SurrealDB backend (task #3), closed in the
+single-user embedded planning pass. The IR layer implements none of this yet;
+the decisions are recorded so the canvas, the loader and the exporters do not
+encode opposite assumptions. The SurrealKit schema files that mirror them live
+in `database/schema/*.surql`, with `surrealkit.toml` at the repo root.
 
-- **One table per document kind**: `components`, `frames`, `boards`,
-  `projects`, `design systems`, `themes`. Files and the wire keep the
-  externally-tagged root wrapper (`{"Frame": {...}}`); the database stores the
-  inner content with the kind encoded by the table/record id.
-- **Ingest maps file paths to record ids**: `frames/login.json` →
-  `frame:login`, `components/custom_button.json` → `component:custom_button`.
-- **Components are unique application-wide**, stored in the `components`
-  table and referenced Svelte-style — by other components and by nodes in
-  frames — passing parameters, never copied. In frames, nodes reference
-  already-declared components; changes to shared default style/props are made
-  directly at `component:<id>` and propagate to referencing nodes.
-- **v1 stores whole documents as records**, with node-level diffs computed
-  client-side.
-- **Node ids are unique per body, with instance encapsulation**: a frame's
-  root tree (including the inline children of component instances) is one
-  body; each component definition (frame-local or registry) is its own body; a
-  component instance's internal ids are encapsulated — not targetable from
-  outside the definition body. Id-keyed references (state-layer patch keys,
-  frame-state/breakpoint override keys, anchors) must reference ids in the
-  same body.
+**Topology (single-user, embedded).** One SurrealKV engine embedded in the app
+process (Rust `surrealdb` crate, `kv-surrealkv` feature), one engine directory
+in the app data directory, and one namespace + one database for all projects
+(fixed labels `proto`/`proto`, created at bootstrap). Multi-project tabs share
+the engine; projects are logical partitions inside the single database, never
+separate databases. The schema is applied at app startup through SurrealKit as
+a Rust library (`embed_schema!`); the embedded engine takes an exclusive lock,
+so the SurrealKit CLI operates on the store only while the app is closed.
+
+**Tables.** One table per document kind, singular: `project`, `board`,
+`frame`, `theme`, `component`, `design_system`, plus the `places` relation
+table (board → frame edges), `revision` for history, and `user` (placeholder
+for future remote collaboration).
+Tables are SCHEMALESS with a typed envelope: `DEFINE FIELD` types only the
+fields the database queries, indexes or integrity-checks; the document body
+(`root`, `groups`, `classes`, `state`, ...) stays a flexible object validated
+by the Rust parser/validator at ingest. `docs/` and `schemas/ir.schema.json`
+remain the single schema authority — the SurrealDB schema is a storage
+mapping, not a second IR spec. Files and the wire keep the externally-tagged
+root wrapper (`{"Frame": {...}}`); the database stores the inner content with
+the kind encoded by the table name. Every document and relation table carries
+`CHANGEFEED 30d` (a retention-bounded change stream for future live
+queries/diffs; the duration is a starting default, see open points).
+
+**Record ids are generated; the short id is a field.** The record id is
+generated by SurrealDB (`rand()`). The IR short id moves to a `name` field —
+the user-visible identifier — and its uniqueness is enforced by unique
+indexes, not by the primary key, so equal short ids in different projects do
+not collide:
+
+| table           | `name` carries    | unique index                      |
+| --------------- | ----------------- | --------------------------------- |
+| `project`       | `meta.id`         | `UNIQUE(name)` (application-wide) |
+| `board`         | `meta.id`         | `UNIQUE(parent, name)`            |
+| `frame`         | `id`              | `UNIQUE(project, name)`           |
+| `theme`         | `name` (+ `mode`) | `UNIQUE(project, name, mode)`     |
+| `component`     | registry map key  | `UNIQUE(name)` (application-wide) |
+| `design_system` | `meta.id`         | `UNIQUE(parent, name)`            |
+
+Because `rand()` ids carry no chronological ordering, listings by date use the
+`created`/`updated` fields (`project.created`/`project.updated`,
+`revision.created`) plus indexes, not the key space.
+
+**Ingest and export mapping.** Ingest resolves each file path / short id
+through the unique indexes to the generated record id and stores references as
+record links; export maps links back to short names via the `name` fields and
+rebuilds the file form. This supersedes the earlier path-derived record ids
+(`frames/login.json` → `frame:login`): files and the wire are unchanged (short
+ids, root tags), only the storage mapping changed. Field-level mapping: the
+short id moves to `name` (from `frame.id`, `board.meta.id`, `project.meta.id`,
+`theme.name`, the component registry map key, `design_system.meta.id`);
+`board.meta.title` and `design_system.meta.title`/`description` flatten to
+`title`/`description`; `project.meta` flattens to top-level fields (`title` =
+meta.name, `author`, `created`, `updated`) and export re-nests them into `meta`.
+
+**Ownership.** Every document record carries a top-level ownership field
+pointing at its project: `parent` on `board` and `design_system` (mirroring
+the IR `parent: (project: ...)`), `project` on `frame`, `theme` and
+`component` (storage metadata — the IR deliberately carries no back-reference
+on frames). Ownership fields are trackable record links:
+`TYPE record<project> ASSERT record::exists($value) REFERENCE ON DELETE
+CASCADE`. Reverse lookups read the incoming side (`<~frame`, or a
+`COMPUTED <~frame` field on `project`), so no scan is needed; deleting a
+project cascades to its documents. `component` pulls its project directly from
+its own field even when instantiated in frames. Outside ownership, relation
+tables are used where order is not semantic and the edge carries data (see
+References); deep recursive traversals stay reserved for future node-level
+records.
+
+**References.** References the IR types by field become record links on
+ingest: `project.boards` → ordered `array<record<board>>` (order = menu order,
+semantic data — kept as an array); `frame.theme` → `record<theme>` (plain
+link). Node `type` component names, design-system entry `ref` and theme
+`extends` stay strings — resolution (local > project > primitives) happens in
+Rust. **Placements are a relation table** (`places`, `TYPE RELATION FROM
+board TO frame ENFORCED`): placement order is not semantic (absolute canvas;
+`position` is the data), so the edge carries the placement data (`name`,
+`position`, `viewport?`, `mode?`, `state?`) instead of an embedded array.
+`ENFORCED` matches the IR rule that an unresolved placement frame is a load
+error, and the frame → boards reverse lookup is a graph traversal
+(`<-places<-board`), not a scan. This supersedes the earlier
+embedded-placements decision.
+
+**Components are unique application-wide**, stored in the `component` table
+(`UNIQUE(name)`) and referenced Svelte-style — by other components and by nodes
+in frames — passing parameters, never copied. In frames, nodes reference
+already-declared components; changes to shared default style/props are made
+directly at the component record and propagate to referencing nodes.
+
+**v1 stores whole documents as records**, with node-level diffs computed
+client-side; placements are the one relation (edge) because their order is
+not semantic.
+
+**History.** Two mechanisms complement each other: the per-table `CHANGEFEED`
+(retention-bounded) and a `revision` table holding full snapshots (`doc` link,
+`version` int, `snapshot` object, `schema_version`, `created`; unique per
+`(doc, version)`; the document kind is not stored — it is encoded in the `doc`
+record id and derivable via `record::tb(doc)`). Stored documents keep their
+version and originals stay in history, never rewritten in place — including
+across IR dialect major migrations, where the changefeed may already have
+expired.
+
+**Rollback contract (application layer, not yet implemented).** The `revision`
+table is the durable source for rollback; the changefeed is retention-bounded
+and not a rollback source. Rollback is an application operation, in one
+transaction: (1) read `revision.snapshot` for `(doc, version)`; (2)
+`UPDATE <doc> CONTENT <snapshot>` to restore the head document; (3) append a
+new `revision` recording the restored state — the rollback itself becomes a
+new revision, so history is never rewritten (originals stay in history,
+never rewritten in place). Node-level diffs remain client-side (v1).
+
+**Users (placeholder).** A `user` table exists ahead of remote collaboration:
+`name` (handle, `UNIQUE`), `display_name?`, `created`. No authentication yet
+(no `DEFINE ACCESS`, no credentials) — the embedded single-user topology runs
+locally. `revision.author` is an optional plain `record<user>` link (no
+cascade: deleting a user must not delete history). The file-format
+`project.meta.author` stays a string; when auth lands it resolves to a user
+record through the unique `name` index. Attribution fields on other tables
+arrive with collaboration.
+
+**Node ids are unique per body, with instance encapsulation** (unchanged): a
+frame's root tree (including the inline children of component instances) is one
+body; each component definition (frame-local or registry) is its own body; a
+component instance's internal ids are encapsulated — not targetable from
+outside the definition body. Id-keyed references (state-layer patch keys,
+frame-state/breakpoint override keys, anchors) must reference ids in the same
+body.
+
+**Entity diagram and normalization review (recorded).** Reviewed against
+SurrealDB 4.x relation semantics; mirrors `database/schema/*.surql`.
+
+```text
+┌──────────────┐
+│   project    │ name UNIQUE · schema_version · title · author · created · updated · defaults
+│              │ boards: array<record<board>>  (menu order — order is data)
+└──────┬───────┘
+       │ parent / project (child→parent · REFERENCE · ASSERT exists · CASCADE)
+       ├──────────────┬───────────────┬───────────────┬───────────────────┐
+       ▼              ▼               ▼               ▼                   ▼
+┌────────────┐ ┌────────────┐ ┌──────────┐ ┌────────────┐ ┌─────────────────┐
+│   board    │ │   frame    │ │  theme   │ │ component  │ │ design_system   │
+└─────┬──────┘ └─────┬──────┘ └────▲─────┘ └────────────┘ └─────────────────┘
+      │              │ theme ────────┘ (plain link: selects one mode document)
+      │ places       │
+      │ TYPE RELATION│
+      │ FROM board   │
+      │ TO frame     │
+      │ ENFORCED     │
+      │ edge data:   │
+      │ name,        │
+      │ position,    │
+      │ viewport?,   │
+      │ mode?, state?│
+      └─────────────►│
+
+┌────────────┐
+│ revision   │ doc ──► any document (plain polymorphic link)
+│            │ author ──► user (plain optional link; placeholder, no auth)
+│            │ version · snapshot · schema_version? · created
+│            │ UNIQUE(doc, version) · kind not stored (record::tb(doc))
+└────────────┘
+
+┌────────────┐
+│    user    │ name UNIQUE (handle) · display_name? · created
+│            │ placeholder for remote collaboration — no authentication yet
+└────────────┘
+```
+
+Normalization decisions from the review:
+
+- **Arrays kept where order is semantic data**: `project.boards` (menu
+  order), node `children` inside `root` / component roots (render order),
+  `design_system.components` (page order), `frame.breakpoints` (application
+  order).
+- **Relation table where order is not semantic**: `places` (diagram above).
+- **Edge lifecycle (observed on engine 4.1.2)**: deleting a board or frame
+  record removes its `places` edges — no application-level edge cleanup is
+  required. Re-verify on engine upgrades.
+- **Child → parent references** on every document table (`parent`/`project`
+  with `REFERENCE` + `ASSERT record::exists` + `ON DELETE CASCADE`);
+  `revision.doc` stays a plain polymorphic link so history survives document
+  deletion.
+- **Redundant field removed**: `revision.kind` — the table name is encoded in
+  the `doc` record id, derivable via `record::tb(doc)`.
+- **Deliberate dual encoding, flagged**: `project.boards` (array, menu order)
+  and `board.parent` (ownership link) store the same board↔project membership
+  twice — order vs integrity. Ingest writes both in one transaction; export
+  reads order from the array. If drift ever appears, the alternative is a
+  relation table with an `order` edge field.
+- **Checked and kept**: `name` fields (record ids are `rand()`; the short id
+  is not derivable), per-record `schema_version` (IR allows present values on
+  structure documents; absent = inherit), `board.layout` (constant in v1 but
+  IR data), `design_system.theme` / `theme.extends` as strings (name-only
+  references; the mode is not derivable), `frame.components` embedded (body
+  encapsulation; normalizing would break app-wide `UNIQUE(name)`),
+  `revision.snapshot` (deliberate immutable copy).
+
+**Export mapping (for the exporter implementation).** Documents export by
+rebuilding the file form from the record: `name` → the IR short id position,
+record links → short names/paths, flexible body objects → as stored. Project
+export re-nests `meta { id, name, author, created, updated }` from the
+flattened top-level fields.
+Placements export from `->places->frame` edges back into the board file's
+`frames` array: edge `name` → placement `id`, `out` → the frame reference,
+edge data → `position` / `viewport?` / `mode?` / `state?`; emission order is
+deterministic (by `name`) because placement order is not semantic.
+`project.boards` exports in array order (menu order).
+
+**Open points.** Source-path preservation for round-trip export (flatten
+convention `<name>.frame.json` vs arbitrary workspace layouts); the changefeed
+retention duration (starting default 30d); asset blob storage vs referenced
+local files ([ir-lifecycle.md](ir-lifecycle.md) §4).

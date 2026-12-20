@@ -61,8 +61,9 @@ a node whose `type` is the component name — the subtree is never repeated.
   file there is a registry document — `ComponentRegistry(schema_version,
   components: { id → component, ... })`, a versioned map ([ir.md](ir.md) Formats;
   full rules in [ir-project.md](ir-project.md) §6). The id is the map key
-  (short, un-namespaced; `component:<id>` is the SurrealDB record id derived
-  on ingest); uniqueness is structural — one key per map, an id duplicated
+  (short, un-namespaced; on ingest it becomes the `name` field of a
+  `component` record with a generated record id, [ir-project.md](ir-project.md) §8);
+  uniqueness is structural — one key per map, an id duplicated
   across files is a load error; `_`-prefixed files are reserved system files,
   never scanned as user content. A component used by 2+ frames belongs in the
   project directory; one-offs stay frame-local.

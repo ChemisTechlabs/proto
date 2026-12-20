@@ -86,7 +86,8 @@ order, and JSON objects carry no order guarantee across file → DB).
 **Ids are short and un-namespaced** in files (`"login"`, `"custom_button"`):
 the kind already names the table, references are typed by field
 (`parent: ( project: "app" )` on the board), and the SurrealDB record id is
-derived on ingest (`frame:login`, `component:custom_button`). A component id equal
+generated on ingest (`rand()`), with the short id stored in a `name` field
+([ir-project.md](ir-project.md) §8). A component id equal
 to a primitive name is a load error (it would silently shadow the primitive).
 
 JSON syntax notes: object keys are always quoted (`"layout": ...`); no
