@@ -168,6 +168,13 @@ pub mod presentation;
 pub mod scroll_router;
 pub mod viewport;
 
+// Wave A2 prototype: the custom application-rendered canvas element.
+// Compiled only with the non-default `driver` feature; active only when
+// PROTO_CANVAS_CUSTOM_CANVAS_PROTOTYPE=1 is set (see `custom_canvas`).
+// Private on purpose: no new public API.
+#[cfg(feature = "driver")]
+mod custom_canvas;
+
 use viewport::{Viewport, ViewportStore};
 
 /// Key context for the canvas region. Zoom key bindings are scoped to this
@@ -1747,6 +1754,44 @@ impl CanvasView {
             .unwrap_or_else(ScrollHandle::new);
         let scroll_element_id =
             frame_render::board_scroll_element_id(self.project_generation, board_path);
+        // Wave A2 prototype hook: when the `driver` feature is compiled in
+        // AND PROTO_CANVAS_CUSTOM_CANVAS_PROTOTYPE=1 is set, the board
+        // content comes from the custom application-rendered canvas
+        // element (`custom_canvas`) instead of the Div-based content built
+        // above. Disabled by default: without the feature or the variable
+        // the code is exactly the previous behavior.
+        //
+        // SCOPE (prototype): when active, this hook replaces the WHOLE
+        // Div `content` — the board grid, the other placements and the
+        // placement label/chip are NOT rendered; only the first
+        // placement with a supported root (boxes + single-line text) is
+        // drawn by the custom element. The placement OUTLINE is drawn
+        // as a 1px screen-space hairline (1 GPUI logical px) at any
+        // zoom; IR box borders scale with the zoom. Preserving the grid,
+        // the other placements and the label/chip inside the existing
+        // `content` div was NOT implemented (out of the authorized
+        // scope).
+        #[cfg(feature = "driver")]
+        let content: gpui_kit::AnyElement = if custom_canvas::prototype_enabled() {
+            match custom_canvas::prototype_content(
+                project,
+                board,
+                board_path,
+                &rects,
+                scale,
+                content_w,
+                content_h,
+                self.project_generation,
+                colors,
+            ) {
+                Some(canvas) => canvas.into_any_element(),
+                None => content.into_any_element(),
+            }
+        } else {
+            content.into_any_element()
+        };
+        #[cfg(not(feature = "driver"))]
+        let content: gpui_kit::AnyElement = content.into_any_element();
         let scroll_area = div()
             .id(scroll_element_id)
             .flex_1()
