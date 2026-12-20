@@ -3805,6 +3805,180 @@ mod tests {
             .unwrap();
         }
 
+        /// Regression: the dock skin caches `CanvasPanel`, so notifying
+        /// `CanvasView` must invalidate that panel too. Drawing without an
+        /// explicit refresh must recompute the scroll geometry at the new
+        /// scale instead of replaying the previous frame.
+        #[gpui_kit::test]
+        async fn zoom_invalidates_cached_canvas_panel_production(cx: &mut TestAppContext) {
+            let (window_handle, view) = open_hello_project(cx).await;
+            cx.update_window(window_handle, |_any_view, window, cx| {
+                settle_board(window, cx, &view, "hello.board.json");
+            })
+            .unwrap();
+
+            let max_before = cx.update(|cx| {
+                view.read(cx)
+                    .scroll_handle_read("hello.board.json")
+                    .expect("scroll handle exists")
+                    .max_offset()
+            });
+            assert!(max_before.x.as_f32() > 0.0);
+            assert!(max_before.y.as_f32() > 0.0);
+
+            // Apply the production zoom and let the update's effect flush
+            // run before drawing, as happens between a real event and the
+            // frame it schedules.
+            cx.update_window(window_handle, |_any_view, _window, cx| {
+                view.update(cx, |view, cx| {
+                    view.apply_zoom(|viewport| viewport.zoom_in(), cx);
+                });
+                assert!(
+                    view.read(cx)
+                        .test_viewports()
+                        .get_or_default("hello.board.json")
+                        .scale()
+                        > 1.0
+                );
+            })
+            .unwrap();
+
+            cx.update_window(window_handle, |_any_view, window, cx| {
+                // Deliberately no `refresh()` / `render_frame()`: this is
+                // the frame scheduled by the zoom notification alone.
+                window.draw(cx).clear(cx);
+                let max_after = view
+                    .read(cx)
+                    .scroll_handle_read("hello.board.json")
+                    .expect("scroll handle exists")
+                    .max_offset();
+                assert!(
+                    max_after.x.as_f32() > max_before.x.as_f32(),
+                    "horizontal scroll geometry must reflect the new scale: before {max_before:?}, after {max_after:?}"
+                );
+                assert!(
+                    max_after.y.as_f32() > max_before.y.as_f32(),
+                    "vertical scroll geometry must reflect the new scale: before {max_before:?}, after {max_after:?}"
+                );
+            })
+            .unwrap();
+        }
+
+        /// Regression: a pan changes the scroll offset immediately, but the
+        /// cached canvas panel must also repaint so the rendered content
+        /// moves by the same delta in the notification-scheduled frame.
+        #[gpui_kit::test]
+        async fn pan_invalidates_cached_canvas_panel_production(cx: &mut TestAppContext) {
+            let (window_handle, view) = open_hello_project(cx).await;
+            let label_id = cx.update(|cx| {
+                let generation = view
+                    .read(cx)
+                    .active_project_state()
+                    .expect("active project")
+                    .generation;
+                let prefix = frame_render::placement_id_prefix(
+                    generation,
+                    "hello.board.json",
+                    "hello-mobile",
+                );
+                let element_id =
+                    frame_render::namespaced_element_id(&prefix, "root/content/hello-text");
+                frame_render::namespaced_element_id(&element_id, "text")
+            });
+            let label_id = gpui_kit::ElementId::Name(label_id.into());
+
+            let (start, end, offset_before, label_before) = cx
+                .update_window(window_handle, |_any_view, window, cx| {
+                    // Focus before the baseline so the canvas focus ring is
+                    // already painted; mouse down must not add a 2px layout
+                    // delta to the pan measurement.
+                    view.update(cx, |view, cx| {
+                        view.canvas_focus.focus(window, cx);
+                        cx.notify();
+                    });
+                    settle_board(window, cx, &view, "hello.board.json");
+                    let bounds = scroll_bounds(&view, cx, "hello.board.json");
+                    let start = point(
+                        px(bounds.origin.x.as_f32() + 100.0),
+                        px(bounds.origin.y.as_f32() + 100.0),
+                    );
+                    let end = point(
+                        px(bounds.origin.x.as_f32() + 160.0),
+                        px(bounds.origin.y.as_f32() + 140.0),
+                    );
+                    let offset_before = view
+                        .read(cx)
+                        .scroll_handle_read("hello.board.json")
+                        .expect("scroll handle exists")
+                        .offset();
+                    let label_before = window.find(label_id.clone()).bounds();
+                    (start, end, offset_before, label_before)
+                })
+                .unwrap();
+
+            // Each input is a separate app update, so notifications and
+            // observers flush before the next event or the scheduled draw.
+            cx.update_window(window_handle, |_any_view, window, cx| {
+                dispatch_mouse_down(
+                    window,
+                    gpui_kit::MouseButton::Middle,
+                    start,
+                    gpui_kit::Modifiers::none(),
+                    cx,
+                );
+            })
+            .unwrap();
+            cx.update_window(window_handle, |_any_view, window, cx| {
+                dispatch_mouse_move(
+                    window,
+                    end,
+                    Some(gpui_kit::MouseButton::Middle),
+                    gpui_kit::Modifiers::none(),
+                    cx,
+                );
+            })
+            .unwrap();
+
+            let offset_after_event = cx.update(|cx| {
+                view.read(cx)
+                    .scroll_handle_read("hello.board.json")
+                    .expect("scroll handle exists")
+                    .offset()
+            });
+            assert!(
+                (offset_after_event.x.as_f32() - offset_before.x.as_f32() - 60.0).abs() < 0.01,
+                "the pan must update the model offset before the draw"
+            );
+            assert!(
+                (offset_after_event.y.as_f32() - offset_before.y.as_f32() - 40.0).abs() < 0.01,
+                "the pan must update the model offset before the draw"
+            );
+
+            cx.update_window(window_handle, |_any_view, window, cx| {
+                // Deliberately no `refresh()` / `render_frame()`.
+                window.draw(cx).clear(cx);
+                let label_after = window.find(label_id.clone()).bounds();
+                let dx = label_after.origin.x.as_f32() - label_before.origin.x.as_f32();
+                let dy = label_after.origin.y.as_f32() - label_before.origin.y.as_f32();
+                assert!(
+                    (dx - 60.0).abs() < 1.0 && (dy - 40.0).abs() < 1.0,
+                    "painted content must follow the pan: expected delta (60, 40), got ({dx}, {dy}); before {label_before:?}, after {label_after:?}"
+                );
+            })
+            .unwrap();
+
+            cx.update_window(window_handle, |_any_view, window, cx| {
+                dispatch_mouse_up(
+                    window,
+                    gpui_kit::MouseButton::Middle,
+                    end,
+                    gpui_kit::Modifiers::none(),
+                    cx,
+                );
+            })
+            .unwrap();
+        }
+
         /// Test 5: PinchEvent zooms at the pinch center on the production
         /// CanvasView. Positive delta zooms in, negative zooms out.
         #[gpui_kit::test]

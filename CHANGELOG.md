@@ -46,3 +46,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `default-run = "proto"` makes `cargo run` build the CLI binary.
 - The sources were reformatted repo-wide under rustfmt 1.11.0 (maintainer-accepted).
 - A `justfile` collects the common entry points: `just test`, `just test-gui`, `just check`, `just fmt` / `just fmt-check`, `just schema` / `just schema-check`, `just validate`, `just describe <path>`, `just canvas`, `just canvas-open <dir>`. `just schema` regenerates the committed schema from the structs and formats the generated artifact with `oxfmt`; the schema is never edited manually.
+
+### Fixed
+
+- Canvas zoom, pan, and routed scrolling now repaint immediately instead of leaving the docked canvas stale until a tab switch. `CanvasPanel` explicitly observes `CanvasView`, invalidating the cached panel subtree when the delegated state changes; driver regressions verify zoom geometry and painted pan deltas in frames drawn without a forced refresh.

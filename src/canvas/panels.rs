@@ -30,7 +30,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, div, px,
+    StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window, div, px,
 };
 
 use super::CanvasView;
@@ -322,13 +322,25 @@ fn tree_row_item(
 pub struct CanvasPanel {
     focus_handle: FocusHandle,
     view: WeakEntity<CanvasView>,
+    /// The dock skin caches this panel view. GPUI does not re-render a
+    /// cached descendant merely because an entity it read was notified, so
+    /// retain an explicit observation that invalidates the panel whenever
+    /// the delegated `CanvasView` changes (zoom, pan, scroll and selection).
+    _view_subscription: Subscription,
 }
 
 impl CanvasPanel {
     pub fn new(view: WeakEntity<CanvasView>, cx: &mut App) -> Entity<Self> {
-        cx.new(|cx| Self {
-            focus_handle: cx.focus_handle(),
-            view,
+        cx.new(|cx| {
+            let observed = view
+                .upgrade()
+                .expect("CanvasView must be alive when CanvasPanel is created");
+            let view_subscription = cx.observe(&observed, |_panel, _view, cx| cx.notify());
+            Self {
+                focus_handle: cx.focus_handle(),
+                view,
+                _view_subscription: view_subscription,
+            }
         })
     }
 }
