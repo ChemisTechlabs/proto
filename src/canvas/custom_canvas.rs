@@ -3373,7 +3373,7 @@ mod tests {
                         let view = cx.new(|cx| crate::canvas::CanvasView::new(window, cx));
                         let result = crate::canvas::try_open_project(&dir);
                         view.update(cx, |v, cx| {
-                            v.apply_open_result(window, cx, result);
+                            v.apply_open_result(&dir, window, cx, result);
                         });
                         view
                     },
@@ -3409,14 +3409,14 @@ mod tests {
         cx.update_window(handle, |_any, window, cx| {
             let result = crate::canvas::try_open_project(&tmp);
             view.update(cx, |v, cx| {
-                v.apply_open_result(window, cx, result);
+                v.apply_open_result(&tmp, window, cx, result);
             });
         })
         .unwrap();
         let (calls_before, built_before) = (calls(), built());
         cx.update_window(handle, |_any, window, cx| {
             assert!(
-                view.read(cx).project.is_some(),
+                view.read(cx).active_project.is_some(),
                 "unsupported-root project must actually open"
             );
             window.render_frame(cx);

@@ -143,14 +143,19 @@
 // macro that would shadow the builtin `#[test]` in this module's test submodule.
 use crate::{IrError, Severity, ThemeSet, Workspace, load_project, validate_workspace};
 use gpui_kit::component::button::Button;
+use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::{ActiveTheme as _, ColorTokens, Theme, TitleBar, WindowExt as _};
+use gpui_kit::component::{
+    ActiveTheme as _, ColorTokens, Icon, IconName, Sizable as _, Theme, TitleBar, WindowExt as _,
+};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, Context, FocusHandle, InteractiveElement, IntoElement, KeyBinding, KeyDownEvent,
     KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
     PathPromptOptions, PinchEvent, Render, Rgba, ScrollDelta, ScrollEvent, ScrollHandle,
     StatefulInteractiveElement, Styled, Subscription, TitlebarOptions, Window, WindowOptions, div,
+    px,
 };
 // Element trait types for the ScrollCapture custom element (wave 7).
 use gpui_kit::{
@@ -463,6 +468,70 @@ pub struct LoadedProject {
     pub themes: ThemeSet,
 }
 
+/// Per-project state, keyed by project directory path in [`CanvasView`].
+/// Each open project carries its own board tabs, viewport (zoom) state,
+/// scroll handles, and element-id generation so that switching between
+/// projects preserves each project's independent canvas state.
+pub struct ProjectState {
+    /// The loaded and validated project data.
+    pub loaded: LoadedProject,
+    /// Unique generation for this project instance. Part of every emitted
+    /// frame element id prefix, so element identity and inner scroll state
+    /// from one project can never collide with another.
+    pub generation: u64,
+    /// Board tabs of this project; the active tab selects the board shown
+    /// in the canvas.
+    pub tabs: BoardTabs,
+    /// Per-board viewport (zoom scale) state, keyed by stable board path.
+    /// Preserved when switching board tabs within this project.
+    pub viewports: ViewportStore,
+    /// Per-board scroll handles, keyed by stable board path. Each board's
+    /// scroll container tracks its own handle so the scroll offset is
+    /// preserved independently per board when switching tabs.
+    pub scroll_handles: std::collections::HashMap<String, ScrollHandle>,
+    /// Per-frame (inner) scroll registry, keyed by the injectively
+    /// namespaced element id. Lives behind a `RefCell` so the `&self`
+    /// render path can retain handles.
+    pub(crate) frame_scroll_handles:
+        std::cell::RefCell<std::collections::HashMap<String, frame_render::FrameScrollEntry>>,
+    /// Hitbox state of this project's ACTIVE board scroll area, filled at
+    /// prepaint and read by the scroll router at event time.
+    pub(crate) board_owner: std::rc::Rc<std::cell::RefCell<OwnerHitState>>,
+}
+
+impl ProjectState {
+    /// Create a new project state from a loaded project. Assigns a unique
+    /// generation and pre-creates scroll handles for all boards.
+    pub fn new(loaded: LoadedProject, generation: u64) -> Self {
+        let mut scroll_handles = std::collections::HashMap::new();
+        for (board_path, _) in &loaded.workspace.boards {
+            scroll_handles.insert(board_path.clone(), ScrollHandle::new());
+        }
+        let tabs = BoardTabs::from_workspace(&loaded.workspace);
+        Self {
+            loaded,
+            generation,
+            tabs,
+            viewports: ViewportStore::new(),
+            scroll_handles,
+            frame_scroll_handles: std::cell::RefCell::new(std::collections::HashMap::new()),
+            board_owner: std::rc::Rc::new(std::cell::RefCell::new(OwnerHitState::default())),
+        }
+    }
+
+    /// The display name of this project, from `workspace.project.meta.name`.
+    /// Falls back to the project id, then to "Untitled Project".
+    pub fn display_name(&self) -> &str {
+        self.loaded
+            .workspace
+            .project
+            .as_ref()
+            .map(|p| p.meta.name.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Untitled Project")
+    }
+}
+
 /// The outcome of attempting to open a project directory. Pure: no GUI,
 /// no picker, no I/O beyond the project directory read itself.
 #[derive(Debug)]
@@ -651,63 +720,41 @@ impl BoardTabs {
 
 /// Root view of the canvas window.
 ///
-/// Holds the [`TitleBar`] with an "Open" button on top, a [`TabBar`] with
-/// one tab per board of the open project below it, and the content region
-/// showing the active board's canvas (wave 3). With no project open there
-/// is no tab bar — the content region shows a hint to use the Open button.
+/// Holds the [`TitleBar`] with a home button (LayoutDashboard icon) and
+/// one tab per open project (each with a close button), plus an "Open"
+/// button. Below the title bar, a [`TabBar`] shows one tab per board of
+/// the active project. The content region shows the active board's canvas
+/// (wave 3), or a home/empty state when no project is active.
 ///
 /// The app chrome follows the system appearance (wave 5): the view retains
 /// the window-appearance observer registered in [`CanvasView::new`] so the
 /// gpui-component theme stays in sync with the window appearance.
 ///
-/// Wave 6 adds canvas-only zoom: [`viewports`] holds the per-board zoom
-/// scale keyed by stable board path (preserved across tab switches, reset
-/// on a new project open); [`canvas_focus`] and [`scroll_handle`] back the
-/// canvas region's focus and scrolling; the zoom actions are handled by
-/// [`CanvasView::zoom_in`], [`CanvasView::zoom_out`], [`CanvasView::zoom_reset`]
-/// and [`CanvasView::zoom_fit`].
+/// Wave 6 adds canvas-only zoom: each project carries its own per-board
+/// viewport state keyed by stable board path (preserved across tab
+/// switches within a project); [`canvas_focus`] backs the canvas region's
+/// focus; the zoom actions are handled by [`CanvasView::zoom_in`],
+/// [`CanvasView::zoom_out`], [`CanvasView::zoom_reset`] and
+/// [`CanvasView::zoom_fit`].
 pub struct CanvasView {
-    project: Option<LoadedProject>,
-    /// Board tabs of the open project; empty while no project is open.
-    tabs: BoardTabs,
-    /// Per-board viewport (zoom scale) state, keyed by stable board path.
-    /// Preserved when switching tabs; reset when a new project is opened.
-    viewports: ViewportStore,
+    /// All open projects, keyed by project directory path.
+    projects: std::collections::HashMap<PathBuf, ProjectState>,
+    /// Order of open projects for tab display (project directory paths).
+    project_order: Vec<PathBuf>,
+    /// Currently active project directory path. `None` means the home
+    /// screen is shown (no project selected).
+    active_project: Option<PathBuf>,
+    /// Counter for assigning unique generations to newly opened projects.
+    /// Each project gets its own generation so element IDs never collide
+    /// across projects.
+    next_generation: u64,
     /// Focus handle for the canvas region. Clicking the canvas focuses it;
     /// zoom shortcuts fire only while it owns focus (key context).
     canvas_focus: FocusHandle,
-    /// Per-board scroll handles, keyed by stable board path. Each board's
-    /// scroll container tracks its own handle so the scroll offset is
-    /// preserved independently per board when switching tabs. Cleared on
-    /// a successful project open; failed opens leave them untouched.
-    scroll_handles: std::collections::HashMap<String, ScrollHandle>,
-    /// Per-frame (inner) scroll registry, keyed by the injectively
-    /// namespaced element id and [`frame_render::scroll_registry_key`],
-    /// itself prefixed by [`frame_render::placement_id_prefix`]. Each
-    /// entry also records the node's overflow axis, the owning board
-    /// path and the shared hitbox state registered at prepaint, so the
-    /// Wave A2 scroll router can hit-test only the ACTIVE board's
-    /// scrollers by visible region and replicate native axis behavior.
-    /// Lives in the view (behind a `RefCell` so the
-    /// `&self` render path can retain handles) rather than window keyed
-    /// state, so a successful project open can clear it: the
-    /// project-generation boundary below guarantees a newly opened project
-    /// never inherits inner scroll state from colliding ids. Preserved
-    /// across tab switches like the board handles.
-    frame_scroll_handles:
-        std::cell::RefCell<std::collections::HashMap<String, frame_render::FrameScrollEntry>>,
-    /// Project generation: bumped on every successful project open. Part
-    /// of every emitted frame element id prefix, so element identity and
-    /// inner scroll state from one project can never collide with another.
-    project_generation: u64,
     /// Shared prepaint sequence counter for owner hitboxes (Wave A2):
     /// every [`OwnerHitbox`] allocates the next sequence at prepaint, so
     /// the router can pick the topmost (latest painted) hovered owner.
     owner_counter: std::rc::Rc<std::cell::Cell<u64>>,
-    /// Hitbox state of the ACTIVE board's scroll area, filled at prepaint
-    /// by the [`OwnerHitbox`] wrapper around [`ScrollCapture`] and read by
-    /// the scroll router at event time. Updated on every board render.
-    board_owner: std::rc::Rc<std::cell::RefCell<OwnerHitState>>,
     /// Whether the Space key is currently held (wave 7). Tracked via
     /// key down/up events on the canvas region; requires canvas focus.
     space_held: bool,
@@ -797,11 +844,12 @@ impl CanvasView {
         });
 
         if let Some(dir) = std::env::var_os(AUTO_OPEN_ENV) {
-            let result = try_open_project(Path::new(&dir));
+            let dir = PathBuf::from(&dir);
+            let result = try_open_project(&dir);
             cx.spawn_in(window, async move |this, cx| {
                 let _ = cx.update(|window, app| {
                     let _ = this.update(app, |view, cx| {
-                        if view.apply_open_result(window, cx, result) {
+                        if view.apply_open_result(&dir, window, cx, result) {
                             cx.notify();
                         }
                     });
@@ -810,15 +858,12 @@ impl CanvasView {
             .detach();
         }
         Self {
-            project: None,
-            tabs: BoardTabs::empty(),
-            viewports: ViewportStore::new(),
+            projects: std::collections::HashMap::new(),
+            project_order: Vec::new(),
+            active_project: None,
+            next_generation: 0,
             canvas_focus,
-            scroll_handles: std::collections::HashMap::new(),
-            frame_scroll_handles: std::cell::RefCell::new(std::collections::HashMap::new()),
-            project_generation: 0,
             owner_counter: std::rc::Rc::new(std::cell::Cell::new(0)),
-            board_owner: std::rc::Rc::new(std::cell::RefCell::new(OwnerHitState::default())),
             space_held: false,
             pan_active: false,
             pan_button: None,
@@ -832,32 +877,34 @@ impl CanvasView {
     }
 
     /// Apply the outcome of [`try_open_project`] exactly like the picker
-    /// flow: on success store the project and rebuild the tabs (the active
-    /// tab resets to the first board); on any failure show the matching
+    /// flow: on success add the project to the open-projects collection
+    /// and make it the active project; on any failure show the matching
     /// alert dialog and leave the current state untouched.
+    ///
+    /// `dir` is the project directory path, used as the key for the
+    /// project in the collection.
     ///
     /// Returns `true` when a project was stored — the caller should notify.
     fn apply_open_result(
         &mut self,
+        dir: &Path,
         window: &mut Window,
         cx: &mut App,
         result: OpenProjectResult,
     ) -> bool {
         match result {
             OpenProjectResult::Opened(loaded) => {
-                // Re-opening rebuilds the tabs from the new workspace and
-                // resets the active tab to the first board. A failed open
-                // never reaches this arm, so the previous project, tabs,
-                // viewport and scroll state stay untouched.
-                self.tabs.reset(&loaded.workspace);
-                self.viewports.reset();
-                self.scroll_handles.clear();
-                // Project-generation boundary: bump the generation and
-                // drop every inner scroll handle so a newly opened project
-                // cannot inherit frame scroll state through colliding
-                // board/placement/node ids.
-                self.project_generation += 1;
-                self.frame_scroll_handles.borrow_mut().clear();
+                let dir = dir.to_path_buf();
+                // If this project is already open, replace its state with
+                // a fresh generation (reload). Otherwise add it as new.
+                let generation = self.next_generation;
+                self.next_generation += 1;
+                let state = ProjectState::new(loaded, generation);
+                if !self.projects.contains_key(&dir) {
+                    self.project_order.push(dir.clone());
+                }
+                self.projects.insert(dir.clone(), state);
+                self.active_project = Some(dir);
                 // Wave 7: clear gesture state on successful project open
                 // so a drag/pinch cannot migrate to another project.
                 self.space_held = false;
@@ -866,14 +913,6 @@ impl CanvasView {
                 self.pan_last_position = None;
                 self.pan_board_path = None;
                 self.last_pinch_instant = None;
-                // Pre-create a retained ScrollHandle per board so rendering
-                // can read them without mutation; each board's scroll offset
-                // is preserved independently across tab switches.
-                for (board_path, _) in &loaded.workspace.boards {
-                    self.scroll_handles
-                        .insert(board_path.clone(), ScrollHandle::new());
-                }
-                self.project = Some(loaded);
                 true
             }
             OpenProjectResult::LoadFailed(message) => {
@@ -919,7 +958,7 @@ impl CanvasView {
                     // current state stays untouched on failure.
                     let _ = cx.update(|window, app| {
                         let _ = this.update(app, |view, cx| {
-                            if view.apply_open_result(window, cx, result) {
+                            if view.apply_open_result(&dir, window, cx, result) {
                                 cx.notify();
                             }
                         });
@@ -939,27 +978,113 @@ impl CanvasView {
         .detach();
     }
 
-    /// The board path of the active tab, if any.
+    /// Select the home screen (no active project). The home screen is shown
+    /// when no project tab is selected.
+    fn select_home(&mut self, cx: &mut Context<Self>) {
+        self.active_project = None;
+        self.clear_gesture_state(cx);
+        cx.notify();
+    }
+
+    /// Select a project tab by its directory path. Makes the project the
+    /// active one and shows its board tabs and canvas.
+    fn select_project(&mut self, dir: &Path, cx: &mut Context<Self>) {
+        if self.projects.contains_key(dir) {
+            self.active_project = Some(dir.to_path_buf());
+            self.clear_gesture_state(cx);
+        }
+        cx.notify();
+    }
+
+    /// Close a project tab. Removes the project from the collection. If the
+    /// closed project was active, activates the next project in order (or
+    /// home if none remain).
+    fn close_project(&mut self, dir: &Path, cx: &mut Context<Self>) {
+        if self.projects.remove(dir).is_some() {
+            self.project_order.retain(|p| p != dir);
+            if self.active_project.as_ref() == Some(&dir.to_path_buf()) {
+                // Activate the next project in order, or home if none left.
+                self.active_project = self.project_order.first().cloned();
+            }
+            self.clear_gesture_state(cx);
+        }
+        cx.notify();
+    }
+
+    /// The home screen shown when no project is active. Displays a welcome
+    /// message and an Open button.
+    fn home_screen(&self, cx: &mut Context<Self>, colors: &ColorTokens) -> impl IntoElement {
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_4()
+            .child(
+                Icon::new(IconName::LayoutDashboard)
+                    .size_16()
+                    .text_color(colors.muted_foreground),
+            )
+            .child(Label::new("Welcome to Proto").text_color(colors.foreground))
+            .child(
+                Label::new("Open a project to start designing.")
+                    .text_color(colors.muted_foreground),
+            )
+            .child(
+                Button::new("open-project-home")
+                    .label("Open Project")
+                    .primary()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_project(window, cx);
+                    })),
+            )
+    }
+
+    /// Get a read-only reference to the active project's state, if any.
+    fn active_project_state(&self) -> Option<&ProjectState> {
+        self.active_project
+            .as_ref()
+            .and_then(|path| self.projects.get(path))
+    }
+
+    /// Get a mutable reference to the active project's state, if any.
+    fn active_project_state_mut(&mut self) -> Option<&mut ProjectState> {
+        self.active_project
+            .as_ref()
+            .and_then(|path| self.projects.get_mut(path))
+    }
+
+    /// The board path of the active tab in the active project, if any.
     fn active_board_path(&self) -> Option<&str> {
-        self.tabs.active_path()
+        self.active_project_state()
+            .and_then(|p| p.tabs.active_path())
     }
 
-    /// Get or create the scroll handle for a board path. Each board has
-    /// its own retained `ScrollHandle`, so the scroll offset is preserved
-    /// independently per board when switching tabs. Handles are
-    /// pre-created on project open; this is a fallback for safety.
+    /// Get or create the scroll handle for a board path in the active
+    /// project. Each board has its own retained `ScrollHandle`, so the
+    /// scroll offset is preserved independently per board when switching
+    /// tabs. Handles are pre-created on project open; this is a fallback
+    /// for safety.
     fn scroll_handle_for(&mut self, board_path: &str) -> ScrollHandle {
-        self.scroll_handles
-            .entry(board_path.to_string())
-            .or_insert_with(ScrollHandle::new)
-            .clone()
+        if let Some(state) = self.active_project_state_mut() {
+            state
+                .scroll_handles
+                .entry(board_path.to_string())
+                .or_insert_with(ScrollHandle::new)
+                .clone()
+        } else {
+            ScrollHandle::new()
+        }
     }
 
-    /// Read-only access to a board's scroll handle. Returns `None` if the
-    /// handle has not been created (should not happen after a project
-    /// open, which pre-creates handles for all boards).
+    /// Read-only access to a board's scroll handle in the active project.
+    /// Returns `None` if there is no active project or the handle has not
+    /// been created.
     fn scroll_handle_read(&self, board_path: &str) -> Option<ScrollHandle> {
-        self.scroll_handles.get(board_path).cloned()
+        self.active_project_state()
+            .and_then(|p| p.scroll_handles.get(board_path))
+            .cloned()
     }
 
     /// Zoom in one keyboard step (next stop above the current scale),
@@ -1033,13 +1158,20 @@ impl CanvasView {
         let Some(path) = self.active_board_path().map(str::to_string) else {
             return;
         };
-        let old_scale = self.viewports.get_or_default(&path).scale();
-        let viewport = self.viewports.get_or_create(&path);
+        let Some(state) = self.active_project_state_mut() else {
+            return;
+        };
+        let old_scale = state.viewports.get_or_default(&path).scale();
+        let viewport = state.viewports.get_or_create(&path);
         let new_scale = transition(viewport);
         if new_scale == old_scale {
             return;
         }
-        let scroll_handle = self.scroll_handle_for(&path);
+        let scroll_handle = state
+            .scroll_handles
+            .entry(path.clone())
+            .or_insert_with(ScrollHandle::new)
+            .clone();
         // Anchor-preserving offset: keep the viewport center on the same
         // content point. Bounds may be zero before the first paint; in that
         // case skip the offset adjustment (the next zoom will correct it).
@@ -1065,21 +1197,30 @@ impl CanvasView {
     /// from the unscaled content bounds and the resolved viewport size,
     /// set the scale, and reset the scroll offset to the top-left.
     fn apply_fit(&mut self, path: &str, viewport_w: f32, viewport_h: f32, cx: &mut Context<Self>) {
-        let Some((_, board)) = self
-            .project
-            .as_ref()
-            .and_then(|p| p.workspace.boards.iter().find(|(bp, _)| bp == path))
+        let Some(state) = self.active_project_state_mut() else {
+            return;
+        };
+        let Some((_, board)) = state
+            .loaded
+            .workspace
+            .boards
+            .iter()
+            .find(|(bp, _)| bp == path)
         else {
             return;
         };
-        let rects = board_canvas::placement_rects(&self.project.as_ref().unwrap().workspace, board);
+        let rects = board_canvas::placement_rects(&state.loaded.workspace, board);
         let (content_w, content_h) = board_canvas::content_bounds(&rects);
-        let viewport = self.viewports.get_or_create(path);
+        let viewport = state.viewports.get_or_create(path);
         viewport.fit(content_w, content_h, viewport_w, viewport_h);
         // Show the fitted content from the top-left; GPUI clamps the offset
         // to [-max_offset, 0], so a fitted (non-overflowing) content sits
         // at offset (0, 0).
-        let scroll_handle = self.scroll_handle_for(path);
+        let scroll_handle = state
+            .scroll_handles
+            .entry(path.to_string())
+            .or_insert_with(ScrollHandle::new)
+            .clone();
         scroll_handle.set_offset(gpui_kit::point(gpui_kit::px(0.0), gpui_kit::px(0.0)));
         cx.notify();
     }
@@ -1126,14 +1267,22 @@ impl CanvasView {
         new_scale: f32,
         cx: &mut Context<Self>,
     ) {
-        let old_scale = self.viewports.get_or_default(board_path).scale();
+        let Some(state) = self.active_project_state_mut() else {
+            return;
+        };
+        let old_scale = state.viewports.get_or_default(board_path).scale();
         if new_scale == old_scale {
             return;
         }
-        self.viewports
+        state
+            .viewports
             .get_or_create(board_path)
             .set_scale(new_scale);
-        let scroll_handle = self.scroll_handle_for(board_path);
+        let scroll_handle = state
+            .scroll_handles
+            .entry(board_path.to_string())
+            .or_insert_with(ScrollHandle::new)
+            .clone();
         let offset = scroll_handle.offset();
         let (nx, ny) = Viewport::anchor_preserving_offset_at(
             old_scale,
@@ -1188,34 +1337,35 @@ impl CanvasView {
         };
         let zoom_modifier = event.modifiers.control || event.modifiers.platform;
 
-        // Visible hit-testing (Wave A2): GPUI's own hit test intersects
-        // each hitbox with its content mask (ancestor clipping) and walks
-        // hitboxes in reverse paint order with BlockMouse occlusion, so a
-        // candidate is hovered only when its VISIBLE region contains the
-        // event position. Stale entries of inactive boards keep hitbox
-        // ids from older frames, which can never appear in the current
-        // frame's hit test; the board-path filter keeps them out anyway.
-        let board_hovered = self
-            .board_owner
-            .borrow()
-            .hitbox
-            .as_ref()
-            .is_some_and(|hitbox| hitbox.is_hovered_at(event.position, window));
-        let mut hovered_inners: Vec<(String, u64)> = Vec::new();
-        {
-            let registry = self.frame_scroll_handles.borrow();
-            for (key, entry) in registry.iter() {
-                if entry.board_path != path {
-                    continue;
-                }
-                let state = entry.owner.borrow();
-                if let Some(hitbox) = &state.hitbox
-                    && hitbox.is_hovered_at(event.position, window)
-                {
-                    hovered_inners.push((key.clone(), state.sequence));
+        // Phase 1: read-only hit-testing using an immutable borrow.
+        let (board_hovered, hovered_inners) = {
+            let Some(state) = self.active_project_state() else {
+                return false;
+            };
+            let board_hovered = state
+                .board_owner
+                .borrow()
+                .hitbox
+                .as_ref()
+                .is_some_and(|hitbox| hitbox.is_hovered_at(event.position, window));
+            let mut hovered_inners: Vec<(String, u64)> = Vec::new();
+            {
+                let registry = state.frame_scroll_handles.borrow();
+                for (key, entry) in registry.iter() {
+                    if entry.board_path != path {
+                        continue;
+                    }
+                    let entry_state = entry.owner.borrow();
+                    if let Some(hitbox) = &entry_state.hitbox
+                        && hitbox.is_hovered_at(event.position, window)
+                    {
+                        hovered_inners.push((key.clone(), entry_state.sequence));
+                    }
                 }
             }
-        }
+            (board_hovered, hovered_inners)
+        };
+
         let Some(owner) =
             scroll_router::select_owner(zoom_modifier, board_hovered, &hovered_inners)
         else {
@@ -1239,7 +1389,10 @@ impl CanvasView {
                     return true; // consume to prevent double zoom
                 }
             }
-            let old_scale = self.viewports.get_or_default(&path).scale();
+            let Some(state) = self.active_project_state() else {
+                return false;
+            };
+            let old_scale = state.viewports.get_or_default(&path).scale();
             let new_scale = match event.delta {
                 ScrollDelta::Lines(delta) => Viewport::wheel_zoom_scale_lines(old_scale, delta.y),
                 ScrollDelta::Pixels(delta) => {
@@ -1254,15 +1407,23 @@ impl CanvasView {
             return true;
         }
 
-        // Single-owner manual scroll: resolve the selected owner's handle
-        // and overflow axis, then apply the native axis distribution.
+        // Phase 2: single-owner manual scroll. Get a mutable borrow to
+        // resolve the selected owner's handle and apply the native axis
+        // distribution.
+        let Some(state) = self.active_project_state_mut() else {
+            return false;
+        };
         let (handle, mode) = match &owner {
             scroll_router::ScrollOwner::Board => (
-                self.scroll_handle_for(&path),
+                state
+                    .scroll_handles
+                    .entry(path.clone())
+                    .or_insert_with(ScrollHandle::new)
+                    .clone(),
                 frame_render::OverflowMode::ScrollBoth,
             ),
             scroll_router::ScrollOwner::Inner(key) => {
-                let entry = self
+                let entry = state
                     .frame_scroll_handles
                     .borrow()
                     .get(key)
@@ -1313,7 +1474,10 @@ impl CanvasView {
             return;
         };
         self.last_pinch_instant = Some(std::time::Instant::now());
-        let old_scale = self.viewports.get_or_default(&path).scale();
+        let Some(state) = self.active_project_state() else {
+            return;
+        };
+        let old_scale = state.viewports.get_or_default(&path).scale();
         let new_scale = Viewport::pinch_zoom_scale(old_scale, event.delta);
         if new_scale != old_scale {
             self.apply_zoom_at_anchor(&path, anchor_x, anchor_y, new_scale, cx);
@@ -1508,13 +1672,70 @@ impl Render for CanvasView {
         // view and in the board canvas reads from here, so the chrome follows
         // the system-following appearance. IR content colors never do.
         let colors = cx.theme().semantic_tokens().colors;
-        let title_bar = TitleBar::new().child(Label::new(APP_TITLE)).child(
-            Button::new("open-project")
-                .label("Open")
-                .on_click(cx.listener(|this, _, window, cx| {
+
+        // Build the project tab bar: a home button (LayoutDashboard icon)
+        // on the left, then one tab per open project (each showing the
+        // project name with a close button), then the Open button.
+        let mut project_tabs_row = div()
+            .flex()
+            .flex_row()
+            .gap_1()
+            .items_center()
+            .child(
+                Button::new("home-button")
+                    .icon(IconName::LayoutDashboard)
+                    .tooltip("Home")
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        this.select_home(cx);
+                    })),
+            )
+            .child(div().w(px(1.)).h(px(20.)).bg(colors.border));
+
+        for path in &self.project_order {
+            if let Some(state) = self.projects.get(path) {
+                let is_active = self.active_project.as_ref() == Some(path);
+                let name = state.display_name().to_string();
+                let path_for_select = path.clone();
+                let path_for_close = path.clone();
+                let tab_button = div()
+                    .id(format!("project-tab-{}", path.display()))
+                    .flex()
+                    .flex_row()
+                    .gap_1()
+                    .items_center()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .when(is_active, |div| {
+                        div.bg(colors.accent).text_color(colors.accent_foreground)
+                    })
+                    .when(!is_active, |div| div.text_color(colors.foreground))
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        this.select_project(&path_for_select, cx);
+                    }))
+                    .child(Label::new(name))
+                    .child(
+                        Button::new(format!("close-{}", path.display()))
+                            .icon(IconName::Close)
+                            .xsmall()
+                            .ghost()
+                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                this.close_project(&path_for_close, cx);
+                            })),
+                    );
+                project_tabs_row = project_tabs_row.child(tab_button);
+            }
+        }
+
+        project_tabs_row =
+            project_tabs_row.child(Button::new("open-project").label("Open").on_click(
+                cx.listener(|this, _, window, cx| {
                     this.open_project(window, cx);
-                })),
-        );
+                }),
+            ));
+
+        let title_bar = TitleBar::new().child(project_tabs_row);
+
         let mut root = div()
             .flex()
             .flex_col()
@@ -1539,21 +1760,23 @@ impl Render for CanvasView {
                 }),
             )
             .child(title_bar);
-        if self.project.is_some() {
+
+        if self.active_project.is_some() {
             root = root
                 .child(self.board_tab_bar(cx))
                 .child(self.board_content(window, cx, &colors));
         } else {
-            root = root.child(div().flex_1().p_4().child(Label::new(
-                "No project open. Click the Open button to load a project.",
-            )));
+            // Home screen: shown when no project is active (all closed or
+            // home button clicked).
+            root = root.child(self.home_screen(cx, &colors));
         }
         root
     }
 }
 
 impl CanvasView {
-    /// Select a board tab by index (wave 7 production method).
+    /// Select a board tab by index in the active project (wave 7 production
+    /// method).
     ///
     /// Owns the full selection flow: updates `BoardTabs::active`, clears
     /// gesture state on successful selection (so a drag/pinch cannot
@@ -1563,27 +1786,32 @@ impl CanvasView {
     /// Used by both the TabBar `on_click` listener and production tests,
     /// ensuring the test exercises the same code path as the UI.
     pub fn select_board(&mut self, index: usize, cx: &mut Context<Self>) {
-        if self.tabs.select(index) {
-            // Wave 7: clear gesture state on tab switch so a
-            // drag/pinch cannot migrate to another board.
-            self.clear_gesture_state(cx);
+        if let Some(state) = self.active_project_state_mut() {
+            if state.tabs.select(index) {
+                // Wave 7: clear gesture state on tab switch so a
+                // drag/pinch cannot migrate to another board.
+                self.clear_gesture_state(cx);
+            }
         }
         cx.notify();
     }
 
-    /// The [`TabBar`] with one tab per board of the open project, in
+    /// The [`TabBar`] with one tab per board of the active project, in
     /// `workspace.boards` order. The bar is controlled: `selected_index`
     /// mirrors [`BoardTabs::active`], and clicks flow back through
     /// [`CanvasView::select_board`].
     fn board_tab_bar(&self, cx: &mut Context<Self>) -> TabBar {
+        let labels: Vec<String> = self
+            .active_project_state()
+            .map(|p| p.tabs.labels().to_vec())
+            .unwrap_or_default();
+        let active = self
+            .active_project_state()
+            .map(|p| p.tabs.active())
+            .unwrap_or(0);
         TabBar::new("board-tabs")
-            .selected_index(self.tabs.active())
-            .children(
-                self.tabs
-                    .labels()
-                    .iter()
-                    .map(|label| Tab::new().label(label.clone())),
-            )
+            .selected_index(active)
+            .children(labels.iter().map(|label| Tab::new().label(label.clone())))
             .on_click(cx.listener(|this, index, _, cx| {
                 this.select_board(*index, cx);
             }))
@@ -1605,28 +1833,34 @@ impl CanvasView {
         cx: &mut Context<Self>,
         colors: &ColorTokens,
     ) -> impl IntoElement {
-        match (&self.project, self.tabs.active_path()) {
-            (Some(project), Some(path)) => {
-                match project
-                    .workspace
-                    .boards
-                    .iter()
-                    .find(|(board_path, _)| board_path == path)
-                {
-                    Some((_, board)) => self
-                        .render_board_canvas(project, board, path, window, cx, colors)
-                        .into_any_element(),
-                    None => div()
-                        .flex_1()
-                        .p_4()
-                        .child(Label::new(format!("Board not found: {path}")))
-                        .into_any_element(),
-                }
-            }
-            _ => div()
+        let Some(state) = self.active_project_state() else {
+            return div()
+                .flex_1()
+                .p_4()
+                .child(Label::new("No project selected."))
+                .into_any_element();
+        };
+        let Some(path) = state.tabs.active_path() else {
+            return div()
                 .flex_1()
                 .p_4()
                 .child(Label::new("This project has no boards."))
+                .into_any_element();
+        };
+        match state
+            .loaded
+            .workspace
+            .boards
+            .iter()
+            .find(|(board_path, _)| board_path == path)
+        {
+            Some((_, board)) => self
+                .render_board_canvas(state, board, path, window, cx, colors)
+                .into_any_element(),
+            None => div()
+                .flex_1()
+                .p_4()
+                .child(Label::new(format!("Board not found: {path}")))
                 .into_any_element(),
         }
     }
@@ -1644,14 +1878,15 @@ impl CanvasView {
     /// label and indicator behavior ([`board_canvas::placement_rect_element`]).
     fn render_board_canvas(
         &self,
-        project: &LoadedProject,
+        state: &ProjectState,
         board: &crate::Board,
         board_path: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
         colors: &ColorTokens,
     ) -> impl IntoElement {
-        let viewport = self.viewports.get_or_default(board_path);
+        let project = &state.loaded;
+        let viewport = state.viewports.get_or_default(board_path);
         let scale = viewport.scale();
 
         let rects = board_canvas::placement_rects(&project.workspace, board);
@@ -1699,7 +1934,7 @@ impl CanvasView {
                         // emitted id is namespaced by the placement prefix
                         // (project generation + board path + placement id).
                         let id_prefix = frame_render::placement_id_prefix(
-                            self.project_generation,
+                            state.generation,
                             board_path,
                             &placement.id,
                         );
@@ -1714,7 +1949,7 @@ impl CanvasView {
                         let plan = frame_render::plan_frame(&ctx, scale, &id_prefix, &mut diags);
                         log_render_diagnostics(&diags, &id_prefix);
                         let rendered = {
-                            let mut entries = self.frame_scroll_handles.borrow_mut();
+                            let mut entries = state.frame_scroll_handles.borrow_mut();
                             let mut registry = frame_render::ScrollRegistry {
                                 entries: &mut entries,
                                 board_path,
@@ -1732,7 +1967,7 @@ impl CanvasView {
                     }
                     _ => {
                         let id_prefix = frame_render::placement_id_prefix(
-                            self.project_generation,
+                            state.generation,
                             board_path,
                             &placement.id,
                         );
@@ -1749,11 +1984,12 @@ impl CanvasView {
         // GPUI does not share element state across boards or project
         // reopens. Handles are pre-created on project open; fall back to
         // a fresh handle if somehow missing.
-        let scroll_handle = self
-            .scroll_handle_read(board_path)
+        let scroll_handle = state
+            .scroll_handles
+            .get(board_path)
+            .cloned()
             .unwrap_or_else(ScrollHandle::new);
-        let scroll_element_id =
-            frame_render::board_scroll_element_id(self.project_generation, board_path);
+        let scroll_element_id = frame_render::board_scroll_element_id(state.generation, board_path);
         // Wave A2 prototype hook: when the `driver` feature is compiled in
         // AND PROTO_CANVAS_CUSTOM_CANVAS_PROTOTYPE=1 is set, the board
         // content comes from the custom application-rendered canvas
@@ -1781,7 +2017,7 @@ impl CanvasView {
                 scale,
                 content_w,
                 content_h,
-                self.project_generation,
+                state.generation,
                 colors,
             ) {
                 Some(canvas) => canvas.into_any_element(),
@@ -1817,7 +2053,7 @@ impl CanvasView {
         // area's visible-region hitbox for the router at prepaint.
         let scroll_capture = OwnerHitbox::new(
             scroll_capture,
-            self.board_owner.clone(),
+            state.board_owner.clone(),
             self.owner_counter.clone(),
         );
 
@@ -1874,6 +2110,71 @@ impl CanvasView {
         }
 
         canvas_region
+    }
+}
+
+// Test-only accessors that mimic the old single-project field interface,
+// so existing tests can be updated minimally. Each method delegates to the
+// active project's state.
+#[cfg(test)]
+impl CanvasView {
+    /// Test helper: access the active project's viewports store.
+    fn test_viewports(&self) -> &ViewportStore {
+        &self
+            .active_project_state()
+            .expect("no active project in test")
+            .viewports
+    }
+
+    /// Test helper: access the active project's viewports store mutably.
+    fn test_viewports_mut(&mut self) -> &mut ViewportStore {
+        &mut self
+            .active_project_state_mut()
+            .expect("no active project in test")
+            .viewports
+    }
+
+    /// Test helper: access the active project's loaded project.
+    fn test_project(&self) -> &LoadedProject {
+        &self
+            .active_project_state()
+            .expect("no active project in test")
+            .loaded
+    }
+
+    /// Test helper: access the active project's board tabs.
+    fn test_tabs(&self) -> &BoardTabs {
+        &self
+            .active_project_state()
+            .expect("no active project in test")
+            .tabs
+    }
+
+    /// Test helper: access the active project's board tabs mutably.
+    fn test_tabs_mut(&mut self) -> &mut BoardTabs {
+        &mut self
+            .active_project_state_mut()
+            .expect("no active project in test")
+            .tabs
+    }
+
+    /// Test helper: access the active project's scroll handles map.
+    fn test_scroll_handles(&self) -> &std::collections::HashMap<String, ScrollHandle> {
+        &self
+            .active_project_state()
+            .expect("no active project in test")
+            .scroll_handles
+    }
+
+    /// Test helper: access the active project's frame scroll registry.
+    fn test_frame_scroll_handles(
+        &self,
+    ) -> &std::cell::RefCell<std::collections::HashMap<String, frame_render::FrameScrollEntry>>
+    {
+        &self
+            .active_project_state()
+            .expect("no active project in test")
+            .frame_scroll_handles
     }
 }
 
@@ -2221,7 +2522,7 @@ mod tests {
                             // Load the project synchronously through the production path.
                             let result = try_open_project(&dir);
                             view.update(cx, |v, cx| {
-                                v.apply_open_result(window, cx, result);
+                                v.apply_open_result(&dir, window, cx, result);
                             });
                             view
                         },
@@ -2293,7 +2594,7 @@ mod tests {
                 // Set a non-fit scale so the fit action has an observable effect.
                 // Use 2.0 (zoomed in) which clearly differs from the fit scale.
                 view.update(cx, |v, cx| {
-                    v.viewports
+                    v.test_viewports_mut()
                         .get_or_create("hello.board.json")
                         .set_scale(2.0);
                     cx.notify();
@@ -2302,7 +2603,7 @@ mod tests {
 
                 let scale_before = view
                     .read(cx)
-                    .viewports
+                    .test_viewports()
                     .get_or_default("hello.board.json")
                     .scale();
                 assert_eq!(scale_before, 2.0, "precondition: scale is 2.0");
@@ -2310,7 +2611,7 @@ mod tests {
                 // Independently compute the expected fit scale from the
                 // production view's resolved scroll bounds.
                 let expected_fit = view.update(cx, |v, _cx| {
-                    let project = v.project.as_ref().expect("project loaded");
+                    let project = v.test_project();
                     let (_, board) = project
                         .workspace
                         .boards
@@ -2342,7 +2643,7 @@ mod tests {
                 // independently computed fit.
                 let scale_after = view
                     .read(cx)
-                    .viewports
+                    .test_viewports()
                     .get_or_default("hello.board.json")
                     .scale();
                 assert_eq!(
@@ -2382,7 +2683,9 @@ mod tests {
 
                 // Hello is active: set scale 3.0, render, then set offset.
                 view.update(cx, |v, cx| {
-                    v.viewports.get_or_create("hello.board.json").set_scale(3.0);
+                    v.test_viewports_mut()
+                        .get_or_create("hello.board.json")
+                        .set_scale(3.0);
                     cx.notify();
                 });
                 window.render_frame(cx);
@@ -2395,14 +2698,16 @@ mod tests {
 
                 // Switch to List through the production tab-selection path.
                 view.update(cx, |v, cx| {
-                    assert!(v.tabs.select(1), "select List tab");
+                    assert!(v.test_tabs_mut().select(1), "select List tab");
                     cx.notify();
                 });
                 window.render_frame(cx);
 
                 // List is now active: set scale 2.0, render, then set offset.
                 view.update(cx, |v, cx| {
-                    v.viewports.get_or_create("list.board.json").set_scale(2.0);
+                    v.test_viewports_mut()
+                        .get_or_create("list.board.json")
+                        .set_scale(2.0);
                     cx.notify();
                 });
                 window.render_frame(cx);
@@ -2415,8 +2720,11 @@ mod tests {
 
                 // Assert List's production state: scale 2.0, offset (-400, -300).
                 view.update(cx, |v, cx| {
-                    assert_eq!(v.tabs.active_path(), Some("list.board.json"));
-                    assert_eq!(v.viewports.get_or_default("list.board.json").scale(), 2.0);
+                    assert_eq!(v.test_tabs().active_path(), Some("list.board.json"));
+                    assert_eq!(
+                        v.test_viewports().get_or_default("list.board.json").scale(),
+                        2.0
+                    );
                     let lh = v.scroll_handle_read("list.board.json").unwrap();
                     assert_eq!(lh.offset().x.as_f32(), -400.0);
                     assert_eq!(lh.offset().y.as_f32(), -300.0);
@@ -2426,15 +2734,20 @@ mod tests {
 
                 // Switch back to Hello through the production tab-selection path.
                 view.update(cx, |v, cx| {
-                    assert!(v.tabs.select(0), "select Hello tab");
+                    assert!(v.test_tabs_mut().select(0), "select Hello tab");
                     cx.notify();
                 });
                 window.render_frame(cx);
 
                 // Assert Hello's production state is restored: scale 3.0, offset (-200, -100).
                 view.update(cx, |v, cx| {
-                    assert_eq!(v.tabs.active_path(), Some("hello.board.json"));
-                    assert_eq!(v.viewports.get_or_default("hello.board.json").scale(), 3.0);
+                    assert_eq!(v.test_tabs().active_path(), Some("hello.board.json"));
+                    assert_eq!(
+                        v.test_viewports()
+                            .get_or_default("hello.board.json")
+                            .scale(),
+                        3.0
+                    );
                     let hh = v.scroll_handle_read("hello.board.json").unwrap();
                     assert_eq!(hh.offset().x.as_f32(), -200.0);
                     assert_eq!(hh.offset().y.as_f32(), -100.0);
@@ -2444,12 +2757,15 @@ mod tests {
 
                 // Switch to List again and assert List's state is still preserved.
                 view.update(cx, |v, cx| {
-                    assert!(v.tabs.select(1));
+                    assert!(v.test_tabs_mut().select(1));
                     cx.notify();
                 });
                 window.render_frame(cx);
                 view.update(cx, |v, cx| {
-                    assert_eq!(v.viewports.get_or_default("list.board.json").scale(), 2.0);
+                    assert_eq!(
+                        v.test_viewports().get_or_default("list.board.json").scale(),
+                        2.0
+                    );
                     let lh = v.scroll_handle_read("list.board.json").unwrap();
                     assert_eq!(lh.offset().x.as_f32(), -400.0);
                     cx.notify();
@@ -2469,39 +2785,50 @@ mod tests {
 
                 view.update(cx, |v, cx| {
                     // Set state on Hello.
-                    v.viewports.get_or_create("hello.board.json").set_scale(3.0);
+                    v.test_viewports_mut()
+                        .get_or_create("hello.board.json")
+                        .set_scale(3.0);
                     let hh = v.scroll_handle_for("hello.board.json");
                     hh.set_offset(point(px(-500.0), px(-400.0)));
-                    assert_eq!(v.viewports.len(), 1);
-                    assert_eq!(v.scroll_handles.len(), 2); // pre-created on open
+                    assert_eq!(v.test_viewports().len(), 1);
+                    assert_eq!(v.test_scroll_handles().len(), 2); // pre-created on open
 
                     // Failed open: malformed project directory.
                     let bad_dir = std::env::temp_dir().join("proto-wave6-bad-prod-test");
                     std::fs::create_dir_all(&bad_dir).unwrap();
                     std::fs::write(bad_dir.join("project.json"), "{ not json").unwrap();
                     let result = try_open_project(&bad_dir);
-                    let applied = v.apply_open_result(window, cx, result);
+                    let applied = v.apply_open_result(&bad_dir, window, cx, result);
                     assert!(!applied, "failed open should not apply");
 
                     // State must be untouched.
-                    assert_eq!(v.viewports.get_or_default("hello.board.json").scale(), 3.0);
+                    assert_eq!(
+                        v.test_viewports()
+                            .get_or_default("hello.board.json")
+                            .scale(),
+                        3.0
+                    );
                     let hh = v.scroll_handle_read("hello.board.json").unwrap();
                     assert_eq!(hh.offset().x.as_f32(), -500.0);
-                    assert_eq!(v.viewports.len(), 1);
-                    assert_eq!(v.scroll_handles.len(), 2);
+                    assert_eq!(v.test_viewports().len(), 1);
+                    assert_eq!(v.test_scroll_handles().len(), 2);
                     let _ = std::fs::remove_dir_all(&bad_dir);
 
                     // Successful open of a different project: resets all state.
                     let catalog_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
                         .join("examples/component_catalog_proto");
                     let result = try_open_project(&catalog_dir);
-                    let applied = v.apply_open_result(window, cx, result);
+                    let applied = v.apply_open_result(&catalog_dir, window, cx, result);
                     assert!(applied, "successful open should apply");
 
                     // All state reset: viewports empty, scroll handles
                     // re-created only for the new project's boards (1 board).
-                    assert_eq!(v.viewports.len(), 0, "viewports cleared");
-                    assert_eq!(v.scroll_handles.len(), 1, "only catalog board handle");
+                    assert_eq!(v.test_viewports().len(), 0, "viewports cleared");
+                    assert_eq!(
+                        v.test_scroll_handles().len(),
+                        1,
+                        "only catalog board handle"
+                    );
                     assert!(
                         v.scroll_handle_read("hello.board.json").is_none(),
                         "old board handle cleared"
@@ -2649,7 +2976,9 @@ mod tests {
                 // the anchor-preserving offset observable on both axes.
                 // Also set a known negative offset.
                 view.update(cx, |v, cx| {
-                    v.viewports.get_or_create("hello.board.json").set_scale(2.0);
+                    v.test_viewports_mut()
+                        .get_or_create("hello.board.json")
+                        .set_scale(2.0);
                     let h = v.scroll_handle_for("hello.board.json");
                     h.set_offset(point(px(-100.0), px(-100.0)));
                     cx.notify();
@@ -2672,7 +3001,7 @@ mod tests {
                 // Precondition: scale is 2.0, offset is (-100, -100).
                 let scale_before = view
                     .read(cx)
-                    .viewports
+                    .test_viewports()
                     .get_or_default("hello.board.json")
                     .scale();
                 assert_eq!(scale_before, 2.0);
@@ -2703,7 +3032,7 @@ mod tests {
                 // Assert scale increased (1 notch up = 1.1x: 2.0 * 1.1 = 2.2).
                 let scale_after = view
                     .read(cx)
-                    .viewports
+                    .test_viewports()
                     .get_or_default("hello.board.json")
                     .scale();
                 assert!(
@@ -2754,7 +3083,7 @@ mod tests {
                 window.render_frame(cx);
                 let scale_after_unmodified = view
                     .read(cx)
-                    .viewports
+                    .test_viewports()
                     .get_or_default("hello.board.json")
                     .scale();
                 assert_eq!(
@@ -2784,7 +3113,7 @@ mod tests {
 
                 let scale_before = view
                     .read(cx)
-                    .viewports
+                    .test_viewports()
                     .get_or_default("hello.board.json")
                     .scale();
                 assert_eq!(scale_before, 1.0);
@@ -2795,7 +3124,7 @@ mod tests {
 
                 let scale_after = view
                     .read(cx)
-                    .viewports
+                    .test_viewports()
                     .get_or_default("hello.board.json")
                     .scale();
                 assert!(
@@ -2808,7 +3137,7 @@ mod tests {
                 window.render_frame(cx);
                 let scale_after2 = view
                     .read(cx)
-                    .viewports
+                    .test_viewports()
                     .get_or_default("hello.board.json")
                     .scale();
                 assert!(
@@ -2831,7 +3160,9 @@ mod tests {
 
                 // Set a scale > 1 so the content overflows and offset can move.
                 view.update(cx, |v, cx| {
-                    v.viewports.get_or_create("hello.board.json").set_scale(2.0);
+                    v.test_viewports_mut()
+                        .get_or_create("hello.board.json")
+                        .set_scale(2.0);
                     cx.notify();
                 });
                 window.render_frame(cx);
@@ -2968,7 +3299,9 @@ mod tests {
 
                 // Set scale > 1 and a negative offset so panning is observable.
                 view.update(cx, |v, cx| {
-                    v.viewports.get_or_create("hello.board.json").set_scale(2.0);
+                    v.test_viewports_mut()
+                        .get_or_create("hello.board.json")
+                        .set_scale(2.0);
                     let h = v.scroll_handle_for("hello.board.json");
                     h.set_offset(point(px(-100.0), px(-100.0)));
                     v.canvas_focus.focus(window, cx);
@@ -3191,7 +3524,9 @@ mod tests {
                 // --- Hello: set scale 2.0 (content overflows both axes),
                 // then Ctrl+scroll to zoom further, then set a distinct offset. ---
                 view.update(cx, |v, cx| {
-                    v.viewports.get_or_create("hello.board.json").set_scale(2.0);
+                    v.test_viewports_mut()
+                        .get_or_create("hello.board.json")
+                        .set_scale(2.0);
                     cx.notify();
                 });
                 window.render_frame(cx);
@@ -3215,7 +3550,7 @@ mod tests {
                 window.render_frame(cx);
                 let hello_scale = view
                     .read(cx)
-                    .viewports
+                    .test_viewports()
                     .get_or_default("hello.board.json")
                     .scale();
                 assert!(hello_scale > 2.0, "Hello should be zoomed in beyond 2.0");
@@ -3231,14 +3566,16 @@ mod tests {
 
                 // --- Switch to List tab. ---
                 view.update(cx, |v, cx| {
-                    assert!(v.tabs.select(1), "select List tab");
+                    assert!(v.test_tabs_mut().select(1), "select List tab");
                     cx.notify();
                 });
                 window.render_frame(cx);
 
                 // --- List: set scale 2.0, pinch to zoom, then set a different offset. ---
                 view.update(cx, |v, cx| {
-                    v.viewports.get_or_create("list.board.json").set_scale(2.0);
+                    v.test_viewports_mut()
+                        .get_or_create("list.board.json")
+                        .set_scale(2.0);
                     cx.notify();
                 });
                 window.render_frame(cx);
@@ -3252,7 +3589,7 @@ mod tests {
                 window.render_frame(cx);
                 let list_scale = view
                     .read(cx)
-                    .viewports
+                    .test_viewports()
                     .get_or_default("list.board.json")
                     .scale();
                 assert!(list_scale > 2.0, "List should be zoomed in beyond 2.0");
@@ -3270,14 +3607,14 @@ mod tests {
 
                 // --- Switch back to Hello. Assert Hello's state is restored. ---
                 view.update(cx, |v, cx| {
-                    assert!(v.tabs.select(0), "select Hello tab");
+                    assert!(v.test_tabs_mut().select(0), "select Hello tab");
                     cx.notify();
                 });
                 window.render_frame(cx);
 
                 let hello_scale_restored = view
                     .read(cx)
-                    .viewports
+                    .test_viewports()
                     .get_or_default("hello.board.json")
                     .scale();
                 assert_eq!(
@@ -3294,14 +3631,14 @@ mod tests {
 
                 // --- Switch to List again. Assert List's state is restored. ---
                 view.update(cx, |v, cx| {
-                    assert!(v.tabs.select(1), "select List tab again");
+                    assert!(v.test_tabs_mut().select(1), "select List tab again");
                     cx.notify();
                 });
                 window.render_frame(cx);
 
                 let list_scale_restored = view
                     .read(cx)
-                    .viewports
+                    .test_viewports()
                     .get_or_default("list.board.json")
                     .scale();
                 assert_eq!(
@@ -3336,7 +3673,7 @@ mod tests {
 
                 // Set a known scale and offset.
                 view.update(cx, |v, cx| {
-                    v.viewports.get_or_create("hello.board.json").set_scale(2.0);
+                    v.test_viewports_mut().get_or_create("hello.board.json").set_scale(2.0);
                     let h = v.scroll_handle_for("hello.board.json");
                     h.set_offset(point(px(-100.0), px(-100.0)));
                     cx.notify();
@@ -3359,7 +3696,7 @@ mod tests {
                 };
                 let scale_before = view
                     .read(cx)
-                    .viewports
+                    .test_viewports()
                     .get_or_default("hello.board.json")
                     .scale();
                 let offset_before = view.update(cx, |v, _cx| {
@@ -3386,7 +3723,7 @@ mod tests {
                 // Scale and offset must be unchanged.
                 let scale_after = view
                     .read(cx)
-                    .viewports
+                    .test_viewports()
                     .get_or_default("hello.board.json")
                     .scale();
                 assert_eq!(
@@ -3429,7 +3766,7 @@ mod tests {
                 );
                 let scale_after_inside = view
                     .read(cx)
-                    .viewports
+                    .test_viewports()
                     .get_or_default("hello.board.json")
                     .scale();
                 assert!(
@@ -3442,7 +3779,7 @@ mod tests {
                 // pans the board handle manually with GPUI's native axis
                 // distribution; the scale must not change.
                 view.update(cx, |v, cx| {
-                    v.viewports.get_or_create("hello.board.json").set_scale(2.0);
+                    v.test_viewports_mut().get_or_create("hello.board.json").set_scale(2.0);
                     let h = v.scroll_handle_for("hello.board.json");
                     h.set_offset(point(px(-100.0), px(-100.0)));
                     cx.notify();
@@ -3450,7 +3787,7 @@ mod tests {
                 window.render_frame(cx);
                 let scale_before_unmodified = view
                     .read(cx)
-                    .viewports
+                    .test_viewports()
                     .get_or_default("hello.board.json")
                     .scale();
                 let offset_before_unmodified = view.update(cx, |v, _cx| {
@@ -3472,7 +3809,7 @@ mod tests {
                 );
                 let scale_after_unmodified = view
                     .read(cx)
-                    .viewports
+                    .test_viewports()
                     .get_or_default("hello.board.json")
                     .scale();
                 assert_eq!(
@@ -3510,7 +3847,9 @@ mod tests {
 
                 // Set scale 2.0 and focus the canvas.
                 view.update(cx, |v, cx| {
-                    v.viewports.get_or_create("hello.board.json").set_scale(2.0);
+                    v.test_viewports_mut()
+                        .get_or_create("hello.board.json")
+                        .set_scale(2.0);
                     v.canvas_focus.focus(window, cx);
                     cx.notify();
                 });
@@ -3623,8 +3962,12 @@ mod tests {
 
                 // Set scale 2.0 on both boards with distinct offsets.
                 view.update(cx, |v, cx| {
-                    v.viewports.get_or_create("hello.board.json").set_scale(2.0);
-                    v.viewports.get_or_create("list.board.json").set_scale(2.0);
+                    v.test_viewports_mut()
+                        .get_or_create("hello.board.json")
+                        .set_scale(2.0);
+                    v.test_viewports_mut()
+                        .get_or_create("list.board.json")
+                        .set_scale(2.0);
                     let hh = v.scroll_handle_for("hello.board.json");
                     hh.set_offset(point(px(-100.0), px(-100.0)));
                     let lh = v.scroll_handle_for("list.board.json");
@@ -3793,7 +4136,7 @@ mod tests {
                     "pan_board_path must be preserved on out-of-range selection"
                 );
                 assert_eq!(
-                    view.read(cx).tabs.active(),
+                    view.read(cx).test_tabs().active(),
                     1,
                     "active tab must not change on out-of-range selection"
                 );
@@ -3943,9 +4286,9 @@ mod tests {
             cx.update_window(window_handle, |_any_view, window, cx| {
                 window.render_frame(cx);
                 window.render_frame(cx);
-                assert!(view.read(cx).project.is_some(), "project loaded");
+                assert!(view.read(cx).active_project.is_some(), "project loaded");
 
-                let generation = view.read(cx).project_generation;
+                let generation = view.read(cx).active_project_state().unwrap().generation;
                 let key_a = inner_scroll_key(generation, "a.board.json", "shared");
                 let key_b = inner_scroll_key(generation, "b.board.json", "shared");
                 assert_ne!(key_a, key_b, "board paths must namespace the keys");
@@ -3953,7 +4296,7 @@ mod tests {
                 // retained by the render.
                 let handle_a = view
                     .read(cx)
-                    .frame_scroll_handles
+                    .test_frame_scroll_handles()
                     .borrow()
                     .get(&key_a)
                     .map(|entry| entry.handle.clone())
@@ -3971,7 +4314,7 @@ mod tests {
                 window.render_frame(cx);
                 let handle_b = view
                     .read(cx)
-                    .frame_scroll_handles
+                    .test_frame_scroll_handles()
                     .borrow()
                     .get(&key_b)
                     .map(|entry| entry.handle.clone())
@@ -4012,13 +4355,16 @@ mod tests {
             cx.update_window(window_handle, |_any_view, window, cx| {
                 window.render_frame(cx);
                 window.render_frame(cx);
-                assert!(view.read(cx).project.is_some(), "first project loaded");
+                assert!(
+                    view.read(cx).active_project.is_some(),
+                    "first project loaded"
+                );
 
-                let generation = view.read(cx).project_generation;
+                let generation = view.read(cx).active_project_state().unwrap().generation;
                 let old_key = inner_scroll_key(generation, "a.board.json", "shared");
                 let old_handle = view
                     .read(cx)
-                    .frame_scroll_handles
+                    .test_frame_scroll_handles()
                     .borrow()
                     .get(&old_key)
                     .map(|entry| entry.handle.clone())
@@ -4029,17 +4375,23 @@ mod tests {
                 // ids, through the production open-result path.
                 let result = try_open_project(&dir_b);
                 view.update(cx, |v, cx| {
-                    assert!(v.apply_open_result(window, cx, result), "project stored");
+                    assert!(
+                        v.apply_open_result(&dir_b, window, cx, result),
+                        "project stored"
+                    );
                 });
 
-                let new_generation = view.read(cx).project_generation;
+                let new_generation = view.read(cx).active_project_state().unwrap().generation;
                 assert_eq!(
                     new_generation,
                     generation + 1,
                     "a successful open bumps the project generation"
                 );
                 assert!(
-                    view.read(cx).frame_scroll_handles.borrow().is_empty(),
+                    view.read(cx)
+                        .test_frame_scroll_handles()
+                        .borrow()
+                        .is_empty(),
                     "the inner scroll registry is cleared on a successful open"
                 );
 
@@ -4049,7 +4401,7 @@ mod tests {
                 let new_key = inner_scroll_key(new_generation, "a.board.json", "shared");
                 let new_handle = view
                     .read(cx)
-                    .frame_scroll_handles
+                    .test_frame_scroll_handles()
                     .borrow()
                     .get(&new_key)
                     .map(|entry| entry.handle.clone())
@@ -4062,7 +4414,7 @@ mod tests {
                 assert!(
                     !view
                         .read(cx)
-                        .frame_scroll_handles
+                        .test_frame_scroll_handles()
                         .borrow()
                         .contains_key(&old_key),
                     "the old generation's keys are gone"
@@ -4196,7 +4548,7 @@ mod tests {
             node_path: &str,
         ) -> ScrollHandle {
             view.read(cx)
-                .frame_scroll_handles
+                .test_frame_scroll_handles()
                 .borrow()
                 .get(&router_scroll_key(generation, node_path))
                 .map(|entry| entry.handle.clone())
@@ -4216,7 +4568,7 @@ mod tests {
             cx.update_window(window_handle, |_any_view, window, cx| {
                 window.render_frame(cx);
                 window.render_frame(cx);
-                let generation = view.read(cx).project_generation;
+                let generation = view.read(cx).active_project_state().unwrap().generation;
                 let inner = router_handle(&view, cx, generation, "root/outer/inner");
                 let outer = router_handle(&view, cx, generation, "root/outer");
                 let inner_bounds = inner.bounds();
@@ -4274,7 +4626,7 @@ mod tests {
             cx.update_window(window_handle, |_any_view, window, cx| {
                 window.render_frame(cx);
                 window.render_frame(cx);
-                let generation = view.read(cx).project_generation;
+                let generation = view.read(cx).active_project_state().unwrap().generation;
                 let inner = router_handle(&view, cx, generation, "root/outer/inner");
                 let outer = router_handle(&view, cx, generation, "root/outer");
                 let outer_bounds = outer.bounds();
@@ -4334,7 +4686,7 @@ mod tests {
             cx.update_window(window_handle, |_any_view, window, cx| {
                 window.render_frame(cx);
                 window.render_frame(cx);
-                let generation = view.read(cx).project_generation;
+                let generation = view.read(cx).active_project_state().unwrap().generation;
                 let outer = router_handle(&view, cx, generation, "root/outer");
                 let outer_bounds = outer.bounds();
                 // The `plain` container sits at frame y 200..260, below the
@@ -4473,7 +4825,7 @@ mod tests {
             cx.update_window(window_handle, |_any_view, window, cx| {
                 window.render_frame(cx);
                 window.render_frame(cx);
-                let generation = view.read(cx).project_generation;
+                let generation = view.read(cx).active_project_state().unwrap().generation;
                 let inner = router_handle(&view, cx, generation, "root/outer/inner");
                 // Drive the inner scroller to its limit (max_offset.y = 60).
                 inner.set_offset(point(px(0.0), px(-60.0)));
@@ -4526,7 +4878,7 @@ mod tests {
             cx.update_window(window_handle, |_any_view, window, cx| {
                 window.render_frame(cx);
                 window.render_frame(cx);
-                let generation = view.read(cx).project_generation;
+                let generation = view.read(cx).active_project_state().unwrap().generation;
                 let inner = router_handle(&view, cx, generation, "root/outer/inner");
                 let inner_bounds = inner.bounds();
                 let at = point(
@@ -4535,7 +4887,7 @@ mod tests {
                 );
                 let scale_before = view
                     .read(cx)
-                    .viewports
+                    .test_viewports()
                     .get_or_default("router.board.json")
                     .scale();
 
@@ -4555,7 +4907,7 @@ mod tests {
                 assert!(!result.propagate, "Ctrl+wheel is consumed for zoom");
                 let scale_after = view
                     .read(cx)
-                    .viewports
+                    .test_viewports()
                     .get_or_default("router.board.json")
                     .scale();
                 assert!(
@@ -4589,11 +4941,11 @@ mod tests {
             cx.update_window(window_handle, |_any_view, window, cx| {
                 window.render_frame(cx);
                 window.render_frame(cx);
-                let generation = view.read(cx).project_generation;
+                let generation = view.read(cx).active_project_state().unwrap().generation;
                 let key_a = inner_scroll_key(generation, "a.board.json", "shared");
                 let handle_a = view
                     .read(cx)
-                    .frame_scroll_handles
+                    .test_frame_scroll_handles()
                     .borrow()
                     .get(&key_a)
                     .map(|entry| entry.handle.clone())
@@ -4607,7 +4959,7 @@ mod tests {
                 let key_b = inner_scroll_key(generation, "b.board.json", "shared");
                 let handle_b = view
                     .read(cx)
-                    .frame_scroll_handles
+                    .test_frame_scroll_handles()
                     .borrow()
                     .get(&key_b)
                     .map(|entry| entry.handle.clone())
@@ -4659,11 +5011,11 @@ mod tests {
             cx.update_window(window_handle, |_any_view, window, cx| {
                 window.render_frame(cx);
                 window.render_frame(cx);
-                let generation = view.read(cx).project_generation;
+                let generation = view.read(cx).active_project_state().unwrap().generation;
                 let key = inner_scroll_key(generation, "a.board.json", "shared");
                 let handle = view
                     .read(cx)
-                    .frame_scroll_handles
+                    .test_frame_scroll_handles()
                     .borrow()
                     .get(&key)
                     .map(|entry| entry.handle.clone())
@@ -4690,16 +5042,19 @@ mod tests {
                 // Successful reopen of a different project with the same ids.
                 let result = try_open_project(&dir_b);
                 view.update(cx, |v, cx| {
-                    assert!(v.apply_open_result(window, cx, result), "project stored");
+                    assert!(
+                        v.apply_open_result(&dir_b, window, cx, result),
+                        "project stored"
+                    );
                 });
                 window.render_frame(cx);
                 window.render_frame(cx);
 
-                let new_generation = view.read(cx).project_generation;
+                let new_generation = view.read(cx).active_project_state().unwrap().generation;
                 let new_key = inner_scroll_key(new_generation, "a.board.json", "shared");
                 let new_handle = view
                     .read(cx)
-                    .frame_scroll_handles
+                    .test_frame_scroll_handles()
                     .borrow()
                     .get(&new_key)
                     .map(|entry| entry.handle.clone())
@@ -4912,7 +5267,7 @@ mod tests {
             cx.update_window(window_handle, |_any_view, window, cx| {
                 window.render_frame(cx);
                 window.render_frame(cx);
-                let generation = view.read(cx).project_generation;
+                let generation = view.read(cx).active_project_state().unwrap().generation;
                 let prefix =
                     frame_render::placement_id_prefix(generation, "clip.board.json", "top");
                 let key = frame_render::scroll_registry_key(&frame_render::namespaced_element_id(
@@ -4921,7 +5276,7 @@ mod tests {
                 ));
                 let late = view
                     .read(cx)
-                    .frame_scroll_handles
+                    .test_frame_scroll_handles()
                     .borrow()
                     .get(&key)
                     .map(|entry| entry.handle.clone())
@@ -5010,7 +5365,7 @@ mod tests {
             cx.update_window(window_handle, |_any_view, window, cx| {
                 window.render_frame(cx);
                 window.render_frame(cx);
-                let generation = view.read(cx).project_generation;
+                let generation = view.read(cx).active_project_state().unwrap().generation;
                 let key_for = |placement: &str| {
                     let prefix = frame_render::placement_id_prefix(
                         generation,
@@ -5023,7 +5378,7 @@ mod tests {
                 };
                 let handle_of = |key: &str| {
                     view.read(cx)
-                        .frame_scroll_handles
+                        .test_frame_scroll_handles()
                         .borrow()
                         .get(key)
                         .map(|entry| entry.handle.clone())
@@ -5109,12 +5464,12 @@ mod tests {
             let (window_handle, view) = open_project_dir(cx, dir).await;
 
             cx.update_window(window_handle, |_any_view, window, cx| {
-                let generation = view.read(cx).project_generation;
+                let generation = view.read(cx).active_project_state().unwrap().generation;
                 let key = router_scroll_key(generation, "root/outer/inner");
                 // Frame N: record the registered hitbox id and sequence.
                 window.render_frame(cx);
                 let (id_n, seq_n) = {
-                    let registry = view.read(cx).frame_scroll_handles.borrow();
+                    let registry = view.read(cx).test_frame_scroll_handles().borrow();
                     let entry = registry.get(&key).expect("inner scroll entry retained");
                     let state = entry.owner.borrow();
                     (
@@ -5126,7 +5481,7 @@ mod tests {
                 // refresh the shared state with the new frame's hitbox.
                 window.render_frame(cx);
                 let (id_n1, seq_n1) = {
-                    let registry = view.read(cx).frame_scroll_handles.borrow();
+                    let registry = view.read(cx).test_frame_scroll_handles().borrow();
                     let entry = registry.get(&key).expect("inner scroll entry retained");
                     let state = entry.owner.borrow();
                     (
