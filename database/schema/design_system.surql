@@ -17,6 +17,13 @@ DEFINE FIELD palette ON design_system TYPE option<object>;
 DEFINE FIELD typography ON design_system TYPE option<object>;
 DEFINE FIELD assets ON design_system TYPE option<array<string>>;
 DEFINE FIELD components ON design_system TYPE array<object> DEFAULT [];
+-- Storage metadata only (listing/sorting): never exported — the IR design
+-- system envelope carries no date fields. `updated` is written by the
+-- application on every save. Validated on engine 4.1.2.
+DEFINE FIELD created ON design_system TYPE option<datetime> DEFAULT time::now();
+DEFINE FIELD updated ON design_system TYPE option<datetime>;
 
 DEFINE INDEX design_system_parent_name_unique ON design_system FIELDS parent, name
   UNIQUE;
+DEFINE INDEX design_system_created ON design_system FIELDS created;
+DEFINE INDEX design_system_updated ON design_system FIELDS updated;

@@ -45,6 +45,12 @@ pub struct Component {
     /// Generic usage guidance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<String>,
+    /// User-facing visibility: listed in the components palette/list and the
+    /// design-system component listings. Default `true` (explicit creation
+    /// implies listed; opt-out hides). Visibility only — resolution by name
+    /// and instances are unaffected (`listed: false` still resolves).
+    #[serde(default = "default_listed", skip_serializing_if = "is_default_listed")]
+    pub listed: bool,
     /// The component's public API: prop name -> type expression
     /// (e.g. `"string"`, `"enum(primary, secondary, ghost)"`). Required —
     /// implicit schemas are rejected (docs/ir-components.md).
@@ -62,6 +68,17 @@ pub struct Component {
     pub variations: BTreeMap<String, Variation>,
     /// Root node; conventionally `id: "self"` (replaced by the instance id).
     pub root: Node,
+}
+
+/// Serde default for `Component.listed` (opt-out flag: default true).
+fn default_listed() -> bool {
+    true
+}
+
+/// Skip serializing `Component.listed` when it holds the default (true),
+/// keeping files minimal.
+fn is_default_listed(listed: &bool) -> bool {
+    *listed
 }
 
 /// A named preset of a component: documentation plus a props bundle.
@@ -255,5 +272,40 @@ mod tests {
         let json = serde_json::to_string(&c).unwrap();
         let back: Component = serde_json::from_str(&json).unwrap();
         assert_eq!(c, back);
+    }
+
+    #[test]
+    fn listed_defaults_true_and_round_trips() {
+        // Absent listed defaults to true and is omitted on write (opt-out flag).
+        let c: Component = serde_json::from_str(
+            r#"{ "props_schema": { "label": "string" },
+                 "root": { "id": "self", "type": "container" } }"#,
+        )
+        .unwrap();
+        assert!(c.listed);
+        let json = serde_json::to_string(&c).unwrap();
+        assert!(!json.contains("listed"), "got: {json}");
+
+        // Explicit opt-out parses and round-trips.
+        let c: Component = serde_json::from_str(
+            r#"{ "props_schema": {}, "listed": false,
+                 "root": { "id": "self", "type": "container" } }"#,
+        )
+        .unwrap();
+        assert!(!c.listed);
+        let json = serde_json::to_string(&c).unwrap();
+        assert!(json.contains("\"listed\":false"), "got: {json}");
+        let back: Component = serde_json::from_str(&json).unwrap();
+        assert_eq!(c, back);
+
+        // Explicit true parses but is omitted on write (it is the default).
+        let c: Component = serde_json::from_str(
+            r#"{ "props_schema": {}, "listed": true,
+                 "root": { "id": "self", "type": "container" } }"#,
+        )
+        .unwrap();
+        assert!(c.listed);
+        let json = serde_json::to_string(&c).unwrap();
+        assert!(!json.contains("listed"), "got: {json}");
     }
 }

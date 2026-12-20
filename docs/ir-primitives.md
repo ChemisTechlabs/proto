@@ -164,11 +164,11 @@ Flutter `Stack` by index; SwiftUI by order). No `z_index`.
 
 ### `image` — leaf
 
-| prop       | required            | type                                             | description                                                                                                              |
-| ---------- | ------------------- | ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------ |
-| `src`      | yes                 | asset id                                         | project asset registry — **planned**, not yet implemented (see [ir-data-events.md](ir-data-events.md) §4); bitmap or SVG |
-| `fit`      | no (default `fill`) | `fill \| cover \| contain \| none \| scale-down` | object-fit                                                                                                               |
-| `position` | no                  | point                                            | local import focal point                                                                                                 |
+| prop       | required            | type                                             | description                                                                                                                                                                         |
+| ---------- | ------------------- | ------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `src`      | yes                 | asset id                                         | project asset registry — storage envelope defined (`database/schema/asset.surql`), registry code not yet implemented (see [ir-data-events.md](ir-data-events.md) §4); bitmap or SVG |
+| `fit`      | no (default `fill`) | `fill \| cover \| contain \| none \| scale-down` | object-fit                                                                                                                                                                          |
+| `position` | no                  | point                                            | local import focal point                                                                                                                                                            |
 
 ### `overlay` — box, escapes the flow
 

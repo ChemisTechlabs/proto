@@ -40,6 +40,15 @@ a node whose `type` is the component name — the subtree is never repeated.
   outlive its data). Variation props are scanned as instance-fill presets, not
   as body content: an `@props.x`/`@events.x` hole inside a variation's props is
   a validation error.
+- **`listed` controls user-facing visibility only** — the components
+  palette/list and the design-system component listings. Default `true`
+  (explicit creation implies listed; opt-out hides): `listed: false` hides the
+  component from those listings. Resolution is unaffected — an unlisted
+  component still resolves by name and instances normally (a complete screen
+  body or sidebar menu may be technically a component but unlisted).
+  Frame-local declarations carry the same flag in the frame's `components`
+  map; design-system entries may override it per project
+  ([ir-project.md](ir-project.md) §7).
 - A component id equal to a primitive name is a load error — it would silently
   shadow the primitive (like naming an HTML component `div`).
 - **Instance = component root**: the instance's `id` replaces `id: "self"`; its

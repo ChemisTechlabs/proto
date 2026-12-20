@@ -74,3 +74,8 @@ node_modules/
 # already existing elements were commented out
 
 #/target
+
+# Local SurrealDB engine + content-addressed asset store.
+# surrealkit.toml target.local points at ./data/proto-db (repo-relative);
+# the runtime app data dir lives outside the repo.
+data/

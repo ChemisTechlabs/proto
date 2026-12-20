@@ -11,9 +11,10 @@
 //! **Storage decision.** Files and the wire keep the externally-tagged
 //! [`Document`](crate::Document) wrapper (`{"Frame": {...}}`) — the root kind
 //! tag resolves the kind from the file alone. The SurrealDB ingest stores the
-//! inner content with the kind encoded by the table/record id
-//! (`frame:login`, `component:custom_button`, ...); a docs wave records this
-//! formally. [`VersionedIr`] wraps the whole document, version tag outside.
+//! inner content with the kind encoded by the table name; the record id is
+//! generated (`rand()`) and the IR short id moves to a `name` field
+//! (docs/ir-project.md section 8). [`VersionedIr`] wraps the whole document,
+//! version tag outside.
 
 use crate::document::Document;
 

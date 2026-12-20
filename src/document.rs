@@ -443,6 +443,10 @@ pub struct DsEntry {
     /// Per-project usage override; defaults to the component's `description`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// Per-project visibility override for this entry's listing; defaults to
+    /// the component's `listed`. Visibility only — resolution unaffected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listed: Option<bool>,
     /// Live preview config for this entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview: Option<Preview>,
@@ -730,6 +734,37 @@ mod tests {
         let chip = &ds.components[1];
         assert_eq!(chip.title.as_deref(), Some("Chip"));
         assert_eq!(chip.variations.len(), 2);
+        // no listed override in this fixture: entries inherit the def's flag
+        assert_eq!(button.listed, None);
+        assert_eq!(chip.listed, None);
+    }
+
+    #[test]
+    fn ds_entry_listed_override_round_trips() {
+        // Optional per-project override on the entry; absent = inherit.
+        let source = r#"{
+            "DesignSystem": {
+                "meta": { "id": "default" },
+                "parent": { "project": "app" },
+                "theme": "brand",
+                "components": [
+                    { "ref": "chip", "listed": false },
+                    { "ref": "custom_button" }
+                ]
+            }
+        }"#;
+        let doc: Document = serde_json::from_str(source).unwrap();
+        let Document::DesignSystem(ds) = doc else {
+            panic!("expected DesignSystem");
+        };
+        assert_eq!(ds.components[0].listed, Some(false));
+        assert_eq!(ds.components[1].listed, None);
+        // round-trip: the override is emitted, the absent one is not
+        let json = serde_json::to_string(&ds).unwrap();
+        assert!(json.contains("\"listed\":false"), "got: {json}");
+        let back: DesignSystem = serde_json::from_str(&json).unwrap();
+        assert_eq!(ds, back);
+        assert!(!json.contains("\"listed\":true"), "got: {json}");
     }
 
     #[test]

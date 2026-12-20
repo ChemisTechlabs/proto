@@ -705,6 +705,10 @@
             "type": "string"
           }
         },
+        "listed": {
+          "description": "User-facing visibility: listed in the components palette/list and the\ndesign-system component listings. Default `true` (explicit creation\nimplies listed; opt-out hides). Visibility only — resolution by name\nand instances are unaffected (`listed: false` still resolves).",
+          "type": "boolean"
+        },
         "props_schema": {
           "description": "The component's public API: prop name -> type expression\n(e.g. `\"string\"`, `\"enum(primary, secondary, ghost)\"`). Required —\nimplicit schemas are rejected (docs/ir-components.md).",
           "type": "object",
@@ -1040,6 +1044,10 @@
         "description": {
           "description": "Per-project usage override; defaults to the component's `description`.",
           "type": ["string", "null"]
+        },
+        "listed": {
+          "description": "Per-project visibility override for this entry's listing; defaults to\nthe component's `listed`. Visibility only — resolution unaffected.",
+          "type": ["boolean", "null"]
         },
         "preview": {
           "description": "Live preview config for this entry.",

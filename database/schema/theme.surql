@@ -14,6 +14,13 @@ DEFINE FIELD extends ON theme TYPE option<string>;
 DEFINE FIELD description ON theme TYPE option<string>;
 -- Token content (groups -> tokens -> leaves); validated in Rust at ingest.
 DEFINE FIELD groups ON theme TYPE option<object>;
+-- Storage metadata only (listing/sorting): never exported — the IR theme
+-- envelope carries no date fields. `updated` is written by the application
+-- on every save. Validated on engine 4.1.2.
+DEFINE FIELD created ON theme TYPE option<datetime> DEFAULT time::now();
+DEFINE FIELD updated ON theme TYPE option<datetime>;
 
 DEFINE INDEX theme_project_name_mode_unique ON theme FIELDS project, name, mode
   UNIQUE;
+DEFINE INDEX theme_created ON theme FIELDS created;
+DEFINE INDEX theme_updated ON theme FIELDS updated;

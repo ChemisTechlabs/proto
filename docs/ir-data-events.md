@@ -156,13 +156,36 @@ with its label.
 
 ## 4. Assets
 
-Status: **planned / not-yet-implemented** — no asset-registry type exists in
-`src/` yet; the contract below is design intent, not enforced behavior. The
-project keeps an asset registry (`id`, file, type). `image.src` references by
-id; crop/position/fit are props. Bitmaps and SVG both supported; assets
-imported locally. SVG is the only second format language in the project.
-Storage (binary in SurrealDB vs local files) is an open point (see
-[ir-lifecycle.md](ir-lifecycle.md)). Fixtures already reference asset ids —
-`design_system.json` lists an `assets` array and `frames/settings.json` inline
-data uses `asset:`-prefixed ids — so the registry contract and the reference
-spelling need a product decision before implementation.
+Status: **storage envelope defined, registry code not yet implemented** — the
+`asset` table exists in `database/schema/asset.surql`
+([ir-project.md](ir-project.md) §8); no asset-registry type exists in `src/`
+yet, and ingest/validation code is future work. The project keeps an asset
+registry (`id`, file, type). `image.src` references by id; crop/position/fit
+are props. Bitmaps and SVG both supported; assets imported locally. SVG is
+the only second format language in the project.
+
+**Storage (decided).** Bytes live as content-addressed files in the app data
+dir (`assets/sha256/<hash>.<ext>`), NOT inside SurrealKV; the `asset` record
+carries metadata only (`name`, `project`, `kind`, sha256 `hash`, `mime`,
+optional `width`/`height`, optional `origin_path` provenance, `created`).
+Records are unique per `(project, name)` and per `(project, hash)`; identical
+bytes deduplicate on disk via the shared content-addressed path. This
+resolves the former blob-vs-file open point
+([ir-lifecycle.md](ir-lifecycle.md) §4).
+
+**Import policy (decided).** Never transcode on import — original bytes are
+kept (re-encoding a lossy source loses quality). Accepted formats: PNG, JPEG,
+WebP, AVIF, GIF, SVG. Rendering efficiency comes from gpui's decoded-image
+cache, not the storage format. `kind=svg` also carries vector-drawing output
+referenced as SVG assets (future work). `origin_path` records the original
+import path/filename as provenance only — never used for rendering or export.
+
+**Open point.** The reference spelling (bare id vs `asset:`-prefixed) needs a
+product decision before ingest/validation code is written. No file under
+`examples/` currently references asset ids; the only asset-id spellings in
+the repo are inline Rust test constants (`src/document.rs`), which use both
+spellings inconsistently (`asset:flag-br` vs plain `logo`) — evidence that
+the decision is genuinely open. Asset file lifecycle (orphan GC, refcount
+before deleting shared content-addressed files, exclusion of asset bytes from
+the rollback contract) is tracked in [ir-project.md](ir-project.md) §8 open
+points.

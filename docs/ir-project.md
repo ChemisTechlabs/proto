@@ -272,9 +272,11 @@ a registry document — a versioned map `id → Component`
   content.
 - A component id equal to a primitive name is a load error (it would silently
   shadow the primitive).
-- Each component carries its own generic metadata (`title`, `description`, `usage`)
-  and official `variations` — a map `id → preset`, validated against
-  `props_schema` at load; the design system page inherits them (§7).
+- Each component carries its own generic metadata (`title`, `description`, `usage`),
+  its `listed` visibility flag (default true, opt-out; visibility only —
+  resolution unaffected), and official `variations` — a map `id → preset`,
+  validated against `props_schema` at load; the design system page inherits
+  them (§7).
 - Resolution order: frame-local `components` > project `components/` >
   primitives. Dropping a new file into the directory is enough — no central
   registry file to edit.
@@ -333,7 +335,8 @@ A design system is a document with sections — title/description, palette,
 fonts/typography, assets, and components. Each component entry is two columns:
 **description** (per-project usage override) and **preview** (live component
 where the user can switch theme mode and interact). The generic documentation
-(title, description, usage) and the official variations live on the
+(title, description, usage), the `listed` visibility flag, and the official
+variations live on the
 `Component` itself ([ir-components.md](ir-components.md)) and are
 **inherited** by the entry; fields present on the entry override per project.
 The preview layout is **per component entry** — there is no single global
@@ -357,6 +360,7 @@ Component entry:
 | `ref`         | yes      | Component name from `components/` or a primitive name. An unresolved ref is a **Warning**-severity finding at validate time (approved decision), not a load error — it surfaces at render time |
 | `title`       | no       | display title — defaults to the def's `title`                                                                                                                                                  |
 | `description` | no       | per-project usage override — defaults to the def's generic `description`                                                                                                                       |
+| `listed`      | no       | per-project visibility override for this entry's listing — defaults to the component's `listed` (visibility only; resolution unaffected)                                                       |
 | `preview`     | no       | preview config (below)                                                                                                                                                                         |
 | `variations`  | no       | map `id → ( props, title?, description? )` — extra per-project demos on top of the component's official variations                                                                             |
 
@@ -423,9 +427,20 @@ separate databases. The schema is applied at app startup through SurrealKit as
 a Rust library (`embed_schema!`); the embedded engine takes an exclusive lock,
 so the SurrealKit CLI operates on the store only while the app is closed.
 
+**Startup sequence.** At app start: apply the DDL via SurrealKit
+`embed_schema!`, read `meta:ddl_version`, run pending numbered Rust data
+migrations in order, and record each as `meta:migration_<name>` (`val` =
+migration name, `applied_at` DEFAULT `time::now()`). The Rust migration runner
+is future work; `embed_schema!` is not yet wired (no `surrealdb`/`surrealkit`
+dependency in `Cargo.toml`). Open: where `DEFINE NAMESPACE`/`DEFINE DATABASE`
+live, the `ddl_version` source of truth, and the interaction of data
+migrations with the IR-dialect chain ([ir-lifecycle.md](ir-lifecycle.md) §3)
+and the rollback contract below.
+
 **Tables.** One table per document kind, singular: `project`, `board`,
-`frame`, `theme`, `component`, `design_system`, plus the `places` relation
-table (board → frame edges), `revision` for history, and `user` (placeholder
+`frame`, `theme`, `component`, `design_system`, plus the `asset` registry
+table, the `meta` store-state table, the `places` relation table
+(board → frame edges), `revision` for history, and `user` (placeholder
 for future remote collaboration).
 Tables are SCHEMALESS with a typed envelope: `DEFINE FIELD` types only the
 fields the database queries, indexes or integrity-checks; the document body
@@ -434,9 +449,11 @@ by the Rust parser/validator at ingest. `docs/` and `schemas/ir.schema.json`
 remain the single schema authority — the SurrealDB schema is a storage
 mapping, not a second IR spec. Files and the wire keep the externally-tagged
 root wrapper (`{"Frame": {...}}`); the database stores the inner content with
-the kind encoded by the table name. Every document and relation table carries
-`CHANGEFEED 30d` (a retention-bounded change stream for future live
-queries/diffs; the duration is a starting default, see open points).
+the kind encoded by the table name. Every document table, the `asset` table,
+and the `places` relation table carry `CHANGEFEED 30d` (a retention-bounded
+change stream for future live queries/diffs; the duration is a starting
+default, see open points). `meta`, `revision`, and `user` carry none — store
+state and history, not live document content.
 
 **Record ids are generated; the short id is a field.** The record id is
 generated by SurrealDB (`rand()`). The IR short id moves to a `name` field —
@@ -444,18 +461,24 @@ the user-visible identifier — and its uniqueness is enforced by unique
 indexes, not by the primary key, so equal short ids in different projects do
 not collide:
 
-| table           | `name` carries    | unique index                      |
-| --------------- | ----------------- | --------------------------------- |
-| `project`       | `meta.id`         | `UNIQUE(name)` (application-wide) |
-| `board`         | `meta.id`         | `UNIQUE(parent, name)`            |
-| `frame`         | `id`              | `UNIQUE(project, name)`           |
-| `theme`         | `name` (+ `mode`) | `UNIQUE(project, name, mode)`     |
-| `component`     | registry map key  | `UNIQUE(name)` (application-wide) |
-| `design_system` | `meta.id`         | `UNIQUE(parent, name)`            |
+| table           | `name` carries       | unique index                                     |
+| --------------- | -------------------- | ------------------------------------------------ |
+| `project`       | `meta.id`            | `UNIQUE(name)` (application-wide)                |
+| `board`         | `meta.id`            | `UNIQUE(parent, name)`                           |
+| `frame`         | `id`                 | `UNIQUE(project, name)`                          |
+| `theme`         | `name` (+ `mode`)    | `UNIQUE(project, name, mode)`                    |
+| `component`     | registry map key     | `UNIQUE(name)` (application-wide)                |
+| `design_system` | `meta.id`            | `UNIQUE(parent, name)`                           |
+| `asset`         | registry id          | `UNIQUE(project, name)`; `UNIQUE(project, hash)` |
+| `meta`          | record id is the key | none (key = record id)                           |
+
+`meta` is an explicit exception to the generated-id scheme: its record id IS
+the key (`meta:ddl_version`, `meta:migration_<name>`).
 
 Because `rand()` ids carry no chronological ordering, listings by date use the
 `created`/`updated` fields (`project.created`/`project.updated`,
-`revision.created`) plus indexes, not the key space.
+`revision.created`, and the storage timestamps on the document tables — see
+Ingest and export mapping) plus indexes, not the key space.
 
 **Ingest and export mapping.** Ingest resolves each file path / short id
 through the unique indexes to the generated record id and stores references as
@@ -468,6 +491,11 @@ short id moves to `name` (from `frame.id`, `board.meta.id`, `project.meta.id`,
 `board.meta.title` and `design_system.meta.title`/`description` flatten to
 `title`/`description`; `project.meta` flattens to top-level fields (`title` =
 meta.name, `author`, `created`, `updated`) and export re-nests them into `meta`.
+Storage `created`/`updated` on `board`, `frame`, `theme`, `component` and
+`design_system` (and `created` on `asset`) are storage metadata only —
+listing/sorting, never exported; the IR file forms carry no date fields
+outside `project.meta`, whose `created`/`updated` stay IR strings round-tripped
+verbatim. `updated` is written by the application on every save.
 
 **Ownership.** Every document record carries a top-level ownership field
 pointing at its project: `parent` on `board` and `design_system` (mirroring
@@ -478,15 +506,25 @@ on frames). Ownership fields are trackable record links:
 CASCADE`. Reverse lookups read the incoming side (`<~frame`, or a
 `COMPUTED <~frame` field on `project`), so no scan is needed; deleting a
 project cascades to its documents. `component` pulls its project directly from
-its own field even when instantiated in frames. Outside ownership, relation
+its own field even when instantiated in frames. The `asset` registry table
+follows the same envelope (`project` link, `ASSERT record::exists`, `ON DELETE
+CASCADE`). Outside ownership, relation
 tables are used where order is not semantic and the edge carries data (see
 References); deep recursive traversals stay reserved for future node-level
 records.
 
 **References.** References the IR types by field become record links on
 ingest: `project.boards` → ordered `array<record<board>>` (order = menu order,
-semantic data — kept as an array); `frame.theme` → `record<theme>` (plain
-link). Node `type` component names, design-system entry `ref` and theme
+semantic data — kept as an array); `frame.theme` → `record<theme>` hardened
+with `ASSERT record::exists($value) REFERENCE ON DELETE REJECT` — the link
+must exist on write, and a referenced theme cannot be deleted (REJECT, not
+CASCADE: deleting a shared theme must not delete frames; not IGNORE: that
+allows dangling links). This supersedes the earlier plain-link decision;
+`project.boards` stays a plain array link because order is semantic data and
+membership is deliberately dual-encoded with `board.parent` (see
+normalization). Validated on engine 4.1.2, including that a project CASCADE
+delete is not blocked by REJECT. Node `type` component names, design-system
+entry `ref` and theme
 `extends` stay strings — resolution (local > project > primitives) happens in
 Rust. **Placements are a relation table** (`places`, `TYPE RELATION FROM
 board TO frame ENFORCED`): placement order is not semantic (absolute canvas;
@@ -501,7 +539,11 @@ embedded-placements decision.
 (`UNIQUE(name)`) and referenced Svelte-style — by other components and by nodes
 in frames — passing parameters, never copied. In frames, nodes reference
 already-declared components; changes to shared default style/props are made
-directly at the component record and propagate to referencing nodes.
+directly at the component record and propagate to referencing nodes. The
+`listed` visibility flag (default true, opt-out) is stored on the `component`
+record (`TYPE bool DEFAULT true`); frame-local declarations carry it inside the
+embedded `frame.components` map, and design-system entries carry their optional
+per-project override inside the flexible `components` array.
 
 **v1 stores whole documents as records**, with node-level diffs computed
 client-side; placements are the one relation (edge) because their order is
@@ -523,7 +565,9 @@ transaction: (1) read `revision.snapshot` for `(doc, version)`; (2)
 `UPDATE <doc> CONTENT <snapshot>` to restore the head document; (3) append a
 new `revision` recording the restored state — the rollback itself becomes a
 new revision, so history is never rewritten (originals stay in history,
-never rewritten in place). Node-level diffs remain client-side (v1).
+never rewritten in place). Node-level diffs remain client-side (v1). Asset
+bytes are explicitly outside this contract: they live as content-addressed
+files, not in the changefeed or `revision` snapshots.
 
 **Users (placeholder).** A `user` table exists ahead of remote collaboration:
 `name` (handle, `UNIQUE`), `display_name?`, `created`. No authentication yet
@@ -556,7 +600,8 @@ SurrealDB 4.x relation semantics; mirrors `database/schema/*.surql`.
 ┌────────────┐ ┌────────────┐ ┌──────────┐ ┌────────────┐ ┌─────────────────┐
 │   board    │ │   frame    │ │  theme   │ │ component  │ │ design_system   │
 └─────┬──────┘ └─────┬──────┘ └────▲─────┘ └────────────┘ └─────────────────┘
-      │              │ theme ────────┘ (plain link: selects one mode document)
+      │              │ theme ────────┘ (ASSERT exists · ON DELETE REJECT:
+      │              │  selects one mode document)
       │ places       │
       │ TYPE RELATION│
       │ FROM board   │
@@ -580,6 +625,26 @@ SurrealDB 4.x relation semantics; mirrors `database/schema/*.surql`.
 │    user    │ name UNIQUE (handle) · display_name? · created
 │            │ placeholder for remote collaboration — no authentication yet
 └────────────┘
+
+┌────────────┐
+│   asset    │ project ──► project (ASSERT exists · CASCADE)
+│            │ name · kind (bitmap|svg) · hash (sha256) · mime? · width? · height?
+│            │ origin_path? (provenance only) · created
+│            │ UNIQUE(project, name) · UNIQUE(project, hash)
+│            │ bytes: content-addressed files assets/sha256/<hash>.<ext>
+│            │ in the app data dir — NOT in SurrealKV
+└────────────┘
+
+┌────────────┐
+│   meta     │ record id IS the key: meta:ddl_version · meta:migration_<name>
+│            │ val? · applied_at (DEFAULT time::now())
+│            │ store DDL version + applied data-migration log
+└────────────┘
+
+All five document tables plus `asset` carry storage `created`/`updated`
+(`option<datetime>`; `created` DEFAULT `time::now()`) — storage metadata
+only, never exported. `project` keeps IR-string `created`/`updated`.
+`places` edges carry no timestamps (placement time is not semantic).
 ```
 
 Normalization decisions from the review:
@@ -596,6 +661,13 @@ Normalization decisions from the review:
   with `REFERENCE` + `ASSERT record::exists` + `ON DELETE CASCADE`);
   `revision.doc` stays a plain polymorphic link so history survives document
   deletion.
+- **Selective links hardened**: `frame.theme` carries `ASSERT record::exists`
+  - `ON DELETE REJECT` (supersedes the plain-link decision; REJECT so deleting
+    a shared theme never removes frames). `project.boards` stays a plain array
+    link — order is semantic data and membership is dual-encoded (below).
+    Pre-existing dangling rows are NOT retroactively validated, but any UPDATE
+    re-validates the whole record and fails — a repair pass is required if such
+    rows exist (open point).
 - **Redundant field removed**: `revision.kind` — the table name is encoded in
   the `doc` record id, derivable via `record::tb(doc)`.
 - **Deliberate dual encoding, flagged**: `project.boards` (array, menu order)
@@ -623,6 +695,17 @@ deterministic (by `name`) because placement order is not semantic.
 `project.boards` exports in array order (menu order).
 
 **Open points.** Source-path preservation for round-trip export (flatten
-convention `<name>.frame.json` vs arbitrary workspace layouts); the changefeed
-retention duration (starting default 30d); asset blob storage vs referenced
-local files ([ir-lifecycle.md](ir-lifecycle.md) §4).
+convention `<name>.frame.json` vs arbitrary workspace layouts;
+`asset.origin_path` is provenance only, never used for export); the changefeed
+retention duration (starting default 30d); whether pre-existing store rows
+exist — if they do, the storage timestamps need a backfill migration and the
+hardened `frame.theme` link needs a repair pass (ASSERT/DEFAULT are not
+retroactive; any UPDATE re-validates the whole record); the asset reference
+spelling, bare id vs `asset:`-prefixed (product decision required before
+ingest code — [ir-data-events.md](ir-data-events.md) §4); asset file lifecycle
+(orphan GC, refcount before deleting shared content-addressed files); the
+workspace↔store byte round-trip (import/export copy semantics, bundle
+assembly, §1); the interaction of numbered data migrations with the
+IR-dialect chain ([ir-lifecycle.md](ir-lifecycle.md) §3) and the rollback
+contract above; the `meta` DDL-version source of truth and where
+`DEFINE NAMESPACE`/`DEFINE DATABASE` live.

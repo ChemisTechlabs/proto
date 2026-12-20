@@ -141,8 +141,10 @@ a `name` field — see [ir-project.md](ir-project.md) §8.
 ## 4. Open points
 
 - Animation details: keyframes, multi-property, state-transition triggers (task #18).
-- Asset storage: binary blobs in SurrealDB vs referenced local files (the
-  asset registry itself is planned — [ir-data-events.md](ir-data-events.md) §4).
+- Asset storage: **decided** — content-addressed files in the app data dir,
+  not blobs in SurrealDB (`database/schema/asset.surql`;
+  [ir-data-events.md](ir-data-events.md) §4). Remaining open: file
+  GC/refcount, the reference spelling, and workspace↔store byte round-trip.
 - Rich text inside `text` (markup prop vs component composition).
 - Bundle format for interchange/export: zip vs custom binary ([ir-project.md](ir-project.md) §1).
 - Export fidelity tests between canvas and emitted code.
