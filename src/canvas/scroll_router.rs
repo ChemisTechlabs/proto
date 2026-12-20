@@ -49,8 +49,12 @@
 //! repository's current style defaults `restrict_scroll_to_axis = false`
 //! and `allow_concurrent_scroll = false`: single-axis scrollers receive
 //! the other axis's delta as a fallback, and when both axes would move
-//! the smaller component is zeroed (a tie zeroes x). The router must
-//! match this so manual routing is behavior-identical to native scrolling.
+//! the smaller component is zeroed (a tie zeroes x). INNER scrollers must
+//! match this so manual routing is behavior-identical to native scrolling
+//! for inner content. The BOARD deliberately diverges: [`board_pan_delta`]
+//! applies the full transversal trackpad vector — both axes concurrently —
+//! because the board is a free two-axis canvas, not a native-style
+//! scroller.
 
 use super::frame_plan::OverflowMode;
 
@@ -161,6 +165,21 @@ pub fn native_axis_delta(mode: OverflowMode, delta_x: f32, delta_y: f32) -> (f32
         }
     }
     (dx, dy)
+}
+
+/// Transversal board-pan policy: the board follows the FULL trackpad
+/// vector — `delta_x` and `delta_y` concurrently, both returned unchanged.
+///
+/// This is the deliberate divergence from [`native_axis_delta`], which
+/// inner scrollers keep using to stay behavior-identical to native GPUI
+/// scrolling (diagonal smaller component zeroed, a tie zeroing x). The
+/// board is a free two-axis canvas, so a diagonal trackpad scroll pans it
+/// on BOTH axes at once instead of locking to the primary axis. Per-axis
+/// clamping to `[-max_offset, 0]` still applies afterwards via
+/// [`clamped_offset`], so one axis may sit at its limit while the other
+/// keeps moving.
+pub fn board_pan_delta(delta_x: f32, delta_y: f32) -> (f32, f32) {
+    (delta_x, delta_y)
 }
 
 /// Compute the new offset: `offset + delta` clamped into GPUI's
@@ -474,6 +493,40 @@ mod tests {
             native_axis_delta(OverflowMode::ScrollBoth, 0.0, -30.0),
             (0.0, -30.0)
         );
+    }
+
+    // --- transversal board pan ---
+
+    #[test]
+    fn board_pan_delta_diagonal_keeps_both_components() {
+        // Unlike `native_axis_delta(ScrollBoth, ..)`, which zeroes the
+        // smaller component, the board follows the full vector.
+        assert_eq!(board_pan_delta(10.0, -30.0), (10.0, -30.0));
+        assert_eq!(board_pan_delta(30.0, -10.0), (30.0, -10.0));
+    }
+
+    #[test]
+    fn board_pan_delta_tie_keeps_both_components() {
+        // A tie zeroes x in `native_axis_delta`; the board keeps both.
+        assert_eq!(board_pan_delta(20.0, -20.0), (20.0, -20.0));
+    }
+
+    #[test]
+    fn board_pan_delta_single_axis_unchanged() {
+        assert_eq!(board_pan_delta(0.0, -30.0), (0.0, -30.0));
+        assert_eq!(board_pan_delta(25.0, 0.0), (25.0, 0.0));
+    }
+
+    #[test]
+    fn board_pan_delta_zero_delta() {
+        assert_eq!(board_pan_delta(0.0, 0.0), (0.0, 0.0));
+    }
+
+    #[test]
+    fn board_pan_delta_negative_components_preserved() {
+        assert_eq!(board_pan_delta(-12.5, -7.25), (-12.5, -7.25));
+        assert_eq!(board_pan_delta(-12.5, 7.25), (-12.5, 7.25));
+        assert_eq!(board_pan_delta(12.5, -7.25), (12.5, -7.25));
     }
 
     // --- clamping ---

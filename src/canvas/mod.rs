@@ -103,10 +103,13 @@
 //! pan or inner scroll) cannot change the owner mid-gesture. The latch
 //! expires after [`SCROLL_GESTURE_TIMEOUT`] of inactivity, on a zero-delta
 //! event, on a zoom modifier, or when gesture state is cleared. The delta
-//! is applied manually to the owner's `ScrollHandle` with GPUI's native
-//! per-axis distribution, so no native scroll handler runs for a routed
-//! event: no inner+outer double scrolling and no board movement at an
-//! inner scroller's limit. Where nothing visible is under the pointer
+//! is applied manually to the owner's `ScrollHandle`, so no native scroll
+//! handler runs for a routed event: no inner+outer double scrolling and no
+//! board movement at an inner scroller's limit. Inner scrollers receive
+//! GPUI's native per-axis distribution (behavior-identical to native
+//! scrolling); the board instead pans TRANSVERSALLY — a diagonal trackpad
+//! scroll moves it on both axes concurrently by the full delta vector
+//! (clamped per axis), not on the primary axis alone. Where nothing visible is under the pointer
 //! (app chrome) the event propagates untouched. Owner selection is pure
 //! and unit-tested in [`scroll_router`]; the registry entries carry the
 //! overflow axis, owning board path and shared hitbox state so
@@ -1621,12 +1624,17 @@ impl CanvasView {
     /// (app chrome or an occluded region), letting the event propagate
     /// untouched.
     ///
-    /// Manual scrolling replicates GPUI's native per-axis distribution
-    /// exactly ([`scroll_router::native_axis_delta`], gpui-0.3.0
+    /// Delta distribution is owner-dependent: inner scrollers replicate
+    /// GPUI's native per-axis distribution exactly
+    /// ([`scroll_router::native_axis_delta`], gpui-0.3.0
     /// `src/elements/div.rs:3478-3502` under the current defaults
     /// `restrict_scroll_to_axis = false` / `allow_concurrent_scroll =
-    /// false`) and clamps to `[-max_offset, 0]`; `cx.notify()` keeps the
-    /// paint-driven scrollbar show-on-scroll intact.
+    /// false`), while the board pans TRANSVERSALLY — it follows the full
+    /// trackpad vector on both axes at once
+    /// ([`scroll_router::board_pan_delta`]). Both clamp to
+    /// `[-max_offset, 0]` per axis (one axis may sit at its limit while
+    /// the other keeps moving); `cx.notify()` keeps the paint-driven
+    /// scrollbar show-on-scroll intact.
     ///
     /// A Ctrl+ScrollEvent arriving within [`PINCH_SCROLL_SUPPRESS_WINDOW`]
     /// of a handled PinchEvent is consumed (returns `true`) without zooming
@@ -1774,8 +1782,8 @@ impl CanvasView {
         }
 
         // Phase 2: single-owner manual scroll. Get a mutable borrow to
-        // resolve the selected owner's handle and apply the native axis
-        // distribution. The clamp max is owner-specific: the board uses
+        // resolve the selected owner's handle and apply the owner-dependent
+        // delta distribution. The clamp max is owner-specific: the board uses
         // its handle's native max, while an inner entry uses its
         // EFFECTIVE max — the custom-path override published at the
         // custom prepaint when present (the native div prepaint never
@@ -1811,7 +1819,17 @@ impl CanvasView {
                 entry
             }
         };
-        let (dx, dy) = scroll_router::native_axis_delta(mode, delta_x, delta_y);
+        // Owner-dependent delta distribution: the board pans transversally
+        // (the full trackpad vector on both axes concurrently), while inner
+        // scrollers keep GPUI's native per-axis distribution so manual
+        // routing stays behavior-identical to native scrolling for inner
+        // content.
+        let (dx, dy) = match &owner {
+            scroll_router::ScrollOwner::Board => scroll_router::board_pan_delta(delta_x, delta_y),
+            scroll_router::ScrollOwner::Inner(_) => {
+                scroll_router::native_axis_delta(mode, delta_x, delta_y)
+            }
+        };
         let offset = handle.offset();
         let (nx, ny) = scroll_router::clamped_offset(
             (offset.x.as_f32(), offset.y.as_f32()),
@@ -5803,6 +5821,159 @@ mod tests {
                         .offset(),
                     point(board_start.x, board_start.y + px(-30.0)),
                     "the board owns the gesture over board background"
+                );
+            })
+            .unwrap();
+        }
+
+        /// Transversal board pan: a diagonal trackpad scroll (both delta
+        /// components non-zero) over a board-owned region moves the board
+        /// on BOTH axes concurrently by the full delta components, clamped
+        /// per axis — one axis may sit at its limit while the other keeps
+        /// moving. Inner scrollers are unchanged: a diagonal event over an
+        /// inner scroller still delivers only its native per-axis delta.
+        #[gpui_kit::test]
+        async fn board_trackpad_pan_is_transversal_production(cx: &mut TestAppContext) {
+            let dir = super::temp_dir("router-transversal");
+            write_router_project(&dir);
+            let (window_handle, view) = open_project_dir(cx, dir).await;
+
+            cx.update_window(window_handle, |_any_view, window, cx| {
+                let board_start = settle_board(window, cx, &view, "router.board.json");
+                let board = view
+                    .read(cx)
+                    .scroll_handle_read("router.board.json")
+                    .expect("board handle");
+
+                // --- Inner scrollers keep the native per-axis distribution
+                // (unchanged by the transversal board policy). This runs
+                // FIRST, while the content is still at its initial position.
+                // ---
+                let generation = view.read(cx).active_project_state().unwrap().generation;
+                let inner = router_handle(&view, cx, generation, "root/outer/inner");
+                let outer = router_handle(&view, cx, generation, "root/outer");
+                let inner_bounds = router_bounds(&view, cx, generation, "root/outer/inner");
+                let inner_at = point(
+                    px(inner_bounds.origin.x.as_f32() + inner_bounds.size.width.as_f32() / 2.0),
+                    px(inner_bounds.origin.y.as_f32() + inner_bounds.size.height.as_f32() / 2.0),
+                );
+                // Vertical-primary diagonal (|dy| > |dx|) so the ScrollY
+                // inner scroller owns the gesture.
+                let result_inner = dispatch_scroll(
+                    window,
+                    inner_at,
+                    gpui_kit::Modifiers::none(),
+                    gpui_kit::ScrollDelta::Pixels(point(px(10.0), px(-30.0))),
+                    cx,
+                );
+                window.render_frame(cx);
+                assert!(!result_inner.propagate, "inner-owned scroll is consumed");
+                assert_eq!(
+                    inner.offset(),
+                    point(px(0.0), px(-30.0)),
+                    "inner scroller receives ONLY its native per-axis delta: the x component is dropped"
+                );
+                assert_eq!(
+                    outer.offset(),
+                    point(px(0.0), px(0.0)),
+                    "the outer scroller must not move"
+                );
+                assert_eq!(
+                    board.offset(),
+                    board_start,
+                    "the board must not move for an inner-owned gesture"
+                );
+
+                // End the inner gesture: a zero-delta ScrollEvent clears the
+                // gesture-start latch, so the board dispatches below are
+                // FRESH gestures with fresh hit-testing.
+                dispatch_scroll(
+                    window,
+                    inner_at,
+                    gpui_kit::Modifiers::none(),
+                    gpui_kit::ScrollDelta::Pixels(point(px(0.0), px(0.0))),
+                    cx,
+                );
+                window.render_frame(cx);
+
+                // --- Transversal board pan over board background (inside
+                // the board viewport, right of the 600-wide frame). ---
+                let board_bounds = scroll_bounds(&view, cx, "router.board.json");
+                let at = point(
+                    px(board_bounds.origin.x.as_f32() + 1000.0),
+                    px(board_bounds.origin.y.as_f32() + 100.0),
+                );
+                assert!(
+                    board_bounds.contains(&at),
+                    "precondition: point is inside the board viewport"
+                );
+                let max = board.max_offset();
+                let (dx, dy) = (-40.0f32, -30.0f32);
+                // Precondition: two full diagonal steps fit before either
+                // axis clamps, so the exact full-delta assertions hold.
+                assert!(
+                    board_start.x.as_f32() + 2.0 * dx >= -max.x.as_f32()
+                        && board_start.y.as_f32() + 2.0 * dy >= -max.y.as_f32(),
+                    "precondition: room for two full diagonal steps before clamping"
+                );
+
+                // First diagonal event: BOTH axes move by the full components.
+                let result = dispatch_scroll(
+                    window,
+                    at,
+                    gpui_kit::Modifiers::none(),
+                    gpui_kit::ScrollDelta::Pixels(point(px(dx), px(dy))),
+                    cx,
+                );
+                window.render_frame(cx);
+                assert!(!result.propagate, "board-owned scroll is consumed");
+                let off1 = board.offset();
+                assert_eq!(
+                    off1,
+                    point(board_start.x + px(dx), board_start.y + px(dy)),
+                    "transversal pan: both axes move by the full delta components"
+                );
+
+                // Second diagonal event of the same gesture: both axes
+                // advance again by the full components.
+                dispatch_scroll(
+                    window,
+                    at,
+                    gpui_kit::Modifiers::none(),
+                    gpui_kit::ScrollDelta::Pixels(point(px(dx), px(dy))),
+                    cx,
+                );
+                window.render_frame(cx);
+                let off2 = board.offset();
+                assert_eq!(
+                    off2,
+                    point(off1.x + px(dx), off1.y + px(dy)),
+                    "both axes advance again by the full delta components"
+                );
+
+                // Clamp sub-case: x at its limit while y still moves. Place
+                // x 10px above its negative limit, then dispatch the same
+                // diagonal: x clamps at -max.x (moving only 10px of the
+                // 40px delta) while y moves the full dy.
+                let max_now = board.max_offset();
+                view.update(cx, |v, cx| {
+                    let h = v.scroll_handle_for("router.board.json");
+                    h.set_offset(point(px(-max_now.x.as_f32() + 10.0), off2.y));
+                    cx.notify();
+                });
+                window.render_frame(cx);
+                dispatch_scroll(
+                    window,
+                    at,
+                    gpui_kit::Modifiers::none(),
+                    gpui_kit::ScrollDelta::Pixels(point(px(dx), px(dy))),
+                    cx,
+                );
+                window.render_frame(cx);
+                assert_eq!(
+                    board.offset(),
+                    point(px(-max_now.x.as_f32()), off2.y + px(dy)),
+                    "x clamps at its limit while y still moves by the full delta"
                 );
             })
             .unwrap();
