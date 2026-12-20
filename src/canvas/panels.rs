@@ -13,18 +13,28 @@
 //! Canvas panel hides its title bar), [`EventEmitter<PanelEvent>`],
 //! [`Focusable`] and [`Render`], and is handed to the layout with
 //! `DockLayout::tabs().panel(..)`.
+//!
+//! Wave D' adds the Tree panel below Boards in a vertical split of the left
+//! dock: the declared component tree of the active board (placements and
+//! their frames' node trees), built on the gpui-kit `Tree`/`TreeState`
+//! components. Selection is mirrored into the per-board project state by
+//! [`CanvasView::on_tree_selection_changed`] for the wave-E' inspector.
 
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent};
 use gpui_kit::component::label::Label;
+use gpui_kit::component::list::ListItem;
+use gpui_kit::component::tree::{Tree, TreeEntry};
+use gpui_kit::component::{ColorTokens, Icon, IconName, Sizable as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, div,
+    StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, div, px,
 };
 
 use super::CanvasView;
+use super::tree_model::RowInfo;
 
 /// One row of the Boards list (wave C'): the board index (passed back to
 /// [`CanvasView::select_board`]), its label and whether it is the active
@@ -158,6 +168,150 @@ impl Render for BoardsPanel {
         }
         list.into_any_element()
     }
+}
+
+/// What the Tree panel shows for the current active state (wave D').
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TreePanelState {
+    /// No project is active (home screen).
+    NoProject,
+    /// The active project has no boards (or no active board).
+    NoBoards,
+    /// The active board has no placements.
+    EmptyBoard,
+    /// The tree model is synced and renderable.
+    Ready,
+}
+
+/// The Tree panel (left dock, below Boards in the vertical split, wave D'):
+/// the declared component tree of the active board — one top-level row per
+/// placement, expanded into the referenced frame's declared node tree.
+/// Built on the gpui-kit `Tree`/`TreeState` components; the retained
+/// `TreeState` lives in [`CanvasView`] and is rebuilt by
+/// [`CanvasView::sync_tree`] on active project/board changes. Clicking a row
+/// selects it (and toggles folders, per the `Tree` contract); the selection
+/// is mirrored into the per-board project state for the wave-E' inspector.
+pub struct TreePanel {
+    focus_handle: FocusHandle,
+    view: WeakEntity<CanvasView>,
+}
+
+impl TreePanel {
+    pub fn new(view: WeakEntity<CanvasView>, cx: &mut App) -> Entity<Self> {
+        cx.new(|cx| Self {
+            focus_handle: cx.focus_handle(),
+            view,
+        })
+    }
+}
+
+impl BasePanel for TreePanel {
+    fn panel_name(&self) -> &'static str {
+        "Tree"
+    }
+
+    fn closable(&self, _cx: &App) -> bool {
+        false // wave D': core panels are not user-closable
+    }
+
+    fn zoomable(&self, _cx: &App) -> bool {
+        false
+    }
+}
+
+impl Panel for TreePanel {}
+
+impl EventEmitter<PanelEvent> for TreePanel {}
+
+impl Focusable for TreePanel {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for TreePanel {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = cx.theme().semantic_tokens().colors;
+        let Some(view) = self.view.upgrade() else {
+            return div().into_any_element();
+        };
+        let view = view.read(cx);
+        match view.tree_panel_state() {
+            TreePanelState::NoProject => empty_state("No project selected.", &colors),
+            TreePanelState::NoBoards => empty_state("This project has no boards.", &colors),
+            TreePanelState::EmptyBoard => empty_state("This board has no placements.", &colors),
+            TreePanelState::Ready => {
+                let rows = view.tree_rows.clone();
+                let state = view.tree_state.clone();
+                div()
+                    .size_full()
+                    .child(Tree::new(
+                        &state,
+                        move |ix, entry, selected, _window, _cx| {
+                            tree_row_item(ix, entry, selected, &rows, colors)
+                        },
+                    ))
+                    .into_any_element()
+            }
+        }
+    }
+}
+
+/// Shared empty-state treatment for the dock panels (wave D').
+fn empty_state(message: &'static str, colors: &ColorTokens) -> gpui_kit::AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .size_full()
+        .p_3()
+        .child(Label::new(message).text_color(colors.muted_foreground))
+        .into_any_element()
+}
+
+/// One tree row (wave D'): indented by depth, a disclosure chevron for
+/// folders (a same-width spacer for leaves keeps the alignment spine), the
+/// row label, and the kind suffix. `ListItem` stacks its `children` in a
+/// block container, so the chevron and label travel as ONE `h_flex` child;
+/// the styled `Tree` applies the selected style itself, and colors that
+/// would clash with the selected fill are only set when the row is not
+/// selected.
+fn tree_row_item(
+    ix: usize,
+    entry: &TreeEntry,
+    selected: bool,
+    rows: &std::collections::HashMap<String, RowInfo>,
+    colors: ColorTokens,
+) -> ListItem {
+    let depth = entry.depth();
+    let mut leading = h_flex().items_center().gap_x_1();
+    if entry.is_folder() {
+        let icon = if entry.is_expanded() {
+            IconName::ChevronDown
+        } else {
+            IconName::ChevronRight
+        };
+        leading = leading.child(
+            Icon::new(icon)
+                .with_size(px(12.0))
+                .when(!selected, |icon| icon.text_color(colors.muted_foreground)),
+        );
+    } else {
+        leading = leading.child(div().w(px(12.0)).h(px(12.0)));
+    }
+    let row = leading.child(Label::new(entry.item().label.clone()));
+    let mut item = ListItem::new(ix)
+        .pl(px(4.0 + depth as f32 * 14.0))
+        .pr(px(8.0))
+        .child(row);
+    if let Some(info) = rows.get(entry.item().id.as_str()) {
+        let kind = info.kind.clone();
+        item = item.suffix(move |_window, _cx| {
+            Label::new(kind.clone())
+                .when(!selected, |label| label.text_color(colors.muted_foreground))
+                .into_any_element()
+        });
+    }
+    item
 }
 
 /// The Canvas panel (center, wave C'): delegates rendering to

@@ -146,16 +146,17 @@ use gpui_kit::component::button::Button;
 use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::dock::{DockArea, DockLayout, DockPlacement, DockSkin, panel_handle};
 use gpui_kit::component::label::Label;
+use gpui_kit::component::tree::{TreeEvent, TreeItem, TreeState};
 use gpui_kit::component::{
     ActiveTheme as _, ColorTokens, Icon, IconName, Sizable as _, Theme, TitleBar, WindowExt as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, Context, FocusHandle, InteractiveElement, IntoElement, KeyBinding, KeyDownEvent,
-    KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
-    PathPromptOptions, PinchEvent, Render, Rgba, ScrollDelta, ScrollEvent, ScrollHandle,
-    StatefulInteractiveElement, Styled, Subscription, TitlebarOptions, Window, WindowOptions, div,
-    px,
+    App, AppContext as _, Context, FocusHandle, InteractiveElement, IntoElement, KeyBinding,
+    KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement, PathPromptOptions, PinchEvent, Render, Rgba, ScrollDelta, ScrollEvent,
+    ScrollHandle, StatefulInteractiveElement, Styled, Subscription, TitlebarOptions, Window,
+    WindowOptions, div, px,
 };
 use gpui_kit::{Entity, Menu, MenuItem};
 // Element trait types for the ScrollCapture custom element (wave 7).
@@ -181,6 +182,9 @@ pub mod viewport;
 #[cfg(feature = "driver")]
 mod custom_canvas;
 mod panels;
+mod tree_model;
+
+use tree_model::{BoardTreeState, RowInfo, TreeRow};
 
 use viewport::{Viewport, ViewportStore};
 
@@ -548,6 +552,10 @@ pub struct ProjectState {
     /// Hitbox state of this project's ACTIVE board scroll area, filled at
     /// prepaint and read by the scroll router at event time.
     pub(crate) board_owner: std::rc::Rc<std::cell::RefCell<OwnerHitState>>,
+    /// Wave D': per-board component-tree state (expansion + selection),
+    /// keyed by stable board path. Preserved across board switches; the
+    /// wave-E' inspector reads the selection.
+    pub(crate) tree: std::collections::HashMap<String, BoardTreeState>,
 }
 
 impl ProjectState {
@@ -571,6 +579,7 @@ impl ProjectState {
             )),
             frame_scroll_handles: std::cell::RefCell::new(std::collections::HashMap::new()),
             board_owner: std::rc::Rc::new(std::cell::RefCell::new(OwnerHitState::default())),
+            tree: std::collections::HashMap::new(),
         }
     }
 
@@ -842,6 +851,35 @@ pub struct CanvasView {
     /// area holds the panel entities (Boards in the left dock, Canvas in
     /// the center) through its layout, so no separate fields are needed.
     dock_area: Entity<DockArea>,
+    /// Wave D': the component tree's retained state. Items are rebuilt by
+    /// [`CanvasView::sync_tree`] whenever the active project or board
+    /// changes; the Tree panel renders from this entity.
+    tree_state: Entity<TreeState>,
+    /// Wave D': key of the last synced tree — (project dir, board path,
+    /// generation). `sync_tree` rebuilds only when it changes.
+    tree_synced: Option<(PathBuf, String, u64)>,
+    /// Wave D': item-id keyed row info of the currently synced tree
+    /// (selection mapping + kind suffixes). Shared with the Tree panel's
+    /// row renderer via `Rc`.
+    tree_rows: std::rc::Rc<std::collections::HashMap<String, RowInfo>>,
+    /// Retains the wave-D' tree event subscription (expansion tracking).
+    /// Never read — the subscription's drop is the unsubscribe.
+    _tree_event_subscription: Subscription,
+    /// Retains the wave-D' tree observe subscription (selection tracking).
+    /// Never read — the subscription's drop is the unsubscribe.
+    _tree_observe_subscription: Subscription,
+}
+
+/// Map one component-tree model row to a gpui-kit tree item, applying the
+/// stored expansion state (wave D'). Rows with children are folders by the
+/// `TreeItem` contract; leaves stay leaves.
+fn tree_item(row: &TreeRow, expanded: &std::collections::HashSet<String>) -> TreeItem {
+    let mut item = TreeItem::new(row.item_id.clone(), row.label.clone())
+        .expanded(expanded.contains(&row.item_id));
+    for child in &row.children {
+        item = item.child(tree_item(child, expanded));
+    }
+    item
 }
 
 impl CanvasView {
@@ -930,12 +968,22 @@ impl CanvasView {
         // view through a weak handle created here, before Self exists.
         // The Canvas panel is wrapped in a `panel_handle` so the skin
         // recovers its presentation (`Panel::title_bar` false: the center
-        // keeps the full region with no title strip); the Boards panel
-        // stays a bare entity, whose fallback chrome draws its
-        // `panel_name` ("Boards") as the title.
+        // keeps the full region with no title strip); the Boards and Tree
+        // panels stay bare entities, whose fallback chrome draws their
+        // `panel_name` ("Boards", "Tree") as the title.
         let weak_self = cx.weak_entity();
         let boards_panel = panels::BoardsPanel::new(weak_self.clone(), cx);
+        let tree_panel = panels::TreePanel::new(weak_self.clone(), cx);
         let canvas_panel = panels::CanvasPanel::new(weak_self, cx);
+        // Wave D': retained tree state, plus the subscriptions that keep
+        // the per-board expansion and selection in the project state.
+        let tree_state = cx.new(|cx| TreeState::new(cx));
+        let tree_event_subscription = cx.subscribe(&tree_state, |view, _state, event, cx| {
+            view.on_tree_event(event, cx);
+        });
+        let tree_observe_subscription = cx.observe(&tree_state, |view, _state, cx| {
+            view.on_tree_selection_changed(cx);
+        });
         let (dock_area, _skin) = DockSkin::dock_area("canvas-dock", Some(1), window, cx);
         dock_area.update(cx, |area, cx| {
             area.set_center(
@@ -943,9 +991,19 @@ impl CanvasView {
                 window,
                 cx,
             );
+            // Wave D': the left dock stacks the Boards list above the
+            // component Tree in a vertical split. The dock skin renders a
+            // draggable divider between the split children, so either pane
+            // can be resized; the Boards slot starts at 140px and the Tree
+            // takes the remainder.
             area.set_dock(
                 DockPlacement::Left,
-                DockLayout::tabs().panel(boards_panel.clone()),
+                DockLayout::v_split()
+                    .child(
+                        DockLayout::tabs().panel(boards_panel.clone()),
+                        Some(px(140.0)),
+                    )
+                    .child(DockLayout::tabs().panel(tree_panel.clone()), None),
                 window,
                 cx,
             );
@@ -970,6 +1028,11 @@ impl CanvasView {
             _blur_subscription: blur_subscription,
             _activation_subscription: activation_subscription,
             dock_area,
+            tree_state,
+            tree_synced: None,
+            tree_rows: std::rc::Rc::new(std::collections::HashMap::new()),
+            _tree_event_subscription: tree_event_subscription,
+            _tree_observe_subscription: tree_observe_subscription,
         }
     }
 
@@ -1010,6 +1073,8 @@ impl CanvasView {
                 self.pan_last_position = None;
                 self.pan_board_path = None;
                 self.last_pinch_instant = None;
+                // Wave D': rebuild the component tree for the new project.
+                self.sync_tree(cx);
                 true
             }
             OpenProjectResult::LoadFailed(message) => {
@@ -1080,6 +1145,8 @@ impl CanvasView {
     fn select_home(&mut self, cx: &mut Context<Self>) {
         self.active_project = None;
         self.clear_gesture_state(cx);
+        // Wave D': clear the component tree on the home screen.
+        self.sync_tree(cx);
         cx.notify();
     }
 
@@ -1089,6 +1156,9 @@ impl CanvasView {
         if self.projects.contains_key(dir) {
             self.active_project = Some(dir.to_path_buf());
             self.clear_gesture_state(cx);
+            // Wave D': rebuild the component tree for the newly active
+            // project.
+            self.sync_tree(cx);
         }
         cx.notify();
     }
@@ -1104,6 +1174,9 @@ impl CanvasView {
                 self.active_project = self.project_order.first().cloned();
             }
             self.clear_gesture_state(cx);
+            // Wave D': rebuild the component tree for the remaining
+            // active project (or clear it on home).
+            self.sync_tree(cx);
         }
         cx.notify();
     }
@@ -1932,6 +2005,9 @@ impl CanvasView {
                 self.clear_gesture_state(cx);
             }
         }
+        // Wave D': rebuild the component tree for the newly active board
+        // (no-op when the board did not change).
+        self.sync_tree(cx);
         cx.notify();
     }
 
@@ -1944,6 +2020,156 @@ impl CanvasView {
     pub(crate) fn boards_model(&self) -> Option<(Vec<String>, usize)> {
         self.active_project_state()
             .map(|state| (state.tabs.labels().to_vec(), state.tabs.active()))
+    }
+
+    /// Wave D': what the Tree panel shows for the current active state.
+    pub(crate) fn tree_panel_state(&self) -> panels::TreePanelState {
+        let Some(state) = self.active_project_state() else {
+            return panels::TreePanelState::NoProject;
+        };
+        let Some(board_path) = state.tabs.active_path() else {
+            return panels::TreePanelState::NoBoards;
+        };
+        let board = state
+            .loaded
+            .workspace
+            .boards
+            .iter()
+            .find(|(path, _)| path == board_path)
+            .map(|(_, board)| board);
+        match board {
+            Some(board) if board.frames.is_empty() => panels::TreePanelState::EmptyBoard,
+            Some(_) => panels::TreePanelState::Ready,
+            // Unreachable in practice (validation loads every listed
+            // board); treated as no boards rather than panicking.
+            None => panels::TreePanelState::NoBoards,
+        }
+    }
+
+    /// Wave D': rebuild the component tree for the active project and
+    /// board when either changed. Called from every path that changes the
+    /// active project or board (open, select, close, board switch); the
+    /// synced key makes repeated calls no-ops. Restores the board's stored
+    /// expansion and selection after the rebuild.
+    fn sync_tree(&mut self, cx: &mut App) {
+        let key = self.active_project.as_ref().and_then(|dir| {
+            let state = self.projects.get(dir)?;
+            let board_path = state.tabs.active_path()?.to_string();
+            Some((dir.clone(), board_path, state.generation))
+        });
+        if key == self.tree_synced {
+            return;
+        }
+        self.tree_synced = key.clone();
+        let rows = key.as_ref().and_then(|(dir, board_path, _)| {
+            let state = self.projects.get(dir)?;
+            let (_, board) = state
+                .loaded
+                .workspace
+                .boards
+                .iter()
+                .find(|(path, _)| path == board_path)?;
+            Some(tree_model::board_tree(&state.loaded.workspace, board))
+        });
+        let Some(rows) = rows else {
+            // No active board (home screen, project without boards, or an
+            // unresolvable board path): clear the tree.
+            self.tree_rows = std::rc::Rc::new(std::collections::HashMap::new());
+            self.tree_state
+                .update(cx, |state, cx| state.set_items(Vec::new(), cx));
+            return;
+        };
+        let (dir, board_path, _) = key.expect("rows imply a key");
+        // Per-board tree state: on first show, the top-level placement
+        // rows start expanded so the frame roots are visible immediately.
+        {
+            let project = self.projects.get_mut(&dir).expect("active project");
+            project
+                .tree
+                .entry(board_path.clone())
+                .or_insert_with(|| BoardTreeState {
+                    expanded: rows
+                        .iter()
+                        .filter(|row| row.depth == 0 && !row.children.is_empty())
+                        .map(|row| row.item_id.clone())
+                        .collect(),
+                    selection: None,
+                });
+        }
+        let (expanded, selection) = {
+            let project = &self.projects[&dir];
+            let board_tree = &project.tree[&board_path];
+            (board_tree.expanded.clone(), board_tree.selection.clone())
+        };
+        let items: Vec<TreeItem> = rows.iter().map(|row| tree_item(row, &expanded)).collect();
+        self.tree_rows = std::rc::Rc::new(tree_model::row_info_map(&rows));
+        self.tree_state.update(cx, |state, cx| {
+            state.set_items(items, cx);
+            if let Some(selection) = selection {
+                // set_selected_item reads only the item id: it selects the
+                // row and expands any collapsed ancestors, so the stored
+                // selection is visible again after the rebuild.
+                let probe = TreeItem::new(selection.item_id(), "");
+                state.set_selected_item(Some(&probe), cx);
+            }
+        });
+    }
+
+    /// Wave D': record user-visible expansion changes in the active
+    /// board's tree state, so switching boards and back restores them.
+    /// Tree events arrive at the effect flush, when the active board is
+    /// already the one the event belongs to.
+    fn on_tree_event(&mut self, event: &TreeEvent, _cx: &mut Context<Self>) {
+        let Some(state) = self.active_project_state_mut() else {
+            return;
+        };
+        let Some(board_path) = state.tabs.active_path().map(str::to_string) else {
+            return;
+        };
+        let tree = state.tree.entry(board_path).or_default();
+        match event {
+            TreeEvent::Expanded(id) => {
+                tree.expanded.insert(id.to_string());
+            }
+            TreeEvent::Collapsed(id) => {
+                tree.expanded.remove(id.as_str());
+            }
+        }
+    }
+
+    /// Wave D': mirror the gpui-kit tree's internal selection into the
+    /// active board's tree state. The tree owns the visual selection; this
+    /// keeps the domain [`tree_model::SelectionId`] authoritative for the
+    /// wave-E' inspector. Runs on every tree notify; the comparison makes
+    /// no-change notifications no-ops, so sync-driven restores do not
+    /// loop.
+    fn on_tree_selection_changed(&mut self, cx: &mut Context<Self>) {
+        let selected = self
+            .tree_state
+            .read(cx)
+            .selected_item()
+            .map(|item| item.id.to_string());
+        let Some(item_id) = selected else {
+            // No selection (cleared tree): nothing to store.
+            return;
+        };
+        let Some(selection) = self
+            .tree_rows
+            .get(&item_id)
+            .map(|info| info.selection.clone())
+        else {
+            return;
+        };
+        let Some(state) = self.active_project_state_mut() else {
+            return;
+        };
+        let Some(board_path) = state.tabs.active_path().map(str::to_string) else {
+            return;
+        };
+        let tree = state.tree.entry(board_path).or_default();
+        if tree.selection.as_ref() != Some(&selection) {
+            tree.selection = Some(selection);
+        }
     }
 
     /// The active board's canvas: placements as positioned rectangles
@@ -2667,10 +2893,11 @@ mod tests {
     #[cfg(all(test, feature = "driver"))]
     mod production_tests {
         use super::*;
+        use crate::canvas::tree_model::SelectionId;
         use gpui_kit::test::TestWindowExt as _;
         use gpui_kit::{
-            AppContext as _, Bounds, InputEvent as _, KeyDownEvent, KeyUpEvent, Keystroke,
-            TestAppContext, WindowBounds, WindowOptions, point, px, size,
+            Bounds, InputEvent as _, KeyDownEvent, KeyUpEvent, Keystroke, TestAppContext,
+            WindowBounds, WindowOptions, point, px, size,
         };
         use std::path::{Path, PathBuf};
 
@@ -2744,6 +2971,227 @@ mod tests {
                     view.read(cx).boards_model(),
                     None,
                     "home screen has no boards model"
+                );
+            })
+            .unwrap();
+        }
+
+        /// Wave D' helper: a minimal valid project whose only board has no
+        /// placements (the EmptyBoard tree panel state).
+        fn write_empty_board_project(dir: &Path) {
+            write(
+                dir,
+                "project.json",
+                r##"{
+  "Project": {
+    "schema_version": "1.0.0",
+    "meta": {
+      "id": "empty-board-project",
+      "name": "Empty Board",
+      "author": "test",
+      "created": "2026-12-19",
+      "updated": "2026-12-19"
+    },
+    "defaults": { "theme": "brand", "mode": "light" },
+    "boards": ["empty.board.json"],
+    "frames": [],
+    "themes": ["brand.theme.json"]
+  }
+}"##,
+            );
+            write(
+                dir,
+                "brand.theme.json",
+                r##"{ "Theme": { "name": "brand", "mode": "light",
+  "groups": { "color": { "$type": "color", "tokens": {
+    "surface": { "$value": "#ffffff" },
+    "canvas": { "$value": "#f0f0f2" },
+    "on-surface": { "$value": "#1a1a1a" }
+  } } } } }"##,
+            );
+            write(
+                dir,
+                "empty.board.json",
+                r##"{
+  "Board": {
+    "meta": { "id": "empty", "title": "Empty" },
+    "parent": { "project": "empty-board-project" },
+    "layout": "absolute",
+    "frames": []
+  }
+}"##,
+            );
+        }
+
+        /// Wave D': the Tree panel state tracks the active project and
+        /// board — Ready with a synced tree on open, NoProject with a
+        /// cleared tree on the home screen, EmptyBoard for a board
+        /// without placements.
+        #[gpui_kit::test]
+        async fn tree_panel_state_tracks_active_state(cx: &mut TestAppContext) {
+            let (window_handle, view) = open_hello_project(cx).await;
+            cx.update_window(window_handle, |_any_view, window, cx| {
+                window.render_frame(cx);
+                assert_eq!(
+                    view.read(cx).tree_panel_state(),
+                    panels::TreePanelState::Ready
+                );
+                {
+                    let v = view.read(cx);
+                    let state = v.tree_state.read(cx);
+                    assert!(state.entry(0).is_some(), "tree has rows on open");
+                    assert_eq!(
+                        state
+                            .entry(0)
+                            .map(|entry| entry.item().label.to_string())
+                            .as_deref(),
+                        Some("hello-mobile"),
+                        "first row is the first placement"
+                    );
+                }
+                view.update(cx, |v, cx| v.select_home(cx));
+                assert_eq!(
+                    view.read(cx).tree_panel_state(),
+                    panels::TreePanelState::NoProject
+                );
+                assert!(
+                    view.read(cx).tree_state.read(cx).entry(0).is_none(),
+                    "tree is cleared on the home screen"
+                );
+            })
+            .unwrap();
+
+            let dir = temp_dir("empty-board");
+            write_empty_board_project(&dir);
+            let (window_handle, view) = open_project_dir(cx, dir).await;
+            cx.update_window(window_handle, |_any_view, window, cx| {
+                window.render_frame(cx);
+                assert_eq!(
+                    view.read(cx).tree_panel_state(),
+                    panels::TreePanelState::EmptyBoard
+                );
+            })
+            .unwrap();
+        }
+
+        /// Wave D': selecting a tree row stores the domain SelectionId in
+        /// the active board's project state (via the observe subscription,
+        /// which runs at the effect flush), expanding collapsed ancestors
+        /// on demand; switching boards preserves each board's selection and
+        /// expansion, and switching back restores both in the rebuilt tree.
+        #[gpui_kit::test]
+        async fn tree_selection_and_expansion_are_per_board(cx: &mut TestAppContext) {
+            let (window_handle, view) = open_hello_project(cx).await;
+            let hello_text = SelectionId::Node {
+                placement: "hello-mobile".into(),
+                node: "hello-text".into(),
+            };
+            let hello_text_id = hello_text.item_id();
+            // Select the deep hello-text row: set_selected_item expands its
+            // collapsed ancestors, exactly like the restore path.
+            cx.update_window(window_handle, |_any_view, window, cx| {
+                window.render_frame(cx);
+                let tree = view.read(cx).tree_state.clone();
+                tree.update(cx, |state, cx| {
+                    let probe = TreeItem::new(hello_text_id.clone(), "");
+                    state.set_selected_item(Some(&probe), cx);
+                });
+            })
+            .unwrap();
+            // Effect flush ran at the end of the update: the observe and
+            // event subscriptions mirrored selection and expansion into
+            // the project state.
+            cx.update_window(window_handle, |_any_view, window, cx| {
+                window.render_frame(cx);
+                let v = view.read(cx);
+                let project = v.active_project_state().expect("active project");
+                let board_path = project
+                    .tabs
+                    .active_path()
+                    .expect("active board")
+                    .to_string();
+                let tree = project.tree.get(&board_path).expect("board tree state");
+                assert_eq!(tree.selection, Some(hello_text.clone()));
+                for id in [
+                    SelectionId::Placement("hello-mobile".into()).item_id(),
+                    SelectionId::Node {
+                        placement: "hello-mobile".into(),
+                        node: "root".into(),
+                    }
+                    .item_id(),
+                    SelectionId::Node {
+                        placement: "hello-mobile".into(),
+                        node: "content".into(),
+                    }
+                    .item_id(),
+                ] {
+                    assert!(tree.expanded.contains(&id), "expanded contains {id}");
+                }
+            })
+            .unwrap();
+            // Switch to the List board: its tree syncs with no selection;
+            // the Hello board's stored state is untouched.
+            cx.update_window(window_handle, |_any_view, window, cx| {
+                window.render_frame(cx);
+                view.update(cx, |v, cx| v.select_board(1, cx));
+            })
+            .unwrap();
+            cx.update_window(window_handle, |_any_view, window, cx| {
+                window.render_frame(cx);
+                let v = view.read(cx);
+                let project = v.active_project_state().expect("active project");
+                assert_eq!(project.tabs.active(), 1);
+                assert_eq!(
+                    project
+                        .tree
+                        .get("hello.board.json")
+                        .and_then(|t| t.selection.clone()),
+                    Some(hello_text.clone()),
+                    "first board's selection is preserved"
+                );
+                assert_eq!(
+                    project
+                        .tree
+                        .get("list.board.json")
+                        .and_then(|t| t.selection.clone()),
+                    None,
+                    "second board has no selection"
+                );
+                let state = v.tree_state.read(cx);
+                assert_eq!(
+                    state
+                        .entry(0)
+                        .map(|entry| entry.item().label.to_string())
+                        .as_deref(),
+                    Some("list-mobile"),
+                    "the visible tree now shows the List board"
+                );
+            })
+            .unwrap();
+            // Switch back: the stored selection and expansion are restored
+            // in the rebuilt tree.
+            cx.update_window(window_handle, |_any_view, window, cx| {
+                window.render_frame(cx);
+                view.update(cx, |v, cx| v.select_board(0, cx));
+            })
+            .unwrap();
+            cx.update_window(window_handle, |_any_view, window, cx| {
+                window.render_frame(cx);
+                let v = view.read(cx);
+                let state = v.tree_state.read(cx);
+                assert_eq!(
+                    state
+                        .selected_item()
+                        .map(|item| item.id.to_string())
+                        .as_deref(),
+                    Some(hello_text_id.as_str()),
+                    "selection is restored on switch back"
+                );
+                assert!(
+                    state
+                        .index_of(&gpui_kit::SharedString::from(hello_text_id.as_str()))
+                        .is_some(),
+                    "the restored row is visible (ancestors rebuilt expanded)"
                 );
             })
             .unwrap();
