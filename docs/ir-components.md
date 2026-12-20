@@ -31,8 +31,8 @@ a node whose `type` is the component name — the subtree is never repeated.
   map — validation errors otherwise ([ir-data-events.md](ir-data-events.md) §2).
 - Instance props outside the schema → load error.
 - **Def metadata**: `title`, `description`, `usage` (generic, agent-authored)
-  and official `variations` — a map `id → preset ( title, description,
-  props )` — live on the component: they travel with it (template sharing) and the
+  and official `variations` — a map `id → preset ( title?, description?,
+  props? )` — live on the component: they travel with it (template sharing) and the
   design system page inherits them; per-project overrides live on the design
   system entry ([ir-project.md](ir-project.md) §7). Variation props are
   validated against `props_schema` at load — an out-of-schema prop is a load

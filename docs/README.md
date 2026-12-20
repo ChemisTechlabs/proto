@@ -8,8 +8,9 @@ IR reference (tasks #1, #2):
 1. [Proto IR — overview and core model](ir.md) — JSON format + combined JSON Schema (`schemas/ir.schema.json`), IR vs
    Rhai split, project > board > frame model, node envelope and field tables.
    Validated examples live in [../examples/](../examples/):
-   [hello_tabs_proto/](../examples/hello_tabs_proto/) and
-   [component_catalog_proto/](../examples/component_catalog_proto/) (flatten IR
+   [hello_tabs_proto/](../examples/hello_tabs_proto/),
+   [component_catalog_proto/](../examples/component_catalog_proto/) and
+   [layout_gallery_proto/](../examples/layout_gallery_proto/) (flatten IR
    workspaces), plus the pure HTML/CSS sketches
    [hello_tabs_html/](../examples/hello_tabs_html/) and
    [component_catalog_html/](../examples/component_catalog_html/).

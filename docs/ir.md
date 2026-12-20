@@ -112,9 +112,19 @@ all under `../examples/`:
 - `component_catalog_proto/` — flatten-mode IR workspace mapping the HTML
   component catalog into one frame document (classes, frame-local components,
   inline data, repeats) plus a theme covering every token ref it uses:
+  - [component_catalog_proto/project.json](../examples/component_catalog_proto/project.json) — entry point
+  - [component_catalog_proto/catalog.board.json](../examples/component_catalog_proto/catalog.board.json) — board document
   - [component_catalog_proto/catalog.frame.json](../examples/component_catalog_proto/catalog.frame.json) — the frame (the IR)
   - [component_catalog_proto/catalog.theme.json](../examples/component_catalog_proto/catalog.theme.json) — typed `Theme` document
   - [component_catalog_proto/README.md](../examples/component_catalog_proto/README.md) — structure notes + HTML-to-IR mapping table
+- `layout_gallery_proto/` — flatten-mode IR workspace exercising the canvas
+  renderer's structural layer (wrap, grid, stack, scroll, scrollbar, gradient,
+  margin, style cases) in one frame:
+  - [layout_gallery_proto/project.json](../examples/layout_gallery_proto/project.json) — entry point
+  - [layout_gallery_proto/gallery.board.json](../examples/layout_gallery_proto/gallery.board.json) — board document
+  - [layout_gallery_proto/gallery.frame.json](../examples/layout_gallery_proto/gallery.frame.json) — the frame (the IR)
+  - [layout_gallery_proto/gallery.theme.json](../examples/layout_gallery_proto/gallery.theme.json) — typed `Theme` document
+  - [layout_gallery_proto/README.md](../examples/layout_gallery_proto/README.md) — structure notes + coverage table
 - `hello_tabs_html/` — the pure HTML/CSS sketch
   ([index.html](../examples/hello_tabs_html/index.html)) the `hello_tabs_proto` workspace maps from
 - `component_catalog_html/` — the legacy pure HTML/CSS reference page
@@ -187,7 +197,7 @@ placement params, never a copy.
 | `classes`        | no       | map name → `( style, states? )`                                              | named paint bundles (see [ir-styles.md](ir-styles.md))                                                                                                                                                                                                                                                       |
 | `components`     | no       | map name → Component                                                         | page-local registry (see [ir-components.md](ir-components.md))                                                                                                                                                                                                                                               |
 | `states`         | no       | map name → preset                                                            | named frame states (see [ir-lifecycle.md](ir-lifecycle.md)) — not node states                                                                                                                                                                                                                                |
-| `breakpoints`    | no       | list of `( max, overrides )`                                                 | width ranges with id-keyed patches (see [ir-lifecycle.md](ir-lifecycle.md))                                                                                                                                                                                                                                  |
+| `breakpoints`    | no       | list of `( max, overrides? )`                                                | width ranges with id-keyed patches (see [ir-lifecycle.md](ir-lifecycle.md))                                                                                                                                                                                                                                  |
 | `root`           | yes      | node                                                                         | top node; conventionally `type: "page"` (a container)                                                                                                                                                                                                                                                        |
 
 ### Board document and placements

@@ -114,7 +114,9 @@ ref or 1–4, `gap`/`row_gap`/`col_gap` one ref; `width`/`height` a token ref or
 The documented per-prop defaults are encoded in code as `<field>_or_default()`
 accessors generated on each props struct by the `props_struct!` macro
 (`src/primitives.rs`) — the single source for the renderer and exporters; an
-accessor returns `None` when the prop holds an unresolved hole or ref.
+accessor returns `None` when the prop holds an unresolved hole or ref. Plain
+`bool` props (`disabled`, `readonly`) default to `false` by serde absence —
+they carry no accessor.
 
 Inside a component body, the holes are exactly `@props.x` / `@events.x`; any
 other `@`-ref in prop position is a runtime ref (repeat-alias/state/data)
@@ -168,6 +170,7 @@ Flutter `Stack` by index; SwiftUI by order). No `z_index`.
 | ---------- | ------------------- | ------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `src`      | yes                 | asset id                                         | project asset registry — storage envelope defined (`database/schema/asset.surql`), registry code not yet implemented (see [ir-data-events.md](ir-data-events.md) §4); bitmap or SVG |
 | `fit`      | no (default `fill`) | `fill \| cover \| contain \| none \| scale-down` | object-fit                                                                                                                                                                          |
+| `crop`     | no                  | `( x, y, width, height )`                        | local import cropping rectangle (px)                                                                                                                                                |
 | `position` | no                  | point                                            | local import focal point                                                                                                                                                            |
 
 ### `overlay` — box, escapes the flow

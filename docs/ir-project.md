@@ -342,16 +342,16 @@ variations live on the
 The preview layout is **per component entry** — there is no single global
 layout: button variations in a column with spacing, chips in a grid/row.
 
-| top-level field  | type                         | description                                                                                                                  |
-| ---------------- | ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
-| `schema_version` | semver                       |                                                                                                                              |
-| `meta`           | `( id, title, description )` | document title + description                                                                                                 |
-| `parent`         | `( project: ... )`           |                                                                                                                              |
-| `theme`          | theme name                   | the project's single theme; previews offer its modes                                                                         |
-| `palette`        | `( theme, groups )`          | palette section: swatches rendered from the theme's token groups (e.g. `["color"]`)                                          |
-| `typography`     | `( theme, groups )`          | fonts/typography section from groups `["type", "font"]`                                                                      |
-| `assets`         | list of asset ids            | logos/icons shown in the DS — **planned**: no asset registry implemented yet (§3, [ir-data-events.md](ir-data-events.md) §4) |
-| `components`     | list of entries              | see below                                                                                                                    |
+| top-level field  | type                           | description                                                                                                                  |
+| ---------------- | ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------- |
+| `schema_version` | semver                         |                                                                                                                              |
+| `meta`           | `( id, title?, description? )` | document title + description                                                                                                 |
+| `parent`         | `( project: ... )`             |                                                                                                                              |
+| `theme`          | theme name                     | the project's single theme; previews offer its modes                                                                         |
+| `palette`        | `( theme, groups )`            | palette section: swatches rendered from the theme's token groups (e.g. `["color"]`)                                          |
+| `typography`     | `( theme, groups )`            | fonts/typography section from groups `["type", "font"]`                                                                      |
+| `assets`         | list of asset ids              | logos/icons shown in the DS — **planned**: no asset registry implemented yet (§3, [ir-data-events.md](ir-data-events.md) §4) |
+| `components`     | list of entries                | see below                                                                                                                    |
 
 Component entry:
 
@@ -362,7 +362,7 @@ Component entry:
 | `description` | no       | per-project usage override — defaults to the def's generic `description`                                                                                                                       |
 | `listed`      | no       | per-project visibility override for this entry's listing — defaults to the component's `listed` (visibility only; resolution unaffected)                                                       |
 | `preview`     | no       | preview config (below)                                                                                                                                                                         |
-| `variations`  | no       | map `id → ( props, title?, description? )` — extra per-project demos on top of the component's official variations                                                                             |
+| `variations`  | no       | map `id → ( props?, title?, description? )` — extra per-project demos on top of the component's official variations                                                                            |
 
 Preview config:
 
