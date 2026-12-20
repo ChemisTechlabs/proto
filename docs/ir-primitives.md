@@ -23,32 +23,31 @@ native `button` (fighting `appearance: none`).
 
 Consequences: any node that needs `on_press` is a `button` (no "clickable
 container" outside the primitive). Escape hatches both directions: a primitive
-never restricts customization, and a hand-composed control is possible under
-the implemented rule — the structural primitives (`page`, `container`,
-`text`, `image`) accept event keys ONLY when the node sets an explicit
-non-empty `a11y.role`; without it they are validation errors
-(`check_event_contract` in `src/validate.rs`). Interactive primitives keep
-their per-type contract tables; the hatch never widens them.
+never restricts customization, and a hand-composed control is possible under the
+implemented rule — the structural primitives (`page`, `container`, `text`,
+`image`) accept event keys ONLY when the node sets an explicit non-empty
+`a11y.role`; without it they are validation errors (`check_event_contract` in
+`src/validate.rs`). Interactive primitives keep their per-type contract tables;
+the hatch never widens them.
 
 **Litmus test for the interactive layer:** behavior the live canvas cannot fake
 from containers/text/images/styles/Rhai — or whose loss would degrade exported
 code and screen-reader semantics. Engine-level = primitive: text entry (IME,
-cursor, selection, clipboard, mobile keyboard → `text_input`), drag
-quantization (`slider`), value-list selection (`select`), toggles
-(`checkbox`/`switch`), group exclusivity (`radio`), press (`button`).
-Composition-level complexity is **not** primitive: a date picker is
-`text_input` + `overlay` + a `grid` of containers + Rhai for month navigation —
-a `Component` (see [ir-components.md](ir-components.md)), with every part
-individually styleable. The same goes for autocomplete, steppers, time/color
-pickers.
+cursor, selection, clipboard, mobile keyboard → `text_input`), drag quantization
+(`slider`), value-list selection (`select`), toggles (`checkbox`/`switch`),
+group exclusivity (`radio`), press (`button`). Composition-level complexity is
+**not** primitive: a date picker is `text_input` + `overlay` + a `grid` of
+containers + Rhai for month navigation — a `Component` (see
+[ir-components.md](ir-components.md)), with every part individually styleable.
+The same goes for autocomplete, steppers, time/color pickers.
 
-**Naming:** the file format uses snake_case strings (`type: "text_input"`);
-the Rust enum variants are PascalCase (`NodeType::TextInput`), mapped manually
-(`as_str`/`try_from` in `src/node.rs` — not a serde rename).
-IR is data (snake_case, like every other enum value in the document:
-`layout: "column"`, `scroll: "none"`); the Rust API is code (PascalCase). Def
-names are user-defined snake_case (`radio_option`) — the string `type` field is
-what makes dynamic registry resolution possible.
+**Naming:** the file format uses snake_case strings (`type: "text_input"`); the
+Rust enum variants are PascalCase (`NodeType::TextInput`), mapped manually
+(`as_str`/`try_from` in `src/node.rs` — not a serde rename). IR is data
+(snake_case, like every other enum value in the document: `layout: "column"`,
+`scroll: "none"`); the Rust API is code (PascalCase). Def names are user-defined
+snake_case (`radio_option`) — the string `type` field is what makes dynamic
+registry resolution possible.
 
 **Canvas/target mapping:**
 
@@ -82,11 +81,11 @@ New primitives are added by bumping `schema_version` (major), never ad hoc.
 
 In a document, a primitive node's `props` is the **tagged** prop struct of its
 type — `"props": {"button": {"label": "Save", "variant": "primary"}}` — where
-every prop of the table below is an optional property (the required column
-marks the exceptions, enforced at parse). Each per-primitive struct is its own
-`$defs` entry in the combined schema (`schemas/ir.schema.json`). A component
-instance instead keeps a plain props map validated against the component's
-`props_schema` ([ir-components.md](ir-components.md)).
+every prop of the table below is an optional property (the required column marks
+the exceptions, enforced at parse). Each per-primitive struct is its own `$defs`
+entry in the combined schema (`schemas/ir.schema.json`). A component instance
+instead keeps a plain props map validated against the component's `props_schema`
+([ir-components.md](ir-components.md)).
 
 Two prop sets cut across the per-primitive tables below, and apply to every
 primitive of the stated layer:
@@ -97,9 +96,8 @@ primitive of the stated layer:
   holds no geometry ([ir-styles.md](ir-styles.md) §1).
 - **layout / scroll / spacing** — `layout`, `scroll`, `gap`, `padding`,
   `margin`, `align`, `justify`, `columns`, `row_gap`, `col_gap`, `position`,
-  `wrap` stay
-  **box-only** (`container`, `overlay`, `button`, `checkbox`, `radio`, `switch`,
-  and `page` as the `container` alias).
+  `wrap` stay **box-only** (`container`, `overlay`, `button`, `checkbox`,
+  `radio`, `switch`, and `page` as the `container` alias).
 - **initial control state** — `disabled` on the 7 interactive primitives and
   `readonly` on `text_input` declare how the control starts; the interaction
   state layers (`disabled`, `invalid`) stay the styling channel
@@ -115,8 +113,8 @@ The documented per-prop defaults are encoded in code as `<field>_or_default()`
 accessors generated on each props struct by the `props_struct!` macro
 (`src/primitives.rs`) — the single source for the renderer and exporters; an
 accessor returns `None` when the prop holds an unresolved hole or ref. Plain
-`bool` props (`disabled`, `readonly`) default to `false` by serde absence —
-they carry no accessor.
+`bool` props (`disabled`, `readonly`) default to `false` by serde absence — they
+carry no accessor.
 
 Inside a component body, the holes are exactly `@props.x` / `@events.x`; any
 other `@`-ref in prop position is a runtime ref (repeat-alias/state/data)
@@ -125,9 +123,10 @@ resolved per the scoping rules in [ir-data-events.md](ir-data-events.md) §1
 
 ### `container` — box, structural
 
-One rectangle on the canvas. Layout and scroll are **props, never wrapper nodes**
-(Flutter's `SingleChildScrollView`/`Padding`/`Expanded`/`Align`/`DecoratedBox`
-become props; exporters re-inject wrappers at codegen). Details:
+One rectangle on the canvas. Layout and scroll are **props, never wrapper
+nodes** (Flutter's
+`SingleChildScrollView`/`Padding`/`Expanded`/`Align`/`DecoratedBox` become
+props; exporters re-inject wrappers at codegen). Details:
 [ir-styles.md](ir-styles.md).
 
 | prop                   | required                                            | type / valid values                                                                                                                                                     | description                                                                                                   |
@@ -175,14 +174,15 @@ Flutter `Stack` by index; SwiftUI by order). No `z_index`.
 
 ### `overlay` — box, escapes the flow
 
-Root-level layer painted last, with focus/dismissal semantics — the IR's
-answer to window-level overlays (`window.open_dialog` etc.). **Stack vs overlay:**
+Root-level layer painted last, with focus/dismissal semantics — the IR's answer
+to window-level overlays (`window.open_dialog` etc.). **Stack vs overlay:**
 `stack` = in-flow layering inside a rectangle (tooltips over icons, scrims over
 images — use stack). `overlay` is needed when the node must escape the tree:
-window-relative placement, paint above all subtrees, focus trap + Esc/click-outside
-dismiss, modal input blocking, and native modal export (`.sheet()`, `showDialog`,
-top-layer `<dialog>`). No toolkit composes modals from stack — all use a window
-layer (Flutter literally calls it `Overlay`; web: top layer).
+window-relative placement, paint above all subtrees, focus trap +
+Esc/click-outside dismiss, modal input blocking, and native modal export
+(`.sheet()`, `showDialog`, top-layer `<dialog>`). No toolkit composes modals
+from stack — all use a window layer (Flutter literally calls it `Overlay`; web:
+top layer).
 
 | prop          | required            | type           | description                                  |
 | ------------- | ------------------- | -------------- | -------------------------------------------- |
@@ -217,7 +217,8 @@ layer (Flutter literally calls it `Overlay`; web: top layer).
 ### `text_input` — leaf + text-engine contract
 
 The strongest primitive case: typing cannot be composed from containers (IME,
-cursor, selection, clipboard, mobile keyboard). Canvas embeds a real text element.
+cursor, selection, clipboard, mobile keyboard). Canvas embeds a real text
+element.
 
 | prop          | required             | type / valid values                             | description                                                                                               |
 | ------------- | -------------------- | ----------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
@@ -274,9 +275,9 @@ nested `repeat` inside a template; refs only to the option scope or to global
 data; node ids inside the template get an automatic per-item suffix. Without
 `template`, the default row is a single `text` with the label. Validation at
 load is best-effort (`check_select_option_types` in `src/validate.rs`): inline
-option items are checked against the bound declared state var's kind; the
-check skips silently when the state var is undeclared/unknown or the options
-are in mapped/ref form (runtime refs, not statically checkable).
+option items are checked against the bound declared state var's kind; the check
+skips silently when the state var is undeclared/unknown or the options are in
+mapped/ref form (runtime refs, not statically checkable).
 
 ### `checkbox` / `switch` — box + toggle contract
 
@@ -292,9 +293,9 @@ are in mapped/ref form (runtime refs, not statically checkable).
 ### `radio` — box + group-exclusivity contract
 
 Same semantics as HTML `name` + `value`: all radios of a group that declare a
-two-way `value` binding must bind the **same state path** (enforced);
-selecting writes the radio's own `value` into it; the runtime
-unchecks the others; `checked` is derived per node (`bound == own value`).
+two-way `value` binding must bind the **same state path** (enforced); selecting
+writes the radio's own `value` into it; the runtime unchecks the others;
+`checked` is derived per node (`bound == own value`).
 
 | prop       | required             | type                                                            | description                               |
 | ---------- | -------------------- | --------------------------------------------------------------- | ----------------------------------------- |
@@ -306,7 +307,8 @@ unchecks the others; `checked` is derived per node (`bound == own value`).
 | states     | —                    | `hover`, `pressed`, `focus`, `disabled`, `checked`, `unchecked` |                                           |
 | a11y       | label required       | role `radio`; enclosing container gets `radiogroup`             |                                           |
 
-Full component + usage example: [ir-components.md](ir-components.md) (inline snippets).
+Full component + usage example: [ir-components.md](ir-components.md) (inline
+snippets).
 
 ### `slider` — leaf + drag-quantization contract
 

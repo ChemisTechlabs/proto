@@ -4,17 +4,17 @@ The pure HTML/CSS component catalog of
 [../component_catalog_html/index.html](../component_catalog_html/index.html)
 mapped into the proto IR, in the **flatten project layout**: one file per
 structure, all sitting at the same level as `project.json`. Same page, same
-sections, same fictional data — expressed with the closed primitive
-vocabulary, classes, frame-local components, `repeat` over inline data, and
-token refs instead of CSS.
+sections, same fictional data — expressed with the closed primitive vocabulary,
+classes, frame-local components, `repeat` over inline data, and token refs
+instead of CSS.
 
 `catalog.frame.json` is a **content-preserving conversion** of the previous
 single-file catalog fixture (`catalog.json`, root tag `{"Frame": ...}` with an
 inline `schema_version`): the envelope's `schema_version` was removed (the IR
-dialect version is centralized in `project.json`) and a `$schema` hint was
-added as the first key of the file, next to the root tag; every other byte of
-content — id, title, theme, viewport, data, state, 70 classes, 7 frame-local
-components, and the root tree — is unchanged.
+dialect version is centralized in `project.json`) and a `$schema` hint was added
+as the first key of the file, next to the root tag; every other byte of content
+— id, title, theme, viewport, data, state, 70 classes, 7 frame-local components,
+and the root tree — is unchanged.
 
 ## Files
 
@@ -29,25 +29,25 @@ components, and the root tree — is unchanged.
 ## Conventions
 
 **Naming.** `<name>.<kind>.json` — `catalog.board.json`, `catalog.frame.json`,
-`catalog.theme.json` — plus the fixed entry point `project.json`. In the
-flatten layout every file sits at the **same level** as `project.json`; the
-classic subdirectory layout (`boards/main.json`, `themes/brand.json`) loads
-equally. An override mode would be `<name>.<mode>.theme.json`.
+`catalog.theme.json` — plus the fixed entry point `project.json`. In the flatten
+layout every file sits at the **same level** as `project.json`; the classic
+subdirectory layout (`boards/main.json`, `themes/brand.json`) loads equally. An
+override mode would be `<name>.<mode>.theme.json`.
 
 **Root kind tags.** Every document is externally tagged: `{"Project": {...}}`,
 `{"Board": {...}}`, `{"Frame": {...}}`, `{"Theme": {...}}`. The tag alone
-resolves the document kind — the file name carries no kind information for
-the loader.
+resolves the document kind — the file name carries no kind information for the
+loader.
 
 **Version.** `schema_version` ("1.0.0") lives **only** in `project.json`.
 Structure files (Board/Frame/Theme) carry no `schema_version`; absent means
 "inherits the project's".
 
-**`$schema` hint.** Every file carries `"$schema": "../../schemas/ir.schema.json"`
-as the first key of the file, next to the root kind tag (not inside it). It is
-an editor/AI validation hint, not the version carrier, and it points at the
-committed combined JSON Schema, which declares it as an allowed property on
-every root branch. Two layers of checking:
+**`$schema` hint.** Every file carries
+`"$schema": "../../schemas/ir.schema.json"` as the first key of the file, next
+to the root kind tag (not inside it). It is an editor/AI validation hint, not
+the version carrier, and it points at the committed combined JSON Schema, which
+declares it as an allowed property on every root branch. Two layers of checking:
 
 - **Structural** — any JSON Schema validator against `schemas/ir.schema.json`
   (generated from the Rust structs; editors pick it up via `$schema`).
@@ -63,8 +63,8 @@ every root branch. Two layers of checking:
   (`"catalog.board.json"`); boards load exclusively from that list.
 - A board placement's `frame` field holds a **relative path**
   (`"catalog.frame.json"`) — placements reference frames, never copy them.
-- A frame's `theme` is `{"name": "brand", "mode": "light"}` — **by name**,
-  not path. It selects exactly one loaded `Theme` document indexed by
+- A frame's `theme` is `{"name": "brand", "mode": "light"}` — **by name**, not
+  path. It selects exactly one loaded `Theme` document indexed by
   `(name, mode)`; an unknown pair is an error, never a silent fallback.
 - A board's `parent` is `{"project": "component-catalog"}` and must match
   `project.json`'s `meta.id` exactly (cross-document check).
@@ -72,17 +72,17 @@ every root branch. Two layers of checking:
   `$color.primary`, `$space.4`) and **`@` refs** (`@data.members` inline data,
   `@ui.tab` state paths, `@props.x` component holes, repeat aliases like
   `@g.links`). Token refs resolve through the frame's theme
-  (`ThemeSet::resolve_token`); every `$...` ref in every file of this
-  directory must resolve — the test suite checks this with the themes loaded.
+  (`ThemeSet::resolve_token`); every `$...` ref in every file of this directory
+  must resolve — the test suite checks this with the themes loaded.
 
 **Theme.** `catalog.theme.json` is the base mode document of theme `brand`
 (`extends` absent). Its groups cover all 64 distinct refs used by the frame:
 `$color.*` (28, palette from the CSS custom properties of
 `../component_catalog_html/styles.css`), `$border.*` (10, border composites),
 `$gradient.*` (1), `$radius.*` (4), `$shadow.*` (1), `$space.*` (5, spacing
-props must reference this group), `$text.*` (6, text `size` prop), and
-`$type.*` (9, typography composites). Group and token names are
-`[A-Za-z0-9_-]+`; `$type` values stay within the documented DTCG set.
+props must reference this group), `$text.*` (6, text `size` prop), and `$type.*`
+(9, typography composites). Group and token names are `[A-Za-z0-9_-]+`; `$type`
+values stay within the documented DTCG set.
 
 ## Mapping table (HTML/CSS → IR)
 
@@ -121,9 +121,8 @@ props must reference this group), `$text.*` (6, text `size` prop), and
 
 ## Efficiency summary
 
-The HTML page repeats the same markup for every nav item, list item, table
-row, badge, alert and avatar. In the IR each of those is **data**
-(`data.value`, 18 collections) rendered by **one node with `repeat`**, and
-each repeated _pattern_ is a **component** whose subtree is written once
-(7 frame-local components). Node count in the IR is proportional to
-structure, not to data rows.
+The HTML page repeats the same markup for every nav item, list item, table row,
+badge, alert and avatar. In the IR each of those is **data** (`data.value`, 18
+collections) rendered by **one node with `repeat`**, and each repeated _pattern_
+is a **component** whose subtree is written once (7 frame-local components).
+Node count in the IR is proportional to structure, not to data rows.

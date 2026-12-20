@@ -1,6 +1,7 @@
 # IR styles, layout and tokens
 
-Back to [ir.md](ir.md). Primitives and their props: [ir-primitives.md](ir-primitives.md).
+Back to [ir.md](ir.md). Primitives and their props:
+[ir-primitives.md](ir-primitives.md).
 
 ## 1. Layout, sizing, scroll
 
@@ -23,21 +24,21 @@ Layout kinds and their target mapping (the set covers SwiftUI, Flutter, GPUI):
   geometry. Layout (`layout`, grid) and spacing (`gap`, `padding`, `margin`,
   `align`, `justify`) stay box-only.
 - Flutter wrapper → IR prop: `SingleChildScrollView` → `scroll`, `Padding`
-  inside the box → `padding`, `Padding` wrapped around a single child for
-  outer space → child `margin`, `Expanded`/`Flexible` → child `fill`,
+  inside the box → `padding`, `Padding` wrapped around a single child for outer
+  space → child `margin`, `Expanded`/`Flexible` → child `fill`,
   `SizedBox`/`ConstrainedBox` → `fixed` + min/max, `Align`/`Center` → `align`,
   `DecoratedBox` → `style`.
 
 ### Margin (outer spacing)
 
 `margin` is a layout prop on box primitives (the box set of §1 layout/spacing
-props — unlike `width`/`height`, which every node accepts),
-with the same value shape as `padding`: one `$space.*` token ref or 1–4 refs
+props — unlike `width`/`height`, which every node accepts), with the same value
+shape as `padding`: one `$space.*` token ref or 1–4 refs
 (top/right/bottom/left). Semantics are closed to avoid CSS pitfalls:
 
 - No collapsing, no negative values, no `auto`. The child's layout box is its
-  **margin-box**: the parent lays out margin-boxes, and `gap` adds between
-  them — distance between two siblings = margin + gap + margin.
+  **margin-box**: the parent lays out margin-boxes, and `gap` adds between them
+  — distance between two siblings = margin + gap + margin.
 - Centering/alignment stays on the parent (`align`/`justify`) — one way to do
   each thing.
 - In `stack`, margin offsets the child from its `position` anchor.
@@ -63,7 +64,8 @@ outside the child, i.e. margin); Flutter emits a `Padding` wrapper at codegen.
 
 `scroll` is a container prop, so **the canvas draws the scrollbar itself** —
 unlike Figma (presents no scrollbar) and Penpot (native OS scrollbar), which
-cannot style it. The scrollbar style is a `style` entry, theme-driven by default:
+cannot style it. The scrollbar style is a `style` entry, theme-driven by
+default:
 
 ```json
 "style": {
@@ -71,21 +73,21 @@ cannot style it. The scrollbar style is a `style` entry, theme-driven by default
 }
 ```
 
-Per-node literal composite overrides are also allowed in local `style`
-(e.g. `"scrollbar": { "thumb": "$color.outline", "track": "$color.surface_dim", "width": 8, "radius": 4, "visibility": "auto" }`).
+Per-node literal composite overrides are also allowed in local `style` (e.g.
+`"scrollbar": { "thumb": "$color.outline", "track": "$color.surface_dim", "width": 8, "radius": 4, "visibility": "auto" }`).
 
 - `visibility`: `auto` (appears while scrolling / on hover), `always`, `none`.
-- No arrows: legacy pattern absent from modern toolkits; excluded from the schema.
+- No arrows: legacy pattern absent from modern toolkits; excluded from the
+  schema.
 - Canvas maps to gpui-kit `scroll::Scrollbar`. Export: web `::-webkit-scrollbar`
-  / `scrollbar-color`; Flutter `ScrollbarThemeData`; **SwiftUI degrades** — native
-  indicators only; the emitter documents the degradation.
+  / `scrollbar-color`; Flutter `ScrollbarThemeData`; **SwiftUI degrades** —
+  native indicators only; the emitter documents the degradation.
 
 ### Per-target degradation (v1)
 
-Small and factual, following the scrollbar pattern above — where a target
-cannot carry a v1 feature, the emitter degrades and documents it; where the
-IR itself forbids the shape, it is a parse/validation error, not a
-degradation case:
+Small and factual, following the scrollbar pattern above — where a target cannot
+carry a v1 feature, the emitter degrades and documents it; where the IR itself
+forbids the shape, it is a parse/validation error, not a degradation case:
 
 | feature                                            | targets without support       | behavior                                                                                                         |
 | -------------------------------------------------- | ----------------------------- | ---------------------------------------------------------------------------------------------------------------- |
@@ -100,44 +102,42 @@ degradation case:
 
 ## 2. Styles: tokens, cascade, classes, variants, states
 
-- **Theme**: one theme per project (name) with N modes, held as typed
-  `Theme` documents (`{"Theme": {...}}`, DTCG subset —
-  [ir-project.md](ir-project.md) §4): a base mode document
-  (`themes/<name>.json`, no `extends`) plus one override document per mode
-  (`themes/<name>.<mode>.json`, `extends: <name>`). Frame picks
-  `theme: ( name, mode )`; board placements may override `mode`. The
+- **Theme**: one theme per project (name) with N modes, held as typed `Theme`
+  documents (`{"Theme": {...}}`, DTCG subset — [ir-project.md](ir-project.md)
+  §4): a base mode document (`themes/<name>.json`, no `extends`) plus one
+  override document per mode (`themes/<name>.<mode>.json`, `extends: <name>`).
+  Frame picks `theme: ( name, mode )`; board placements may override `mode`. The
   `(name, mode)` pair selects exactly one document — an unknown mode is an
   error, not a silent fallback — and resolution cascades per token: the mode
   document wins, tokens it does not carry fall back through `extends` to the
   base. Nodes store only references (`"$color.surface"`).
-- **Variant**: typed prop of the primitive, closed enum in its prop schema
-  (e.g. button `primary | secondary | ghost`). Never a class. Renderer maps to
-  the primitive's built-in variant (gpui-kit `.primary()`); theme maps variant
-  → tokens; exporters translate.
+- **Variant**: typed prop of the primitive, closed enum in its prop schema (e.g.
+  button `primary | secondary | ghost`). Never a class. Renderer maps to the
+  primitive's built-in variant (gpui-kit `.primary()`); theme maps variant →
+  tokens; exporters translate.
 - **Class**: a named, reusable paint bundle that is not a variant of any
   primitive (`"card"`, `"screen"`, `"btn"`). Tokens are values, variants are
   looks of one primitive, states are interaction — a class is the reusable
   composition under one name. Lint (Rhai): referenced once → inline into local
   `style`; never referenced → `unused-class` warning.
-- **Local `style`**: per-node overrides. No implicit inheritance — a node declares
-  its style explicitly via global or local tokens, so an isolated component makes
-  sense anywhere; complex changes are Rhai. A `text` node without `style.color`
-  renders in the theme's `color.on-surface` token when it resolves, otherwise
-  the fixed neutral `#6b7280` (`FALLBACK_TEXT_COLOR` in `src/canvas/presentation.rs`)
-  — never the GPUI/system Label default, so IR content colors never follow the
-  system appearance (light/dark). Literals only in local `style`;
-  provenance recorded at load. Spacing lives only in layout props — `gap`
-  (between children), `padding` (inside the box), `margin` (outer, §1) — never
-  in `style`. The style vocabulary is closed: unknown style keys are **parse
-  errors** (`deny_unknown_fields` on the `Style` struct in `src/style.rs`; the
-  former flatten escape hatch was removed) — forward compatibility (new paint
-  keys in later IR versions) belongs to the schema-version minor-bump
-  mechanism.
+- **Local `style`**: per-node overrides. No implicit inheritance — a node
+  declares its style explicitly via global or local tokens, so an isolated
+  component makes sense anywhere; complex changes are Rhai. A `text` node
+  without `style.color` renders in the theme's `color.on-surface` token when it
+  resolves, otherwise the fixed neutral `#6b7280` (`FALLBACK_TEXT_COLOR` in
+  `src/canvas/presentation.rs`) — never the GPUI/system Label default, so IR
+  content colors never follow the system appearance (light/dark). Literals only
+  in local `style`; provenance recorded at load. Spacing lives only in layout
+  props — `gap` (between children), `padding` (inside the box), `margin` (outer,
+  §1) — never in `style`. The style vocabulary is closed: unknown style keys are
+  **parse errors** (`deny_unknown_fields` on the `Style` struct in
+  `src/style.rs`; the former flatten escape hatch was removed) — forward
+  compatibility (new paint keys in later IR versions) belongs to the
+  schema-version minor-bump mechanism.
 
 **Cascade**, fixed and resolved **at load**: theme defaults (resolved through
-the mode cascade of [ir-project.md](ir-project.md) §4) < class styles (in
-listed order) < local `style`. Canvas and exporters only ever see resolved
-values.
+the mode cascade of [ir-project.md](ir-project.md) §4) < class styles (in listed
+order) < local `style`. Canvas and exporters only ever see resolved values.
 
 **Interaction states** (`states` field) — per-node style layers applied at
 runtime when the canvas reports an interaction state. Valid only on interactive
@@ -153,15 +153,15 @@ primitives (validation error elsewhere). Two forms:
 }
 ```
 
-The `nodes` form is how a component restyles its internals (e.g. the radio dot) on the
-root's state — the same id-keyed patch mechanism as frame states and breakpoints
-(see [ir-lifecycle.md](ir-lifecycle.md)). Merge order: base cascade, then state
-layers in fixed order `focus < hover < pressed < disabled`; `checked`/`unchecked`
-are a mutually exclusive pair, and `invalid` exists only on `text_input` — no
-primitive exposes a `valid` state (`state_names` in `src/node.rs`). Theme and
-classes provide defaults (a class entry may carry `states` too). `invalid` on
-`text_input` derives from `input_type` validation or the optional `validator`
-Rhai ref.
+The `nodes` form is how a component restyles its internals (e.g. the radio dot)
+on the root's state — the same id-keyed patch mechanism as frame states and
+breakpoints (see [ir-lifecycle.md](ir-lifecycle.md)). Merge order: base cascade,
+then state layers in fixed order `focus < hover < pressed < disabled`;
+`checked`/`unchecked` are a mutually exclusive pair, and `invalid` exists only
+on `text_input` — no primitive exposes a `valid` state (`state_names` in
+`src/node.rs`). Theme and classes provide defaults (a class entry may carry
+`states` too). `invalid` on `text_input` derives from `input_type` validation or
+the optional `validator` Rhai ref.
 
 | primitive                       | exposed states                                      |
 | ------------------------------- | --------------------------------------------------- |
@@ -192,15 +192,18 @@ Paint-only concerns, all via tokens in `style` — no new primitives:
 }
 ```
 
-**Dividers between items** are compositional, not a primitive — a 1px
-container node between items (works inside `repeat` and `options.template`):
+**Dividers between items** are compositional, not a primitive — a 1px container
+node between items (works inside `repeat` and `options.template`):
 
 ```json
 {
   "id": "divider",
   "type": "container",
   "props": {
-    "container": { "width": { "mode": "fill" }, "height": { "mode": "fixed", "value": 1 } }
+    "container": {
+      "width": { "mode": "fill" },
+      "height": { "mode": "fixed", "value": 1 }
+    }
   },
   "style": { "background": "$color.divider" }
 }
@@ -214,18 +217,18 @@ lists → divider node; static menus → item border.
 
 Every styled value is a token reference (`$group.name`, analogous to the DTCG
 alias `{group.name}`), never a raw value. Broken reference = validation error,
-never a silent fallback. Token resolution (pipeline step 6) is implemented
-once in the crate — `ThemeSet::resolve_token` in `src/theme.rs` — so every
-consumer (canvas, exporters, validator) shares one implementation: it
-validates the ref shape, resolves through the mode cascade, follows DTCG
-alias strings (`"{group.name}"` in `$value`) with cycle detection, and
-returns structured errors (malformed ref, unknown theme/mode/group/token,
-alias cycle). The load-time validator resolves every `$...` ref of a **frame**
-document against the frame's own `theme` through this implementation when
-themes are loaded (`ValidationContext` in `src/validate.rs`); without loaded
-themes, refs are shape-checked at parse only. Registries, design systems,
-boards and projects carry no theme context of their own — their refs resolve
-at the using frame and stay shape-checked only.
+never a silent fallback. Token resolution (pipeline step 6) is implemented once
+in the crate — `ThemeSet::resolve_token` in `src/theme.rs` — so every consumer
+(canvas, exporters, validator) shares one implementation: it validates the ref
+shape, resolves through the mode cascade, follows DTCG alias strings
+(`"{group.name}"` in `$value`) with cycle detection, and returns structured
+errors (malformed ref, unknown theme/mode/group/token, alias cycle). The
+load-time validator resolves every `$...` ref of a **frame** document against
+the frame's own `theme` through this implementation when themes are loaded
+(`ValidationContext` in `src/validate.rs`); without loaded themes, refs are
+shape-checked at parse only. Registries, design systems, boards and projects
+carry no theme context of their own — their refs resolve at the using frame and
+stay shape-checked only.
 
 | DTCG type     | kind      | maps to                                                                                 |
 | ------------- | --------- | --------------------------------------------------------------------------------------- |
@@ -243,8 +246,8 @@ at the using frame and stay shape-checked only.
 | `typography`  | composite | `style.typography` on text nodes                                                        |
 | `transition`  | composite | node's default animation spec (duration + delay + easing)                               |
 
-The `$type` values carried on theme groups and leaves are the DTCG type names
-of this table — the enforced set is exactly these 13 types
+The `$type` values carried on theme groups and leaves are the DTCG type names of
+this table — the enforced set is exactly these 13 types
 (`check_theme`/`DTCG_TYPES` in `src/validate.rs`); a leaf's `$type` overrides
 its group's. Token resolution uses exactly the two-segment `$group.name` form
 (nested groups are outside the typed subset), and an alias-shaped `$value`
@@ -252,20 +255,19 @@ string must be well-formed `"{group.name}"` — exactly two segments (both
 enforced).
 
 Structural DTCG features: groups → reference path (inherited `$type` allowed;
-the typed group nests its leaves under `tokens` —
-[ir-project.md](ir-project.md) §4); aliases → `$...` refs, and `"{group.name}"`
-alias strings inside `$value`; themes/modes → typed `Theme` documents indexed
-by `(name, mode)` with an `extends` cascade; `$extensions`, `$root`, and
-nested groups are outside the typed subset; `$description` is metadata.
-Animations (task #18): per node `{ property, from, to, duration: "$time.fast",
-easing: "$easing.out", trigger: "on_press" }`.
+the typed group nests its leaves under `tokens` — [ir-project.md](ir-project.md)
+§4); aliases → `$...` refs, and `"{group.name}"` alias strings inside `$value`;
+themes/modes → typed `Theme` documents indexed by `(name, mode)` with an
+`extends` cascade; `$extensions`, `$root`, and nested groups are outside the
+typed subset; `$description` is metadata. Animations (task #18): per node
+`{ property, from, to, duration: "$time.fast", easing: "$easing.out", trigger: "on_press" }`.
 
 ### Unit policy
 
-Canonical units for the IR: **tokens carry px strings** (`"4px"`, `"14px"`,
-as in the fixtures) and **the canvas works in px** — one IR px is one canvas
-point. Exporters convert per target; the IR itself never does unit algebra
-(no `calc()`, no mixed units inside one value):
+Canonical units for the IR: **tokens carry px strings** (`"4px"`, `"14px"`, as
+in the fixtures) and **the canvas works in px** — one IR px is one canvas point.
+Exporters convert per target; the IR itself never does unit algebra (no
+`calc()`, no mixed units inside one value):
 
 | target            | dimension unit         | conversion from IR px                         |
 | ----------------- | ---------------------- | --------------------------------------------- |

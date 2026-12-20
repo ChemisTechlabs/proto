@@ -1,9 +1,9 @@
 # layout_gallery_proto — the Wave 9 structural rendering fixture
 
-A focused IR project exercising the canvas renderer's structural layer
-(Wave 9): every layout and paint case the renderer implements, in one
-frame. Flatten project layout — every document sits at the same level as
-`project.json`, following the same conventions as
+A focused IR project exercising the canvas renderer's structural layer (Wave 9):
+every layout and paint case the renderer implements, in one frame. Flatten
+project layout — every document sits at the same level as `project.json`,
+following the same conventions as
 [../hello_tabs_proto](../hello_tabs_proto/README.md).
 
 ## Files
@@ -18,9 +18,8 @@ frame. Flatten project layout — every document sits at the same level as
 
 ## What the frame covers
 
-The frame viewport is 960x1160 so the whole gallery fits without root
-clipping; inner clipping and scrolling are demonstrated by `scroll-box`
-only.
+The frame viewport is 960x1160 so the whole gallery fits without root clipping;
+inner clipping and scrolling are demonstrated by `scroll-box` only.
 
 | section             | node(s)                                                  | case                                                                                                                                                                                                                                                                                                       |
 | ------------------- | -------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
