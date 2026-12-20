@@ -1,7 +1,9 @@
 //! Pure component-tree model for the wave-D' Tree panel.
 //!
 //! The tree shows the ACTIVE board's declared hierarchy: one top-level row
-//! per placement, expanded into the referenced frame's declared node tree.
+//! per placement. The placement row IS the frame representation — the
+//! frame's root node does not appear as a separate row; the root's
+//! declared children become the placement row's direct children.
 //! The model is pure data (no GPUI types) so it is unit-testable without a
 //! window; [`super::CanvasView::sync_tree`] maps it onto the gpui-kit
 //! `TreeState` items.
@@ -88,9 +90,11 @@ pub(crate) struct BoardTreeState {
 }
 
 /// Build the component tree model of `board`: one top-level row per
-/// placement, in board order, each expanded into the referenced frame's
-/// declared node tree. A placement whose frame ref does not resolve yields a
-/// leaf row (the canvas renders the same unresolved placement with its
+/// placement, in board order. The placement row IS the frame
+/// representation — the frame's root node does not appear as a separate
+/// row; the root's declared children become the placement row's direct
+/// children. A placement whose frame ref does not resolve yields a leaf
+/// row (the canvas renders the same unresolved placement with its
 /// editor-owned fallback; the tree never panics on dangling refs).
 pub(crate) fn board_tree(workspace: &Workspace, board: &Board) -> Vec<TreeRow> {
     board
@@ -103,8 +107,16 @@ pub(crate) fn board_tree(workspace: &Workspace, board: &Board) -> Vec<TreeRow> {
                 .iter()
                 .find(|(path, _)| path == &placement.frame)
                 .map(|(_, frame)| frame);
+            // The placement row IS the frame representation: the frame's
+            // root node does not appear as a separate row. The root's
+            // declared children become the placement row's direct children.
             let children = match frame {
-                Some(frame) => vec![node_row(&placement.id, &frame.root, 1)],
+                Some(frame) => frame
+                    .root
+                    .children
+                    .iter()
+                    .map(|child| node_row(&placement.id, child, 1))
+                    .collect(),
                 None => Vec::new(),
             };
             TreeRow {
@@ -119,8 +131,8 @@ pub(crate) fn board_tree(workspace: &Workspace, board: &Board) -> Vec<TreeRow> {
         .collect()
 }
 
-/// One node row and its declared descendants, at `depth` (1 = frame root
-/// under its placement row).
+/// One node row and its declared descendants, at `depth` (1 = direct
+/// child of the frame root under its placement row).
 fn node_row(placement_id: &str, node: &Node, depth: usize) -> TreeRow {
     let selection = SelectionId::Node {
         placement: placement_id.to_string(),
@@ -203,27 +215,25 @@ mod tests {
         let workspace = example_workspace("hello_tabs_proto");
         let board = board_of(&workspace, "hello.board.json");
         let rows = board_tree(&workspace, board);
-        // The frame root sits under its placement row.
-        let root = &rows[0].children[0];
-        assert_eq!(root.label, "root");
-        assert_eq!(root.kind, "page");
-        assert_eq!(root.depth, 1);
-        assert_eq!(
-            root.selection,
-            SelectionId::Node {
-                placement: "hello-mobile".into(),
-                node: "root".into(),
-            }
-        );
-        // Declared descendants nest with increasing depth.
-        let content = root
+        // The frame root does NOT appear as a row: the placement row IS
+        // the frame. The root's children are the placement row's direct
+        // children at depth 1.
+        let content = rows[0]
             .children
             .iter()
             .find(|row| row.label == "content")
             .expect("content row");
-        assert_eq!(content.depth, 2);
+        assert_eq!(content.depth, 1);
+        assert_eq!(
+            content.selection,
+            SelectionId::Node {
+                placement: "hello-mobile".into(),
+                node: "content".into(),
+            }
+        );
+        // Declared descendants nest with increasing depth.
         assert_eq!(content.children[0].label, "hello-text");
-        assert_eq!(content.children[0].depth, 3);
+        assert_eq!(content.children[0].depth, 2);
         assert_eq!(content.children[0].kind, "text");
         // Leaves have no children.
         assert!(content.children[0].children.is_empty());
@@ -235,24 +245,25 @@ mod tests {
         let board = board_of(&workspace, "hello.board.json");
         let rows = board_tree(&workspace, board);
         // Both placements reference hello.frame.json; node rows must not
-        // collide across placements.
-        let mobile_root = rows[0].children[0].item_id.clone();
-        let watch_root = rows[1].children[0].item_id.clone();
-        assert_ne!(mobile_root, watch_root);
+        // collide across placements. The first child of each placement
+        // row is the root's first child ("content").
+        let mobile_content = rows[0].children[0].item_id.clone();
+        let watch_content = rows[1].children[0].item_id.clone();
+        assert_ne!(mobile_content, watch_content);
         let map = row_info_map(&rows);
         assert_eq!(map.len(), total_rows(&rows));
         assert_eq!(
-            map[&mobile_root].selection,
+            map[&mobile_content].selection,
             SelectionId::Node {
                 placement: "hello-mobile".into(),
-                node: "root".into(),
+                node: "content".into(),
             }
         );
         assert_eq!(
-            map[&watch_root].selection,
+            map[&watch_content].selection,
             SelectionId::Node {
                 placement: "hello-watch".into(),
-                node: "root".into(),
+                node: "content".into(),
             }
         );
     }

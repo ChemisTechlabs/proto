@@ -10,27 +10,36 @@
 //! the hover results into [`select_owner`], and applies the resulting
 //! delta to the selected owner's `ScrollHandle`.
 //!
-//! Policy (maintainer-approved, Wave A2): each physical scroll gesture has
-//! exactly one owner, fixed by where the gesture starts:
+//! Policy (maintainer-approved, Wave A2 + axis-aware routing): each
+//! physical scroll gesture has exactly one owner, fixed by where the
+//! gesture starts and by which axis the gesture moves:
 //!
 //! - `Ctrl`/`Cmd` + wheel keeps the existing board zoom precedence: the
 //!   board owns the gesture when its visible region is under the pointer,
 //!   never an inner frame scroller.
 //! - Otherwise the topmost (latest painted) inner frame scroller whose
-//!   visible region contains the pointer wins. Clipped-away content and
-//!   lower z-order owners cannot capture the gesture.
+//!   visible region contains the pointer AND whose overflow axis can
+//!   handle the gesture's primary axis wins. A single-axis scroller
+//!   (vertical-only or horizontal-only) is skipped when the gesture's
+//!   primary axis is orthogonal to its scroll axis — vertical-only
+//!   scrollers do not capture horizontal board pans, and horizontal-only
+//!   scrollers do not capture vertical board pans. The board owns the
+//!   gesture in that case. Clipped-away content and lower z-order
+//!   owners cannot capture the gesture.
 //! - Otherwise, when the board's visible region is under the pointer, the
 //!   board owns the gesture — this covers board background and
 //!   non-scrolling frame content.
 //! - Where nothing visible is under the pointer (app chrome or an
 //!   occluded region) there is no owner and the event propagates.
 //!
-//! Owner selection is per-event position hit-testing. For touch pans GPUI
-//! pins `ScrollEvent.position` to the pan start, so the whole gesture stays
-//! with the container it began on; for pointer wheel/trackpad input the
-//! pointer does not move during a gesture in practice. No gesture-start
-//! latch is kept: GPUI exposes no reliable gesture-boundary signal for
-//! pointer scrolls, and a latch could not be ended correctly either.
+//! Owner selection within this module is per-event position hit-testing;
+//! the canvas view (`src/canvas/mod.rs`) adds a gesture-start latch on
+//! top: the owner selected at the first event of a non-zoom scroll
+//! gesture is kept fixed for the whole gesture, so content moving under
+//! the pointer cannot change the owner mid-gesture. The latch expires
+//! after a timeout of inactivity, on a zero-delta event, or on a zoom
+//! modifier. This module stays pure (no time, no latch state) so owner
+//! selection remains unit-testable without a window.
 //!
 //! [`native_axis_delta`] replicates GPUI's native per-axis distribution
 //! exactly (gpui-0.3.0 `src/elements/div.rs:3478-3502`) under the
@@ -56,27 +65,53 @@ pub enum ScrollOwner {
 /// `board_hovered` is whether the board scroll area's visible region
 /// contains the event position (GPUI hit test). `hovered_inners` lists
 /// the inner frame scrollers whose visible regions contain the position,
-/// as `(registry key, prepaint sequence)` pairs; the sequence records
-/// paint order (higher = later painted = topmost). Clipping and z-order
-/// are already resolved by GPUI's hit test before this function runs, so
-/// this policy is pure:
+/// as `(registry key, prepaint sequence, overflow mode)` tuples; the
+/// sequence records paint order (higher = later painted = topmost).
+/// `delta_x`/`delta_y` are the pixel deltas of the gesture.
+/// Clipping and z-order are already resolved by GPUI's hit test before
+/// this function runs, so this policy is pure:
 ///
 /// - with `zoom_modifier` (Ctrl/Cmd + wheel) the board owns the gesture,
 ///   but only while its visible region is under the pointer;
-/// - otherwise the topmost hovered inner scroller wins;
+/// - otherwise the topmost hovered inner scroller that CAN handle the
+///   gesture's primary axis wins. A single-axis scroller (ScrollY or
+///   ScrollX) cannot handle a primary-axis delta on the other axis:
+///   vertical-only scrollers ignore horizontal pans and horizontal-only
+///   scrollers ignore vertical pans. Such incompatible scrollers are
+///   skipped, and the board owns the gesture instead;
 /// - otherwise the board owns the gesture while its visible region is
 ///   under the pointer;
 /// - otherwise there is no owner (`None`) and the event propagates.
 pub fn select_owner(
     zoom_modifier: bool,
     board_hovered: bool,
-    hovered_inners: &[(String, u64)],
+    hovered_inners: &[(String, u64, OverflowMode)],
+    delta_x: f32,
+    delta_y: f32,
 ) -> Option<ScrollOwner> {
     if zoom_modifier {
         return board_hovered.then_some(ScrollOwner::Board);
     }
-    if let Some((key, _)) = hovered_inners.iter().max_by_key(|(_, sequence)| *sequence) {
-        return Some(ScrollOwner::Inner(key.clone()));
+    // The gesture's primary axis: the axis with the larger absolute
+    // delta. A tie (or a zero delta on both axes) defaults to vertical,
+    // matching `native_axis_delta`/GPUI: a tie zeroes x, so y survives.
+    let primary_horizontal = delta_x.abs() > delta_y.abs();
+    // Walk hovered inners from topmost (highest sequence) to bottommost,
+    // picking the first one whose overflow axis can handle the primary
+    // axis of the delta. Single-axis scrollers are skipped when the
+    // primary axis is orthogonal to their scroll axis.
+    let mut sorted: Vec<&(String, u64, OverflowMode)> = hovered_inners.iter().collect();
+    sorted.sort_by_key(|(_, sequence, _)| std::cmp::Reverse(*sequence));
+    for (key, _, mode) in sorted {
+        let can_handle = match mode {
+            OverflowMode::ScrollBoth => true,
+            OverflowMode::ScrollY => !primary_horizontal,
+            OverflowMode::ScrollX => primary_horizontal,
+            OverflowMode::ClipBoth => false,
+        };
+        if can_handle {
+            return Some(ScrollOwner::Inner(key.clone()));
+        }
     }
     board_hovered.then_some(ScrollOwner::Board)
 }
@@ -93,6 +128,11 @@ pub fn select_owner(
 ///   smaller component is zeroed and a tie zeroes x.
 ///
 /// `delta_x`/`delta_y` are pixel deltas (`ScrollDelta::pixel_delta`).
+///
+/// Note: with the axis-aware [`select_owner`], routed events never deliver
+/// an orthogonal-primary delta to a single-axis owner (the board owns
+/// those instead). The cross-axis fallback above only matters for events
+/// that propagate untouched to GPUI's native handlers.
 pub fn native_axis_delta(mode: OverflowMode, delta_x: f32, delta_y: f32) -> (f32, f32) {
     let scroll_x = matches!(mode, OverflowMode::ScrollX | OverflowMode::ScrollBoth);
     let scroll_y = matches!(mode, OverflowMode::ScrollY | OverflowMode::ScrollBoth);
@@ -135,21 +175,21 @@ pub fn clamped_offset(offset: (f32, f32), delta: (f32, f32), max: (f32, f32)) ->
 mod tests {
     use super::*;
 
-    fn inner(key: &str, sequence: u64) -> (String, u64) {
-        (key.to_string(), sequence)
+    fn inner(key: &str, sequence: u64, mode: OverflowMode) -> (String, u64, OverflowMode) {
+        (key.to_string(), sequence, mode)
     }
 
     // --- owner selection (visible hit-test results are the inputs) ---
 
     #[test]
     fn nothing_hovered_selects_none() {
-        assert_eq!(select_owner(false, false, &[]), None);
+        assert_eq!(select_owner(false, false, &[], 0.0, 0.0), None);
     }
 
     #[test]
     fn board_hovered_without_inner_selects_board() {
         assert_eq!(
-            select_owner(false, true, &[]),
+            select_owner(false, true, &[], 0.0, -30.0),
             Some(ScrollOwner::Board),
             "board background and non-scrolling frame content"
         );
@@ -158,7 +198,13 @@ mod tests {
     #[test]
     fn hovered_inner_selects_inner_over_board() {
         assert_eq!(
-            select_owner(false, true, &[inner("a", 1)]),
+            select_owner(
+                false,
+                true,
+                &[inner("a", 1, OverflowMode::ScrollBoth)],
+                0.0,
+                -30.0
+            ),
             Some(ScrollOwner::Inner("a".to_string())),
             "an inner scroller under the pointer owns the gesture"
         );
@@ -168,15 +214,21 @@ mod tests {
     fn topmost_hovered_inner_wins_by_sequence() {
         // Two overlapping scrollers: the later painted (higher sequence)
         // is on top and must win regardless of key order.
-        let inners = [inner("z-bottom", 1), inner("a-top", 2)];
+        let inners = [
+            inner("z-bottom", 1, OverflowMode::ScrollBoth),
+            inner("a-top", 2, OverflowMode::ScrollBoth),
+        ];
         assert_eq!(
-            select_owner(false, true, &inners),
+            select_owner(false, true, &inners, 0.0, -30.0),
             Some(ScrollOwner::Inner("a-top".to_string())),
             "paint order, not key order, decides z-order"
         );
-        let inners = [inner("a-bottom", 5), inner("z-top", 9)];
+        let inners = [
+            inner("a-bottom", 5, OverflowMode::ScrollBoth),
+            inner("z-top", 9, OverflowMode::ScrollBoth),
+        ];
         assert_eq!(
-            select_owner(false, true, &inners),
+            select_owner(false, true, &inners, 0.0, -30.0),
             Some(ScrollOwner::Inner("z-top".to_string())),
         );
     }
@@ -186,7 +238,13 @@ mod tests {
         // An overlay can occlude the board hitbox while a scroller painted
         // above it stays hovered: the visible topmost component owns.
         assert_eq!(
-            select_owner(false, false, &[inner("a", 1)]),
+            select_owner(
+                false,
+                false,
+                &[inner("a", 1, OverflowMode::ScrollBoth)],
+                0.0,
+                -30.0
+            ),
             Some(ScrollOwner::Inner("a".to_string()))
         );
     }
@@ -194,16 +252,148 @@ mod tests {
     #[test]
     fn zoom_modifier_selects_board_only_while_board_hovered() {
         assert_eq!(
-            select_owner(true, true, &[inner("a", 1)]),
+            select_owner(
+                true,
+                true,
+                &[inner("a", 1, OverflowMode::ScrollBoth)],
+                0.0,
+                -30.0
+            ),
             Some(ScrollOwner::Board),
             "Ctrl/Cmd + wheel keeps board zoom precedence over inners"
         );
         assert_eq!(
-            select_owner(true, false, &[inner("a", 1)]),
+            select_owner(
+                true,
+                false,
+                &[inner("a", 1, OverflowMode::ScrollBoth)],
+                0.0,
+                -30.0
+            ),
             None,
             "zoom outside the board's visible region propagates"
         );
-        assert_eq!(select_owner(true, false, &[]), None);
+        assert_eq!(select_owner(true, false, &[], 0.0, -30.0), None);
+    }
+
+    // --- axis compatibility: single-axis scrollers skip orthogonal deltas ---
+
+    #[test]
+    fn vertical_only_scroller_ignores_horizontal_pan() {
+        // A vertical-only scroller under the pointer must NOT capture a
+        // horizontal board pan; the board owns the gesture instead.
+        let inners = [inner("v", 1, OverflowMode::ScrollY)];
+        assert_eq!(
+            select_owner(false, true, &inners, 30.0, 0.0),
+            Some(ScrollOwner::Board),
+            "horizontal delta over a ScrollY scroller goes to the board"
+        );
+    }
+
+    #[test]
+    fn vertical_only_scroller_handles_vertical_delta() {
+        let inners = [inner("v", 1, OverflowMode::ScrollY)];
+        assert_eq!(
+            select_owner(false, true, &inners, 0.0, -30.0),
+            Some(ScrollOwner::Inner("v".to_string())),
+            "vertical delta over a ScrollY scroller stays with the scroller"
+        );
+    }
+
+    #[test]
+    fn horizontal_only_scroller_ignores_vertical_pan() {
+        let inners = [inner("h", 1, OverflowMode::ScrollX)];
+        assert_eq!(
+            select_owner(false, true, &inners, 0.0, -30.0),
+            Some(ScrollOwner::Board),
+            "vertical delta over a ScrollX scroller goes to the board"
+        );
+    }
+
+    #[test]
+    fn horizontal_only_scroller_handles_horizontal_delta() {
+        let inners = [inner("h", 1, OverflowMode::ScrollX)];
+        assert_eq!(
+            select_owner(false, true, &inners, 30.0, 0.0),
+            Some(ScrollOwner::Inner("h".to_string())),
+            "horizontal delta over a ScrollX scroller stays with the scroller"
+        );
+    }
+
+    #[test]
+    fn diagonal_delta_primary_axis_decides() {
+        // |dx| > |dy|: primary axis is horizontal -> ScrollY is skipped.
+        let inners = [inner("v", 1, OverflowMode::ScrollY)];
+        assert_eq!(
+            select_owner(false, true, &inners, 30.0, -10.0),
+            Some(ScrollOwner::Board),
+            "horizontal-primary diagonal over ScrollY goes to the board"
+        );
+        // |dy| > |dx|: primary axis is vertical -> ScrollY handles it.
+        assert_eq!(
+            select_owner(false, true, &inners, 10.0, -30.0),
+            Some(ScrollOwner::Inner("v".to_string())),
+            "vertical-primary diagonal over ScrollY stays with the scroller"
+        );
+    }
+
+    #[test]
+    fn tie_delta_primary_axis_is_vertical() {
+        // |dx| == |dy|: the primary axis is VERTICAL, matching
+        // `native_axis_delta`/GPUI (a tie zeroes x, so y survives).
+        // A ScrollY scroller accepts the tie; a ScrollX scroller is
+        // skipped and the board owns the gesture.
+        let inners = [inner("v", 1, OverflowMode::ScrollY)];
+        assert_eq!(
+            select_owner(false, true, &inners, 20.0, -20.0),
+            Some(ScrollOwner::Inner("v".to_string())),
+            "tie is vertical-primary: ScrollY handles it"
+        );
+        let inners = [inner("h", 1, OverflowMode::ScrollX)];
+        assert_eq!(
+            select_owner(false, true, &inners, 20.0, -20.0),
+            Some(ScrollOwner::Board),
+            "tie is vertical-primary: ScrollX is skipped, the board owns"
+        );
+    }
+
+    #[test]
+    fn topmost_compatible_inner_wins_over_incompatible() {
+        // The topmost scroller is ScrollY (incompatible with horizontal
+        // delta); the one below is ScrollBoth (compatible). The compatible
+        // one wins.
+        let inners = [
+            inner("both", 1, OverflowMode::ScrollBoth),
+            inner("vertical", 2, OverflowMode::ScrollY),
+        ];
+        assert_eq!(
+            select_owner(false, true, &inners, 30.0, 0.0),
+            Some(ScrollOwner::Inner("both".to_string())),
+            "skip the incompatible topmost ScrollY, pick the compatible ScrollBoth below"
+        );
+    }
+
+    #[test]
+    fn all_inners_incompatible_falls_back_to_board() {
+        let inners = [
+            inner("v1", 1, OverflowMode::ScrollY),
+            inner("v2", 2, OverflowMode::ScrollY),
+        ];
+        assert_eq!(
+            select_owner(false, true, &inners, 30.0, 0.0),
+            Some(ScrollOwner::Board),
+            "no compatible inner: the board owns the horizontal pan"
+        );
+    }
+
+    #[test]
+    fn clip_both_is_never_an_owner() {
+        let inners = [inner("clip", 1, OverflowMode::ClipBoth)];
+        assert_eq!(
+            select_owner(false, true, &inners, 0.0, -30.0),
+            Some(ScrollOwner::Board),
+            "ClipBoth scrollers never capture gestures"
+        );
     }
 
     // --- native axis replication ---
@@ -246,7 +436,10 @@ mod tests {
     #[test]
     fn single_axis_receives_cross_axis_fallback() {
         // Vertical-only scroller: horizontal wheel delta lands on y
-        // (gpui div.rs:3489-3493 fallback arm).
+        // (gpui div.rs:3489-3493 fallback arm). Note: with the axis-aware
+        // owner selection, horizontal deltas never reach a ScrollY owner;
+        // this function still replicates GPUI's native distribution for
+        // events that propagate untouched.
         assert_eq!(
             native_axis_delta(OverflowMode::ScrollY, 25.0, 0.0),
             (0.0, 25.0)

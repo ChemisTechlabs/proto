@@ -1231,6 +1231,27 @@ pub struct FrameScrollEntry {
     /// Shared hitbox state filled at prepaint by the node's
     /// [`OwnerHitbox`] wrapper and read by the router at event time.
     pub(crate) owner: std::rc::Rc<std::cell::RefCell<OwnerHitState>>,
+    /// Custom-path metrics override (item 5), published at the custom
+    /// canvas prepaint in SCREEN px. `Some` while the prototype canvas
+    /// owns this entry (the native div prepaint never runs for a
+    /// replaced custom scroller, so the handle's native max would be
+    /// stale); `None` on the native path. Native emission CLEARS this
+    /// unconditionally every frame it emits the node, and the custom
+    /// path re-publishes `Some` when it builds the canvas.
+    pub(crate) custom_metrics: Option<super::CustomScrollMetrics>,
+}
+
+impl FrameScrollEntry {
+    /// The max offset the router must clamp against: the custom-path
+    /// override when present (published at the custom prepaint), else
+    /// the retained handle's native max (written by the native div
+    /// prepaint, gpui-0.3.0 div.rs `clamp_scroll_position`).
+    pub(crate) fn effective_max_offset(&self) -> gpui_kit::Point<gpui_kit::Pixels> {
+        match &self.custom_metrics {
+            Some(metrics) => *metrics.max_offset.borrow(),
+            None => self.handle.max_offset(),
+        }
+    }
 }
 
 /// The view-owned inner scroll registry, passed through the emit
@@ -1714,7 +1735,17 @@ fn retained_scroll_handle(
             mode,
             board_path,
             owner: std::rc::Rc::new(std::cell::RefCell::new(OwnerHitState::default())),
+            custom_metrics: None,
         });
+    // Item 5: native emission owns this entry for the frame — clear any
+    // custom-path override UNCONDITIONALLY, not only at insertion. The
+    // production content is built eagerly every frame even when the
+    // prototype hook replaces it, so `or_insert_with` alone would leave
+    // a stale custom max in place for the router on any frame where the
+    // custom path does not re-publish (fallback, toggle, placement
+    // removal). The custom path re-publishes `Some` afterwards when it
+    // builds its canvas.
+    entry.custom_metrics = None;
     (entry.handle.clone(), entry.owner.clone())
 }
 
@@ -3265,5 +3296,107 @@ mod tests {
         assert_eq!(light.color, Some(FALLBACK_TEXT_COLOR));
         assert_eq!(dark.color, Some(FALLBACK_TEXT_COLOR));
         assert_eq!(light.color, dark.color);
+    }
+
+    // -- Item 5: custom scroll metrics override (Wave A2 custom path) --
+
+    /// Standalone registry for the retained-handle tests below.
+    fn item5_registry<'a>(
+        entries: &'a mut std::collections::HashMap<String, FrameScrollEntry>,
+    ) -> ScrollRegistry<'a> {
+        ScrollRegistry {
+            entries,
+            board_path: "board.json",
+            owner_counter: std::rc::Rc::new(std::cell::Cell::new(0)),
+        }
+    }
+
+    #[test]
+    fn effective_max_offset_prefers_the_custom_override() {
+        // Item 5: with a custom override the router clamps against the
+        // published custom max (SCREEN px), not the handle's native max
+        // — the native div prepaint never runs for a replaced custom
+        // scroller, so its handle max would be stale.
+        let mut entries = std::collections::HashMap::new();
+        let mut registry = item5_registry(&mut entries);
+        let (handle, _) = retained_scroll_handle(&mut registry, "node", OverflowMode::ScrollY);
+        let entry = entries.get_mut(&scroll_registry_key("node")).unwrap();
+        // No override: the handle's native max is used.
+        assert_eq!(entry.effective_max_offset(), handle.max_offset());
+        // With the override: the published custom max wins.
+        let metrics = super::super::CustomScrollMetrics::default();
+        *metrics.max_offset.borrow_mut() = gpui_kit::point(gpui_kit::px(40.0), gpui_kit::px(25.0));
+        entry.custom_metrics = Some(metrics);
+        assert_eq!(
+            entry.effective_max_offset(),
+            gpui_kit::point(gpui_kit::px(40.0), gpui_kit::px(25.0))
+        );
+    }
+
+    #[test]
+    fn native_emission_clears_the_custom_override_unconditionally() {
+        // Item 5: the eager production build runs every frame even when
+        // the prototype hook replaces the content, so the native
+        // emission must clear a stale custom override on REUSED entries
+        // too (not only at insertion) — otherwise a fallback frame would
+        // leave the router clamping against a dead custom max.
+        let mut entries = std::collections::HashMap::new();
+        let (handle, owner) = {
+            let mut registry = item5_registry(&mut entries);
+            retained_scroll_handle(&mut registry, "node", OverflowMode::ScrollY)
+        };
+        entries
+            .get_mut(&scroll_registry_key("node"))
+            .unwrap()
+            .custom_metrics = Some(super::super::CustomScrollMetrics::default());
+        // Re-emit the same node natively: same retained handle/owner,
+        // override cleared.
+        let (handle2, owner2) = {
+            let mut registry = item5_registry(&mut entries);
+            retained_scroll_handle(&mut registry, "node", OverflowMode::ScrollY)
+        };
+        assert!(
+            entries
+                .get(&scroll_registry_key("node"))
+                .unwrap()
+                .custom_metrics
+                .is_none()
+        );
+        assert_eq!(handle2.offset(), handle.offset());
+        assert!(std::rc::Rc::ptr_eq(&owner2, &owner));
+    }
+
+    #[test]
+    fn router_clamps_against_the_effective_max_in_screen_px() {
+        // Item 5: simulates the router's phase 2 for a custom entry —
+        // the wheel delta is SCREEN px and the clamp max is the
+        // effective (custom) max, so an inner scroller at its limit
+        // stops exactly at -max and never drags the board.
+        let mut entries = std::collections::HashMap::new();
+        let mut registry = item5_registry(&mut entries);
+        let (handle, _) = retained_scroll_handle(&mut registry, "node", OverflowMode::ScrollY);
+        let metrics = super::super::CustomScrollMetrics::default();
+        *metrics.max_offset.borrow_mut() = gpui_kit::point(gpui_kit::px(0.0), gpui_kit::px(40.0));
+        entries
+            .get_mut(&scroll_registry_key("node"))
+            .unwrap()
+            .custom_metrics = Some(metrics);
+        let entry = entries.get(&scroll_registry_key("node")).unwrap();
+        let max = entry.effective_max_offset();
+        // Offset -35, wheel delta -10 (screen px): clamps at -40.
+        handle.set_offset(gpui_kit::point(gpui_kit::px(0.0), gpui_kit::px(-35.0)));
+        let offset = handle.offset();
+        let (dx, dy) = super::super::scroll_router::native_axis_delta(entry.mode, 0.0, -10.0);
+        let (nx, ny) = super::super::scroll_router::clamped_offset(
+            (offset.x.as_f32(), offset.y.as_f32()),
+            (dx, dy),
+            (max.x.as_f32(), max.y.as_f32()),
+        );
+        assert_eq!((nx, ny), (0.0, -40.0));
+        // A horizontal delta on a vertical-only scroller is redirected
+        // to the scrollable axis by the axis-aware distribution (the
+        // pre-existing router behavior).
+        let (dx, dy) = super::super::scroll_router::native_axis_delta(entry.mode, -10.0, 0.0);
+        assert_eq!((dx, dy), (0.0, -10.0));
     }
 }

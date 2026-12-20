@@ -18,7 +18,7 @@
 //! Color ownership splits in two:
 //!
 //! - **Editor chrome colors** — the board canvas content background
-//!   ([`board_background`]), the viewport surround, the grid lines, the
+//!   ([`board_background`]), the viewport surround, the
 //!   placement outlines and labels, and the unresolved indicators — read
 //!   the semantic tokens passed in as `colors` (from `cx.theme()`), so they
 //!   follow the system-following app appearance. The IR no longer carries a
@@ -30,20 +30,18 @@
 //!   token does not resolve, the editor-owned fallback
 //!   [`SURFACE_FILL_FALLBACK`] applies; it is a fixed product value,
 //!   deliberately independent of the app theme. Only the board canvas
-//!   content background and grid moved to semantic app chrome.
+//!   content background moved to semantic app chrome.
 //!
 //! Because IR fills are independent of the app theme, chrome drawn over them
-//! is chosen **contrast-aware** ([`placement_chrome`], [`grid_color`]): the
+//! is chosen **contrast-aware** ([`placement_chrome`]): the
 //! label sits on an opaque semantic chip, borders and indicators pick the
-//! semantic token with the highest contrast against the actual IR fill, and
-//! the grid applies the named restrained [`GRID_ALPHA`] to a token that
-//! contrasts with the actual (semantic) board background. Legibility does
-//! not depend on the IR fill's lightness.
+//! semantic token with the highest contrast against the actual IR fill.
+//! Legibility does not depend on the IR fill's lightness.
 //!
-//! Zoom scaling policy (wave 6): placement positions and sizes, content
-//! bounds and grid cell spacing scale by the viewport scale. Label text and
+//! Zoom scaling policy (wave 6): placement positions and sizes and content
+//! bounds scale by the viewport scale. Label text and
 //! chip padding keep the theme's font/rem size (constant screen size, legible
-//! at 25%, 100% and 400%); 1px borders and grid lines stay 1px hairlines at
+//! at 25%, 100% and 400%); 1px borders stay 1px hairlines at
 //! every zoom. The canvas renderer in `super::CanvasView` applies this.
 
 use super::LoadedProject;
@@ -71,12 +69,6 @@ pub const SURFACE_FILL_FALLBACK: Rgba = Rgba {
     b: 1.0,
     a: 1.0,
 };
-
-/// Named restrained grid-line opacity (fraction of the semantic token's
-/// alpha). Reference behavior: the wave-3 grid was 8% black
-/// (`rgba(0x00000014)`); the grid stays that subtle in every app appearance
-/// and over any board background.
-pub const GRID_ALPHA: f32 = 0.08;
 
 /// Minimum WCAG contrast ratio for editor chrome (borders, unresolved
 /// indicators) drawn over arbitrary IR content.
@@ -319,73 +311,6 @@ pub(crate) fn board_background(colors: &ColorTokens) -> Hsla {
     colors.background
 }
 
-/// Screen positions of grid lines aligned to board-space multiples of
-/// `cell`: lines sit at `offset + k * cell` for integer `k`, keeping only
-/// positions in `(0, extent)` — a line exactly at 0 or at the far edge is
-/// not drawn, which matches the historical behavior at offset 0.
-/// `offset` is the screen position of board coordinate 0 inside the
-/// content (the wave-B' virtual origin); `cell` and `extent` are in
-/// screen pixels. Pure.
-pub(crate) fn aligned_line_positions(offset: f32, cell: f32, extent: f32) -> Vec<f32> {
-    if cell <= 0.0 || extent <= 0.0 {
-        return Vec::new();
-    }
-    // First integer k with offset + k * cell > 0.
-    let k_min = (-offset / cell).floor() as i64 + 1;
-    let mut positions = Vec::new();
-    let mut k = k_min;
-    loop {
-        let pos = offset + k as f32 * cell;
-        if pos >= extent {
-            break;
-        }
-        if pos > 0.0 {
-            positions.push(pos);
-        }
-        k += 1;
-    }
-    positions
-}
-
-/// Grid line elements every `cell` px across a `width` x `height` content
-/// area, aligned to board-space grid multiples: `offset_x`/`offset_y` are
-/// the screen positions of board coordinate (0, 0) inside the content
-/// (wave B' virtual origin). 1px hairlines at every zoom; `cell` is the
-/// (already scaled) grid spacing in screen pixels.
-pub(crate) fn grid_lines(
-    cell: f32,
-    width: f32,
-    height: f32,
-    color: Hsla,
-    offset_x: f32,
-    offset_y: f32,
-) -> Vec<Div> {
-    let mut lines = Vec::new();
-    for x in aligned_line_positions(offset_x, cell, width) {
-        lines.push(
-            div()
-                .absolute()
-                .left(px(x))
-                .top(px(0.0))
-                .w(px(1.0))
-                .h(px(height))
-                .bg(color),
-        );
-    }
-    for y in aligned_line_positions(offset_y, cell, height) {
-        lines.push(
-            div()
-                .absolute()
-                .left(px(0.0))
-                .top(px(y))
-                .w(px(width))
-                .h(px(1.0))
-                .bg(color),
-        );
-    }
-    lines
-}
-
 /// The editor chrome treatment of one placement rectangle.
 ///
 /// Pure: everything derives from the app theme's semantic tokens (`colors`)
@@ -429,17 +354,6 @@ pub fn placement_chrome(rect: &PlacementRect, fill: Rgba, colors: &ColorTokens) 
         border,
         label_text,
         label_chip: chip,
-    }
-}
-
-/// The grid line color: the semantic token with the highest contrast against
-/// the actual board background (the semantic `background` token of the
-/// active app appearance), painted at the named restrained [`GRID_ALPHA`].
-/// The grid stays subtle over light and dark app appearances.
-pub fn grid_color(board_background: Rgba, colors: &ColorTokens) -> Hsla {
-    Hsla {
-        a: GRID_ALPHA,
-        ..contrast_pick(board_background, colors)
     }
 }
 
@@ -777,30 +691,6 @@ mod tests {
     }
 
     #[test]
-    fn aligned_line_positions_match_the_historical_grid_at_zero_offset() {
-        // Historical grid_lines: lines at cell, 2*cell, ... < extent.
-        assert_eq!(
-            aligned_line_positions(0.0, 10.0, 35.0),
-            vec![10.0, 20.0, 30.0]
-        );
-        // A positive offset shifts board 0 right inside the content.
-        assert_eq!(
-            aligned_line_positions(5.0, 10.0, 35.0),
-            vec![5.0, 15.0, 25.0]
-        );
-        // A negative offset (virtual origin right of board 0) skips the
-        // lines that would fall at or before 0.
-        assert_eq!(
-            aligned_line_positions(-15.0, 10.0, 35.0),
-            vec![5.0, 15.0, 25.0]
-        );
-        // Degenerate inputs yield no lines.
-        assert!(aligned_line_positions(0.0, 0.0, 35.0).is_empty());
-        assert!(aligned_line_positions(0.0, 10.0, 0.0).is_empty());
-        assert!(aligned_line_positions(0.0, -1.0, 35.0).is_empty());
-    }
-
-    #[test]
     fn dangling_frame_reference_yields_an_unresolved_rect_without_panic() {
         let workspace = Workspace {
             boards: vec![(
@@ -959,48 +849,6 @@ mod tests {
                     }
                 }
             }
-        }
-    }
-
-    #[test]
-    fn grid_color_is_restrained_over_the_semantic_board_backgrounds() {
-        /// Alpha-composite `fg` over an opaque `bg` (the paint result GPUI
-        /// produces for a translucent Hsla background).
-        fn composite_over(fg: Rgba, bg: Rgba) -> Rgba {
-            let a = fg.a;
-            Rgba {
-                r: fg.r * a + bg.r * (1.0 - a),
-                g: fg.g * a + bg.g * (1.0 - a),
-                b: fg.b * a + bg.b * (1.0 - a),
-                a: 1.0,
-            }
-        }
-
-        // The board canvas background is editor-owned app chrome: the
-        // semantic `background` token of each app appearance.
-        for colors in [ColorTokens::light(), ColorTokens::dark()] {
-            let board_bg: Rgba = board_background(&colors).into();
-            let grid = grid_color(board_bg, &colors);
-            // Named restrained opacity, never full strength.
-            assert_eq!(grid.a, GRID_ALPHA);
-            // The underlying token is the semantic color that contrasts
-            // with the actual (semantic) board background.
-            let token = Hsla { a: 1.0, ..grid };
-            let token_rgba: Rgba = token.into();
-            assert!(
-                contrast_ratio(token_rgba, board_bg) >= MIN_CHROME_CONTRAST,
-                "grid token does not contrast with the board background"
-            );
-            // Painted at GRID_ALPHA the grid stays subtle: the composited
-            // line contrasts only slightly with the board background
-            // (the wave-3 8%-black reference lands near 1.2:1).
-            let grid_rgba: Rgba = grid.into();
-            let blended = composite_over(grid_rgba, board_bg);
-            let subtle = contrast_ratio(blended, board_bg);
-            assert!(
-                subtle <= 1.5,
-                "grid not restrained: composited contrast {subtle} over {board_bg:?}"
-            );
         }
     }
 

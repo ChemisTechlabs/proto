@@ -19,8 +19,7 @@
 //! Wave 3 ([`board_canvas`]) replaces the wave-2 placeholder with the real
 //! board canvas: the active board renders in a scrollable container with
 //! each placement as a positioned rectangle (effective viewport size and
-//! label), an editor-owned semantic background, and an optional grid
-//! overlay. The canvas is read-only.
+//! label), on an editor-owned semantic background. The canvas is read-only.
 //!
 //! Wave 4 (verification) adds two dev/test affordances and one fix: the
 //! [`AUTO_OPEN_ENV`] environment variable opens a project directory at
@@ -42,17 +41,16 @@
 //! re-syncs the theme and refreshes the window. All chrome colors — the
 //! root and empty-state surfaces, the TitleBar/tab surroundings and dialogs
 //! (component-owned), the board viewport surround, the board canvas content
-//! background and the editor-owned grid, and the placement outlines/labels
+//! background, and the placement outlines/labels
 //! and unresolved indicators — read GPUI Component semantic tokens from
 //! `cx.theme()`. Because IR fills are independent of the app theme, the board
 //! canvas chooses that chrome contrast-aware against the actual IR content
-//! ([`board_canvas`]'s [`placement_chrome`] and [`grid_color`]): labels sit on
+//! ([`board_canvas`]'s [`placement_chrome`]): labels sit on
 //! opaque semantic chips, borders and unresolved indicators pick tokens that
-//! contrast with the fill, and the grid applies a named restrained opacity
-//! against the semantic board background. IR-derived content colors
+//! contrast with the fill. IR-derived content colors
 //! (placement surface fills and the rendered frame content) stay controlled
 //! by the project IR theme/mode and never switch with the system
-//! appearance; only the board canvas content background and grid moved to
+//! appearance; only the board canvas content background moved to
 //! semantic app chrome. The editor-owned fallback color is documented
 //! separately in [`board_canvas`].
 //!
@@ -69,7 +67,7 @@
 //! canvas focuses it and a semantic ring shows focus. Only board geometry
 //! scales — title bar, tabs, dialogs and all app chrome stay at fixed
 //! scale; the global theme font size is never touched. Label text keeps
-//! the theme font size and 1px borders/grid lines stay hairlines at every
+//! the theme font size and 1px borders stay hairlines at every
 //! zoom (policy documented in [`board_canvas`]).
 //!
 //! Wave 7 adds mouse and trackpad gestures. Ctrl/Cmd + mouse wheel zooms
@@ -90,23 +88,30 @@
 //! [`Viewport::pan_offset`] for pan deltas.
 //!
 //! Wave A2 turns the same [`ScrollCapture`] capture listener into the
-//! single-owner scroll router ([`scroll_router`]): every scroll event is
-//! routed to exactly one owner by VISIBLE hit-testing — Ctrl/Cmd + wheel
-//! keeps board zoom precedence, otherwise the topmost inner frame
-//! scroller whose visible region (GPUI hit boxes: bounds ∩ ancestor clip
-//! masks, paint order and occlusion, registered at prepaint by
-//! [`OwnerHitbox`]) contains the pointer wins, otherwise the board owns
-//! the gesture (board background and non-scrolling frame content) — and
-//! the delta is applied manually to that owner's `ScrollHandle` with
-//! GPUI's native per-axis distribution, so no native scroll handler runs
-//! for a routed event: no inner+outer double scrolling and no board
-//! movement at an inner scroller's limit. Where nothing visible is under
-//! the pointer (app chrome) the event propagates untouched. Owner
-//! selection is pure and unit-tested in [`scroll_router`]; the registry
-//! entries carry the overflow axis, owning board path and shared hitbox
-//! state so clipped-away or lower-z-order scrollers cannot capture
-//! points and inactive boards' stale state cannot win after a tab
-//! switch.
+//! single-owner scroll router ([`scroll_router`]): every scroll gesture is
+//! routed to exactly one owner. The owner is selected at the gesture's
+//! first event by VISIBLE hit-testing — Ctrl/Cmd + wheel keeps board zoom
+//! precedence, otherwise the topmost inner frame scroller whose visible
+//! region (GPUI hit boxes: bounds ∩ ancestor clip masks, paint order and
+//! occlusion, registered at prepaint by [`OwnerHitbox`]) contains the
+//! pointer AND whose overflow axis can handle the gesture's primary axis
+//! wins (single-axis scrollers are skipped when the primary axis is
+//! orthogonal: vertical-only scrollers do not capture horizontal board
+//! pans), otherwise the board owns the gesture (board background and
+//! non-scrolling frame content). A gesture-start latch keeps that owner
+//! fixed for the whole gesture: content moving under the pointer (board
+//! pan or inner scroll) cannot change the owner mid-gesture. The latch
+//! expires after [`SCROLL_GESTURE_TIMEOUT`] of inactivity, on a zero-delta
+//! event, on a zoom modifier, or when gesture state is cleared. The delta
+//! is applied manually to the owner's `ScrollHandle` with GPUI's native
+//! per-axis distribution, so no native scroll handler runs for a routed
+//! event: no inner+outer double scrolling and no board movement at an
+//! inner scroller's limit. Where nothing visible is under the pointer
+//! (app chrome) the event propagates untouched. Owner selection is pure
+//! and unit-tested in [`scroll_router`]; the registry entries carry the
+//! overflow axis, owning board path and shared hitbox state so
+//! clipped-away or lower-z-order scrollers cannot capture points and
+//! inactive boards' stale state cannot win after a tab switch.
 //!
 //! Wave 8 adds the pure renderer-foundation seam for the future IR
 //! node-tree renderer: static evaluation ([`eval`], [`eval_nodes`]) and
@@ -154,15 +159,15 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Context, FocusHandle, InteractiveElement, IntoElement, KeyBinding,
     KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, PathPromptOptions, PinchEvent, Render, Rgba, ScrollDelta, ScrollEvent,
-    ScrollHandle, StatefulInteractiveElement, Styled, Subscription, TitlebarOptions, Window,
-    WindowOptions, div, px,
+    ParentElement, PathPromptOptions, PinchEvent, Render, ScrollDelta, ScrollEvent, ScrollHandle,
+    StatefulInteractiveElement, Styled, Subscription, TitlebarOptions, Window, WindowOptions, div,
+    px,
 };
 use gpui_kit::{Entity, Menu, MenuItem};
 // Element trait types for the ScrollCapture custom element (wave 7).
 use gpui_kit::{
     Bounds, DispatchPhase, Element, ElementId, GlobalElementId, InspectorElementId, LayoutId,
-    Pixels,
+    Pixels, Point,
 };
 use std::path::{Path, PathBuf};
 
@@ -197,6 +202,14 @@ pub const CANVAS_KEY_CONTEXT: &str = "Canvas";
 /// PinchEvent and a Ctrl+ScrollEvent for a single physical pinch gesture;
 /// this guard prevents double zoom by preferring the dedicated pinch path.
 pub const PINCH_SCROLL_SUPPRESS_WINDOW: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Maximum gap between consecutive scroll events for them to be considered
+/// part of the same gesture. Trackpad two-finger scrolls emit events every
+/// few milliseconds, so a 100ms gap safely ends a gesture while keeping
+/// continuous trackpad input latched. Mouse wheel notches spaced further
+/// apart than this are treated as separate gestures (re-evaluating the
+/// owner at each notch, which is correct since the pointer may have moved).
+const SCROLL_GESTURE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// Fallback scroll-viewport size (screen px) used by the wave-B' dynamic
 /// canvas margin when the scroll handle's bounds are not yet resolved
@@ -356,12 +369,70 @@ impl Element for ScrollCapture {
 
 /// Shared per-owner hitbox state: filled at prepaint by [`OwnerHitbox`],
 /// read by the scroll router at event time.
-#[derive(Default)]
+#[derive(Default, Debug)]
 pub(crate) struct OwnerHitState {
     /// The registered hitbox; its visible region is bounds ∩ content mask.
     hitbox: Option<gpui_kit::Hitbox>,
     /// Prepaint sequence: higher = painted later = topmost.
     sequence: u64,
+}
+
+/// Custom-path scroll metrics published by the prototype canvas at
+/// prepaint and read by the scroll router at event time (item 5). All
+/// values are SCREEN px. Cloneable: the `Rc`s are shared between the
+/// registry entry, the custom canvas tree and the native scrollbar
+/// handle the canvas drives, so one prepaint publish is visible to
+/// every reader without re-registration. The native path never writes
+/// these: a native div prepaint publishes bounds/max into the
+/// `ScrollHandle` itself, which is why the router reads
+/// [`frame_render::FrameScrollEntry::effective_max_offset`].
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CustomScrollMetrics {
+    /// The scroller's viewport bounds in screen px (its border box).
+    #[cfg(feature = "driver")]
+    pub viewport: std::rc::Rc<std::cell::RefCell<Bounds<Pixels>>>,
+    /// The maximum scroll offset in screen px (>= 0 per axis).
+    pub max_offset: std::rc::Rc<std::cell::RefCell<Point<Pixels>>>,
+}
+
+impl OwnerHitState {
+    /// The last registered paint-order sequence (higher = painted later
+    /// = topmost). Read by custom-canvas tests; the router reads the fields
+    /// directly.
+    #[cfg(all(test, feature = "driver"))]
+    pub(crate) fn sequence(&self) -> u64 {
+        self.sequence
+    }
+
+    /// The last registered hitbox (visible region = bounds ∩ content
+    /// mask). Read by custom-canvas tests; the router reads the fields
+    /// directly.
+    #[cfg(all(test, feature = "driver"))]
+    pub(crate) fn hitbox(&self) -> Option<gpui_kit::Hitbox> {
+        self.hitbox.clone()
+    }
+    /// Register the visible-region hitbox and allocate the paint-order
+    /// sequence, in tree order (parents before children). Shared by
+    /// [`OwnerHitbox`] (native path) and the custom canvas scroller
+    /// prepaint (item 5), so both paths feed the same router state and
+    /// the same sequence counter. Must run during prepaint:
+    /// `insert_hitbox` captures the content mask active at insertion
+    /// (ancestor clipping) and asserts the prepaint phase
+    /// (gpui-0.3.0 window.rs:6284-6294).
+    pub(crate) fn register(
+        state: &std::rc::Rc<std::cell::RefCell<OwnerHitState>>,
+        counter: &std::rc::Rc<std::cell::Cell<u64>>,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+    ) {
+        let hitbox = window.insert_hitbox(bounds, gpui_kit::HitboxBehavior::Normal);
+        let sequence = counter.get();
+        counter.set(sequence + 1);
+        *state.borrow_mut() = OwnerHitState {
+            hitbox: Some(hitbox),
+            sequence,
+        };
+    }
 }
 
 /// One-time board scroll offset initialization data (wave C'), carried
@@ -437,14 +508,9 @@ impl Element for OwnerHitbox {
         // get higher sequences and win as topmost. insert_hitbox must be
         // called during prepaint (window.rs:6284); the hitbox captures the
         // current content mask, so ancestor clipping is reflected in its
-        // visible region.
-        let hitbox = window.insert_hitbox(bounds, gpui_kit::HitboxBehavior::Normal);
-        let sequence = self.counter.get();
-        self.counter.set(sequence + 1);
-        *self.state.borrow_mut() = OwnerHitState {
-            hitbox: Some(hitbox),
-            sequence,
-        };
+        // visible region. The custom canvas scroller prepaint registers
+        // through the same helper (item 5).
+        OwnerHitState::register(&self.state, &self.counter, bounds, window);
         // Wave C': initialize the board scroll offset once, at the first
         // prepaint with resolved bounds. Prepaint runs after layout, so
         // these bounds are always current; render-time bounds can lag one
@@ -837,6 +903,16 @@ pub struct CanvasView {
     /// applies to this board for its entire duration, even if the active
     /// tab changes mid-drag. Prevents pan migration to another board.
     pan_board_path: Option<String>,
+    /// Scroll gesture owner latch: the owner selected at the start of the
+    /// current scroll gesture, kept fixed for the whole gesture so that
+    /// content moving under the pointer (board pan, inner scroll) cannot
+    /// change the owner mid-gesture. Cleared on zero-delta events, zoom
+    /// modifier, gesture timeout, or gesture state reset.
+    scroll_gesture_owner: Option<scroll_router::ScrollOwner>,
+    /// Time of the last scroll event in the current gesture. Used with
+    /// [`SCROLL_GESTURE_TIMEOUT`] to detect gesture boundaries: a gap
+    /// longer than the timeout starts a new gesture.
+    scroll_gesture_last_instant: Option<std::time::Instant>,
     /// Retains the window-appearance observer registered in
     /// [`CanvasView::new`]; dropping it would unsubscribe the callback.
     /// Never read — the subscription's drop is the unsubscribe.
@@ -1024,6 +1100,8 @@ impl CanvasView {
             pan_last_position: None,
             last_pinch_instant: None,
             pan_board_path: None,
+            scroll_gesture_owner: None,
+            scroll_gesture_last_instant: None,
             _appearance_subscription: appearance_subscription,
             _blur_subscription: blur_subscription,
             _activation_subscription: activation_subscription,
@@ -1066,13 +1144,15 @@ impl CanvasView {
                 self.projects.insert(dir.clone(), state);
                 self.active_project = Some(dir);
                 // Wave 7: clear gesture state on successful project open
-                // so a drag/pinch cannot migrate to another project.
+                // so a drag/pinch/scroll cannot migrate to another project.
                 self.space_held = false;
                 self.pan_active = false;
                 self.pan_button = None;
                 self.pan_last_position = None;
                 self.pan_board_path = None;
                 self.last_pinch_instant = None;
+                self.scroll_gesture_owner = None;
+                self.scroll_gesture_last_instant = None;
                 // Wave D': rebuild the component tree for the new project.
                 self.sync_tree(cx);
                 true
@@ -1496,16 +1576,28 @@ impl CanvasView {
     }
 
     /// Route a scroll (wheel/trackpad) event to its single owner in the
-    /// capture phase (wave 7 zoom, Wave A2 routing).
+    /// capture phase (wave 7 zoom, Wave A2 routing + gesture-start latch).
     ///
     /// Wave A2 policy: each physical scroll gesture has exactly one owner,
     /// selected by VISIBLE hit-testing ([`scroll_router::select_owner`]) —
     /// Ctrl/Cmd + wheel keeps board zoom precedence; otherwise the topmost
     /// inner frame scroller whose VISIBLE region (bounds ∩ ancestor clip
     /// masks, paint order and occlusion per GPUI's hit test) contains the
-    /// event position wins; otherwise the board owns the gesture (board
+    /// event position AND whose overflow axis can handle the gesture's
+    /// primary axis wins (single-axis scrollers are skipped when the
+    /// primary axis is orthogonal — vertical-only scrollers do not capture
+    /// horizontal board pans); otherwise the board owns the gesture (board
     /// background and non-scrolling frame content); where nothing visible
     /// is under the pointer (app chrome) there is no owner.
+    ///
+    /// Gesture-start latch: the owner is selected at the FIRST event of a
+    /// non-zoom scroll gesture (non-zero delta, no zoom modifier) and kept
+    /// fixed for the whole gesture. Content moving under the pointer —
+    /// whether the board is panning or an inner scroller is scrolling —
+    /// cannot change the owner mid-gesture. The latch expires after
+    /// [`SCROLL_GESTURE_TIMEOUT`] of inactivity, on a zero-delta event, on
+    /// a zoom modifier, or when gesture state is cleared (blur, tab
+    /// switch, project open).
     ///
     /// Returns `true` when the event was handled — zoom, or a manual scroll
     /// applied to the selected owner's handle — in which case `ScrollCapture`
@@ -1536,8 +1628,46 @@ impl CanvasView {
         };
         let zoom_modifier = event.modifiers.control || event.modifiers.platform;
 
+        // Compute the pixel delta early so owner selection can filter
+        // single-axis inner scrollers that cannot handle the gesture's
+        // primary axis (vertical-only scrollers ignore horizontal pans).
+        let delta = event.delta.pixel_delta(window.line_height());
+        let (delta_x, delta_y) = (delta.x.as_f32(), delta.y.as_f32());
+        let has_delta = delta_x != 0.0 || delta_y != 0.0;
+        let now = std::time::Instant::now();
+
+        // Gesture-start latch: a non-zoom scroll gesture with non-zero
+        // delta keeps the owner selected at its first event for the whole
+        // gesture, so content moving under the pointer (board pan or inner
+        // scroll) cannot change the owner mid-gesture. The latch expires
+        // after SCROLL_GESTURE_TIMEOUT of inactivity, zero-delta events,
+        // or a zoom modifier (which switches to the zoom path).
+        let latch_valid = !zoom_modifier
+            && has_delta
+            && self.scroll_gesture_owner.is_some()
+            && self
+                .scroll_gesture_last_instant
+                .is_some_and(|t| now.duration_since(t) < SCROLL_GESTURE_TIMEOUT);
+
+        // Zero-delta event: the gesture ended. Clear the latch and let the
+        // event propagate (no scrolling to apply).
+        if !has_delta {
+            self.scroll_gesture_owner = None;
+            self.scroll_gesture_last_instant = None;
+            return false;
+        }
+
+        // A zoom modifier switches to the zoom path; clear any scroll latch.
+        if zoom_modifier {
+            self.scroll_gesture_owner = None;
+            self.scroll_gesture_last_instant = None;
+        }
+
         // Phase 1: read-only hit-testing using an immutable borrow.
-        let (board_hovered, hovered_inners) = {
+        // Skipped entirely when the gesture latch is valid.
+        let (board_hovered, hovered_inners) = if latch_valid {
+            (false, Vec::new())
+        } else {
             let Some(state) = self.active_project_state() else {
                 return false;
             };
@@ -1547,7 +1677,7 @@ impl CanvasView {
                 .hitbox
                 .as_ref()
                 .is_some_and(|hitbox| hitbox.is_hovered_at(event.position, window));
-            let mut hovered_inners: Vec<(String, u64)> = Vec::new();
+            let mut hovered_inners: Vec<(String, u64, frame_render::OverflowMode)> = Vec::new();
             {
                 let registry = state.frame_scroll_handles.borrow();
                 for (key, entry) in registry.iter() {
@@ -1558,16 +1688,39 @@ impl CanvasView {
                     if let Some(hitbox) = &entry_state.hitbox
                         && hitbox.is_hovered_at(event.position, window)
                     {
-                        hovered_inners.push((key.clone(), entry_state.sequence));
+                        hovered_inners.push((key.clone(), entry_state.sequence, entry.mode));
                     }
                 }
             }
             (board_hovered, hovered_inners)
         };
 
-        let Some(owner) =
-            scroll_router::select_owner(zoom_modifier, board_hovered, &hovered_inners)
-        else {
+        // Determine the owner: from the latch when valid, otherwise from
+        // fresh hit-testing. Non-zoom scroll gestures latch their owner.
+        let owner = if latch_valid {
+            self.scroll_gesture_owner.clone()
+        } else {
+            let selected = scroll_router::select_owner(
+                zoom_modifier,
+                board_hovered,
+                &hovered_inners,
+                delta_x,
+                delta_y,
+            );
+            if !zoom_modifier {
+                self.scroll_gesture_owner = selected.clone();
+                self.scroll_gesture_last_instant = Some(now);
+            }
+            selected
+        };
+
+        // Update the latch timestamp while a non-zoom scroll gesture is
+        // active, keeping it alive across continuous trackpad events.
+        if !zoom_modifier && self.scroll_gesture_owner.is_some() {
+            self.scroll_gesture_last_instant = Some(now);
+        }
+
+        let Some(owner) = owner else {
             // No visible owner (app chrome or an occluded region):
             // propagate untouched, so events over the title bar, tabs or
             // dialogs are never consumed and never change scale/offset.
@@ -1608,25 +1761,33 @@ impl CanvasView {
 
         // Phase 2: single-owner manual scroll. Get a mutable borrow to
         // resolve the selected owner's handle and apply the native axis
-        // distribution.
+        // distribution. The clamp max is owner-specific: the board uses
+        // its handle's native max, while an inner entry uses its
+        // EFFECTIVE max — the custom-path override published at the
+        // custom prepaint when present (the native div prepaint never
+        // runs for a replaced custom scroller, so its handle's native
+        // max would be stale), else the handle's native max.
         let Some(state) = self.active_project_state_mut() else {
             return false;
         };
-        let (handle, mode) = match &owner {
-            scroll_router::ScrollOwner::Board => (
-                state
+        let (handle, mode, max) = match &owner {
+            scroll_router::ScrollOwner::Board => {
+                let handle = state
                     .scroll_handles
                     .entry(path.clone())
                     .or_insert_with(ScrollHandle::new)
-                    .clone(),
-                frame_render::OverflowMode::ScrollBoth,
-            ),
+                    .clone();
+                let max = handle.max_offset();
+                (handle, frame_render::OverflowMode::ScrollBoth, max)
+            }
             scroll_router::ScrollOwner::Inner(key) => {
-                let entry = state
-                    .frame_scroll_handles
-                    .borrow()
-                    .get(key)
-                    .map(|entry| (entry.handle.clone(), entry.mode));
+                let entry = state.frame_scroll_handles.borrow().get(key).map(|entry| {
+                    (
+                        entry.handle.clone(),
+                        entry.mode,
+                        entry.effective_max_offset(),
+                    )
+                });
                 let Some(entry) = entry else {
                     // The registry entry vanished mid-gesture (project
                     // open resets it): consume without scrolling so no
@@ -1636,10 +1797,8 @@ impl CanvasView {
                 entry
             }
         };
-        let delta = event.delta.pixel_delta(window.line_height());
-        let (dx, dy) = scroll_router::native_axis_delta(mode, delta.x.as_f32(), delta.y.as_f32());
+        let (dx, dy) = scroll_router::native_axis_delta(mode, delta_x, delta_y);
         let offset = handle.offset();
-        let max = handle.max_offset();
         let (nx, ny) = scroll_router::clamped_offset(
             (offset.x.as_f32(), offset.y.as_f32()),
             (dx, dy),
@@ -1833,20 +1992,24 @@ impl CanvasView {
     /// Clear all gesture state (wave 7). Called on canvas blur, window
     /// deactivation, tab switch, and successful project open so that
     /// space_held, pan_active, pan_button, pan_last_position,
-    /// pan_board_path and last_pinch_instant never go stale.
+    /// pan_board_path, last_pinch_instant, and the scroll gesture latch
+    /// never go stale.
     fn clear_gesture_state(&mut self, cx: &mut Context<Self>) {
         let changed = self.space_held
             || self.pan_active
             || self.pan_button.is_some()
             || self.pan_last_position.is_some()
             || self.pan_board_path.is_some()
-            || self.last_pinch_instant.is_some();
+            || self.last_pinch_instant.is_some()
+            || self.scroll_gesture_owner.is_some();
         self.space_held = false;
         self.pan_active = false;
         self.pan_button = None;
         self.pan_last_position = None;
         self.pan_board_path = None;
         self.last_pinch_instant = None;
+        self.scroll_gesture_owner = None;
+        self.scroll_gesture_last_instant = None;
         if changed {
             cx.notify();
         }
@@ -2179,7 +2342,7 @@ impl CanvasView {
     ///
     /// `colors` are the app theme's semantic color tokens, threaded in so
     /// the board canvas can paint its editor chrome (viewport surround,
-    /// grid, placement outlines and labels) without reaching into the
+    /// placement outlines and labels) without reaching into the
     /// context itself. IR content colors resolve inside the canvas from the
     /// project's IR theme/mode only.
     fn board_content(
@@ -2280,10 +2443,6 @@ impl CanvasView {
             board_canvas::virtual_content_bounds(&rects, viewport_w, viewport_h, scale);
         let scaled_content_w = virtual_bounds.width * scale;
         let scaled_content_h = virtual_bounds.height * scale;
-        // Screen offset of board coordinate (0, 0) inside the virtual
-        // content; placements and grid lines are shifted by it.
-        let content_offset_x = -virtual_bounds.origin_x * scale;
-        let content_offset_y = -virtual_bounds.origin_y * scale;
         let shifted_rects: Vec<board_canvas::PlacementRect> = rects
             .iter()
             .map(|r| board_canvas::PlacementRect {
@@ -2296,26 +2455,12 @@ impl CanvasView {
         // the semantic `background` token, so it follows the system
         // appearance. The IR no longer carries a board background.
         let board_bg = board_canvas::board_background(colors);
-        let board_bg_rgba: Rgba = board_bg.into();
 
         let mut content = div()
             .relative()
             .w(gpui_kit::px(scaled_content_w))
             .h(gpui_kit::px(scaled_content_h))
             .bg(board_bg);
-
-        if let Some(grid) = &board.grid {
-            if grid.visible && grid.size > 0 {
-                content = content.children(board_canvas::grid_lines(
-                    grid.size as f32 * scale,
-                    scaled_content_w,
-                    scaled_content_h,
-                    board_canvas::grid_color(board_bg_rgba, colors),
-                    content_offset_x,
-                    content_offset_y,
-                ));
-            }
-        }
 
         content = content.children(board.frames.iter().zip(shifted_rects.iter()).map(
             |(placement, rect)| {
@@ -2394,17 +2539,28 @@ impl CanvasView {
         // the code is exactly the previous behavior.
         //
         // SCOPE (prototype): when active, this hook replaces the WHOLE
-        // Div `content` — the board grid, the other placements and the
+        // Div `content` — the other placements and the
         // placement label/chip are NOT rendered; only the first
         // placement with a supported root (boxes + single-line text) is
         // drawn by the custom element. The placement OUTLINE is drawn
         // as a 1px screen-space hairline (1 GPUI logical px) at any
-        // zoom; IR box borders scale with the zoom. Preserving the grid,
-        // the other placements and the label/chip inside the existing
+        // zoom; IR box borders scale with the zoom. Preserving the
+        // other placements and the label/chip inside the existing
         // `content` div was NOT implemented (out of the authorized
         // scope).
         #[cfg(feature = "driver")]
         let content: gpui_kit::AnyElement = if custom_canvas::prototype_enabled() {
+            // Item 5: the custom path shares the view-owned inner scroll
+            // registry with the native emitter above (same keys, same
+            // retained handles). The native emission already ran for
+            // this frame and cleared any custom override; the custom
+            // path re-publishes its own metrics per scrollable node.
+            let mut entries = state.frame_scroll_handles.borrow_mut();
+            let mut registry = frame_render::ScrollRegistry {
+                entries: &mut entries,
+                board_path,
+                owner_counter: self.owner_counter.clone(),
+            };
             match custom_canvas::prototype_content(
                 project,
                 board,
@@ -2415,6 +2571,7 @@ impl CanvasView {
                 virtual_bounds.height,
                 state.generation,
                 colors,
+                &mut registry,
             ) {
                 Some(canvas) => canvas.into_any_element(),
                 None => content.into_any_element(),
@@ -3114,11 +3271,6 @@ mod tests {
                 assert_eq!(tree.selection, Some(hello_text.clone()));
                 for id in [
                     SelectionId::Placement("hello-mobile".into()).item_id(),
-                    SelectionId::Node {
-                        placement: "hello-mobile".into(),
-                        node: "root".into(),
-                    }
-                    .item_id(),
                     SelectionId::Node {
                         placement: "hello-mobile".into(),
                         node: "content".into(),
@@ -6186,6 +6338,21 @@ mod tests {
                     point(px(0.0), px(-30.0)),
                     "the scroller owns the gesture over its visible region"
                 );
+
+                // End the positive-control gesture: a zero-delta
+                // ScrollEvent takes handle_scroll_capture's zero-delta
+                // path, which clears the gesture-start latch, so the
+                // clipped-point dispatch below is a FRESH gesture with
+                // fresh hit-testing — not the latched scroller owner from
+                // the positive control.
+                dispatch_scroll(
+                    window,
+                    visible_point,
+                    gpui_kit::Modifiers::none(),
+                    gpui_kit::ScrollDelta::Pixels(point(px(0.0), px(0.0))),
+                    cx,
+                );
+                window.render_frame(cx);
 
                 // Regression: inside the scroller's raw bounds but in the
                 // ancestor-clipped-away region (frame y 350 > clip 300).

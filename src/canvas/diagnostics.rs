@@ -90,6 +90,9 @@ pub enum DiagnosticKind {
     /// `justify` on a `grid` container): identified instead of silently
     /// ignored; the normative grid documentation is unchanged.
     UnsupportedLayoutProp,
+    /// A node or root outside the disabled-by-default custom-canvas
+    /// prototype envelope.
+    PrototypeUnsupported,
 }
 
 impl DiagnosticKind {
@@ -125,6 +128,7 @@ impl DiagnosticKind {
             DiagnosticKind::UnsupportedBorderStyle => "unsupported-border-style",
             DiagnosticKind::UnsupportedGradientPaint => "unsupported-gradient-paint",
             DiagnosticKind::UnsupportedLayoutProp => "unsupported-layout-prop",
+            DiagnosticKind::PrototypeUnsupported => "prototype-unsupported",
         }
     }
 }
@@ -324,6 +328,7 @@ mod tests {
             DiagnosticKind::MisplacedPosition,
             DiagnosticKind::UnsupportedBorderStyle,
             DiagnosticKind::UnsupportedGradientPaint,
+            DiagnosticKind::PrototypeUnsupported,
         ];
         let mut names: Vec<&str> = kinds.iter().map(|k| k.as_str()).collect();
         let mut sorted = names.clone();

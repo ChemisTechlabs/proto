@@ -185,7 +185,9 @@ pub(crate) enum TreePanelState {
 
 /// The Tree panel (left dock, below Boards in the vertical split, wave D'):
 /// the declared component tree of the active board — one top-level row per
-/// placement, expanded into the referenced frame's declared node tree.
+/// placement. The placement row IS the frame representation: the frame's
+/// root node does not appear as a separate row; the root's declared
+/// children become the placement row's direct children.
 /// Built on the gpui-kit `Tree`/`TreeState` components; the retained
 /// `TreeState` lives in [`CanvasView`] and is rebuilt by
 /// [`CanvasView::sync_tree`] on active project/board changes. Clicking a row
