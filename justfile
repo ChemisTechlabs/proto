@@ -6,7 +6,7 @@ test:
     cargo test
 
 # Run the full test suite, including the canvas GUI tests and the
-# production UI integration tests (gated on the `driver` feature, which
+# UI integration tests (gated on the `driver` feature, which
 # enables gpui-kit's test-support module).
 test-gui:
     cargo test --features gui

@@ -90,8 +90,14 @@ pub enum DiagnosticKind {
     /// `justify` on a `grid` container): identified instead of silently
     /// ignored; the normative grid documentation is unchanged.
     UnsupportedLayoutProp,
-    /// A node or root outside the disabled-by-default custom-canvas
-    /// prototype envelope.
+    /// DEFENSIVE totality guard of the custom canvas engine (the sole
+    /// canvas content engine since the legacy Div emitter was removed):
+    /// plan-to-canvas conversion is total — the only `None` conversion
+    /// result is `NodePlan::Hidden`, which the planner filters out of
+    /// child lists and the placement builder handles separately — so no
+    /// real input produces this diagnostic. Kept so a future conversion
+    /// change fails loudly (identified fallback plus this diagnostic)
+    /// instead of panicking or silently dropping the placement.
     PrototypeUnsupported,
 }
 
@@ -128,7 +134,7 @@ impl DiagnosticKind {
             DiagnosticKind::UnsupportedBorderStyle => "unsupported-border-style",
             DiagnosticKind::UnsupportedGradientPaint => "unsupported-gradient-paint",
             DiagnosticKind::UnsupportedLayoutProp => "unsupported-layout-prop",
-            DiagnosticKind::PrototypeUnsupported => "prototype-unsupported",
+            DiagnosticKind::PrototypeUnsupported => "unsupported-placement-root",
         }
     }
 }

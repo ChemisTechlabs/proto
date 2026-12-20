@@ -4,9 +4,12 @@
 //! policy and the pure replication of GPUI's native per-axis scroll delta
 //! distribution, so both are unit-testable without a window. The canvas
 //! view (`src/canvas/mod.rs`) resolves VISIBLE hit-testing through GPUI's
-//! own hit test (each scrollable container registers a hitbox at prepaint
-//! via `OwnerHitbox`; `Hitbox::is_hovered_at` respects content masks —
-//! ancestor clipping — and paint order with BlockMouse occlusion), passes
+//! own hit test (the board scroll area registers a hitbox at prepaint
+//! via `OwnerHitbox`; inner frame scrollers register through the canvas
+//! engine's scroller prepaint via `OwnerHitState::register` — the same
+//! helper, since the legacy Div emitter was deleted;
+//! `Hitbox::is_hovered_at` respects content masks — ancestor clipping —
+//! and paint order with BlockMouse occlusion), passes
 //! the hover results into [`select_owner`], and applies the resulting
 //! delta to the selected owner's `ScrollHandle`.
 //!
@@ -49,7 +52,7 @@
 //! the smaller component is zeroed (a tie zeroes x). The router must
 //! match this so manual routing is behavior-identical to native scrolling.
 
-use super::frame_render::OverflowMode;
+use super::frame_plan::OverflowMode;
 
 /// The selected owner of one scroll gesture.
 #[derive(Debug, Clone, PartialEq, Eq)]

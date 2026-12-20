@@ -125,21 +125,29 @@
 //! theme/mode. Every unsupported or malformed input produces a diagnostic
 //! with a stable node path and a documented fallback — never a panic.
 //!
-//! Wave 9 ([`frame_render`]) consumes that foundation for structural
-//! rendering: each resolved board placement renders its frame root as real
-//! content — `page`/`container` boxes (row/column/grid/stack layout,
-//! fixed/fill/hug sizing, min/max, gap/padding/margin, align/justify,
-//! stack anchor/offset, scroll none/vertical/horizontal/both with clipping
-//! and resolved `style.scrollbar` presentation) and `text` leaves with
-//! real content and resolved paint. All IR geometry scales with the canvas
-//! zoom; app chrome does not. Unsupported node types (interactive
-//! primitives, image, overlay, component instances — Waves 11-13) render
-//! identified placeholders with diagnostics. Unresolved placements keep
-//! the wave-3 rectangle/label/indicator behavior. The renderer is split
-//! into a pure, unit-tested plan ([`frame_render::plan_frame`]) and a thin
-//! GPUI emission ([`frame_render::emit_node`]). Frame states/breakpoints/
-//! component expansion remain Wave 11, select options/interactive
-//! primitives Wave 12.
+//! Wave 9 consumes that foundation for structural rendering: each
+//! resolved board placement renders its frame root as real content —
+//! `page`/`container` boxes (row/column/grid/stack layout, fixed/fill/hug
+//! sizing, min/max, gap/padding/margin, align/justify, stack anchor/offset,
+//! scroll none/vertical/horizontal/both with clipping and resolved
+//! `style.scrollbar` presentation) and `text` leaves with real content and
+//! resolved paint. All IR geometry scales with the canvas zoom; app chrome
+//! does not. Unsupported node types (interactive primitives, image,
+//! overlay, component instances — Waves 11-13) render identified
+//! placeholders with diagnostics. Unresolved placements keep the wave-3
+//! rectangle/label/indicator behavior. Frame states/breakpoints/component
+//! expansion remain Wave 11, select options/interactive primitives Wave 12.
+//!
+//! Canvas-engine migration (phases 1-3, final): the pure, unit-tested
+//! planner, plan types, element-id helpers and the view-owned inner scroll
+//! registry were extracted to [`frame_plan`]; the legacy thin GPUI Div
+//! emitter (`frame_render`) is DELETED — the application-rendered
+//! paint-only engine (`custom_canvas`, private) is now the default and
+//! only board content construction under the plain `gui` feature, with no
+//! environment variable or renderer-selection switch.
+//! `custom_canvas::prototype_content` is total (empty boards yield an
+//! empty content root), so no fallback path exists; window tests remain
+//! gated on the `driver` feature.
 //!
 //! Gated behind the `gui` cargo feature (see `src/lib.rs`); default builds
 //! stay free of GUI dependencies.
@@ -175,16 +183,19 @@ mod board_canvas;
 pub mod diagnostics;
 pub mod eval;
 pub mod eval_nodes;
-pub mod frame_render;
+pub mod frame_plan;
 pub mod presentation;
 pub mod scroll_router;
 pub mod viewport;
 
-// Wave A2 prototype: the custom application-rendered canvas element.
-// Compiled only with the non-default `driver` feature; active only when
-// PROTO_CANVAS_CUSTOM_CANVAS_PROTOTYPE=1 is set (see `custom_canvas`).
+// The application-rendered (paint-only) canvas engine. Since phase 3 of
+// the canvas-engine migration (final) this is the DEFAULT and ONLY board
+// content construction under the plain `gui` feature:
+// `render_board_canvas` builds all board content through
+// `custom_canvas::prototype_content`, which is total (empty boards yield
+// an empty content root); the legacy native Div emitter (`frame_render`)
+// is deleted and no fallback path or renderer-selection switch exists.
 // Private on purpose: no new public API.
-#[cfg(feature = "driver")]
 mod custom_canvas;
 mod panels;
 mod tree_model;
@@ -231,7 +242,7 @@ fn log_render_diagnostics(diags: &diagnostics::RenderDiagnostics, id_prefix: &st
         // projects from suppressing each other in the dedupe set.
         let key = (
             d.kind().as_str().to_string(),
-            frame_render::namespaced_element_id(id_prefix, d.node_path()),
+            frame_plan::namespaced_element_id(id_prefix, d.node_path()),
         );
         let is_new = LOGGED.with(|logged| logged.borrow_mut().insert(key.clone()));
         if is_new {
@@ -377,19 +388,18 @@ pub(crate) struct OwnerHitState {
     sequence: u64,
 }
 
-/// Custom-path scroll metrics published by the prototype canvas at
+/// Custom-path scroll metrics published by the canvas engine at
 /// prepaint and read by the scroll router at event time (item 5). All
 /// values are SCREEN px. Cloneable: the `Rc`s are shared between the
-/// registry entry, the custom canvas tree and the native scrollbar
+/// registry entry, the canvas tree and the native scrollbar
 /// handle the canvas drives, so one prepaint publish is visible to
-/// every reader without re-registration. The native path never writes
-/// these: a native div prepaint publishes bounds/max into the
-/// `ScrollHandle` itself, which is why the router reads
-/// [`frame_render::FrameScrollEntry::effective_max_offset`].
+/// every reader without re-registration. Since phase 3 the canvas
+/// engine is the only writer of these (the native Div emitter is
+/// deleted), which is why the router reads
+/// [`frame_plan::FrameScrollEntry::effective_max_offset`].
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CustomScrollMetrics {
     /// The scroller's viewport bounds in screen px (its border box).
-    #[cfg(feature = "driver")]
     pub viewport: std::rc::Rc<std::cell::RefCell<Bounds<Pixels>>>,
     /// The maximum scroll offset in screen px (>= 0 per axis).
     pub max_offset: std::rc::Rc<std::cell::RefCell<Point<Pixels>>>,
@@ -398,24 +408,28 @@ pub(crate) struct CustomScrollMetrics {
 impl OwnerHitState {
     /// The last registered paint-order sequence (higher = painted later
     /// = topmost). Read by custom-canvas tests; the router reads the fields
-    /// directly.
-    #[cfg(all(test, feature = "driver"))]
+    /// directly. Only the driver-gated window tests read these accessors,
+    /// so non-`driver` test builds allow the resulting dead code.
+    #[cfg(test)]
+    #[cfg_attr(not(feature = "driver"), allow(dead_code))]
     pub(crate) fn sequence(&self) -> u64 {
         self.sequence
     }
 
     /// The last registered hitbox (visible region = bounds ∩ content
     /// mask). Read by custom-canvas tests; the router reads the fields
-    /// directly.
-    #[cfg(all(test, feature = "driver"))]
+    /// directly. Only the driver-gated window tests read these accessors,
+    /// so non-`driver` test builds allow the resulting dead code.
+    #[cfg(test)]
+    #[cfg_attr(not(feature = "driver"), allow(dead_code))]
     pub(crate) fn hitbox(&self) -> Option<gpui_kit::Hitbox> {
         self.hitbox.clone()
     }
     /// Register the visible-region hitbox and allocate the paint-order
     /// sequence, in tree order (parents before children). Shared by
-    /// [`OwnerHitbox`] (native path) and the custom canvas scroller
-    /// prepaint (item 5), so both paths feed the same router state and
-    /// the same sequence counter. Must run during prepaint:
+    /// [`OwnerHitbox`] (the board scroll area) and the canvas engine's
+    /// scroller prepaint (item 5), so both feed the same router state
+    /// and the same sequence counter. Must run during prepaint:
     /// `insert_hitbox` captures the content mask active at insertion
     /// (ancestor clipping) and asserts the prepaint phase
     /// (gpui-0.3.0 window.rs:6284-6294).
@@ -614,7 +628,7 @@ pub struct ProjectState {
     /// namespaced element id. Lives behind a `RefCell` so the `&self`
     /// render path can retain handles.
     pub(crate) frame_scroll_handles:
-        std::cell::RefCell<std::collections::HashMap<String, frame_render::FrameScrollEntry>>,
+        std::cell::RefCell<std::collections::HashMap<String, frame_plan::FrameScrollEntry>>,
     /// Hitbox state of this project's ACTIVE board scroll area, filled at
     /// prepaint and read by the scroll router at event time.
     pub(crate) board_owner: std::rc::Rc<std::cell::RefCell<OwnerHitState>>,
@@ -1677,7 +1691,7 @@ impl CanvasView {
                 .hitbox
                 .as_ref()
                 .is_some_and(|hitbox| hitbox.is_hovered_at(event.position, window));
-            let mut hovered_inners: Vec<(String, u64, frame_render::OverflowMode)> = Vec::new();
+            let mut hovered_inners: Vec<(String, u64, frame_plan::OverflowMode)> = Vec::new();
             {
                 let registry = state.frame_scroll_handles.borrow();
                 for (key, entry) in registry.iter() {
@@ -1778,7 +1792,7 @@ impl CanvasView {
                     .or_insert_with(ScrollHandle::new)
                     .clone();
                 let max = handle.max_offset();
-                (handle, frame_render::OverflowMode::ScrollBoth, max)
+                (handle, frame_plan::OverflowMode::ScrollBoth, max)
             }
             scroll_router::ScrollOwner::Inner(key) => {
                 let entry = state.frame_scroll_handles.borrow().get(key).map(|entry| {
@@ -2390,10 +2404,12 @@ impl CanvasView {
     /// it. Title bar, tabs and dialogs are outside this region and stay at
     /// fixed scale.
     ///
-    /// Wave 9: each resolved placement renders its frame root as real
-    /// structural content inside the placement outline
-    /// ([`frame_render`]); unresolved placements keep the wave-3 rectangle,
-    /// label and indicator behavior ([`board_canvas::placement_rect_element`]).
+    /// Waves 8-9 + canvas-engine migration (final): each resolved
+    /// placement renders its frame root as real structural content inside
+    /// the placement outline, built by the custom paint engine
+    /// (`custom_canvas::prototype_content`) from the shared planner
+    /// ([`frame_plan::plan_frame`]); rect-only/unresolved placements keep
+    /// the wave-3 rectangle, label chip and indicator treatment.
     fn render_board_canvas(
         &self,
         state: &ProjectState,
@@ -2441,8 +2457,6 @@ impl CanvasView {
         };
         let virtual_bounds =
             board_canvas::virtual_content_bounds(&rects, viewport_w, viewport_h, scale);
-        let scaled_content_w = virtual_bounds.width * scale;
-        let scaled_content_h = virtual_bounds.height * scale;
         let shifted_rects: Vec<board_canvas::PlacementRect> = rects
             .iter()
             .map(|r| board_canvas::PlacementRect {
@@ -2451,78 +2465,6 @@ impl CanvasView {
                 ..r.clone()
             })
             .collect();
-        // Editor-owned app chrome: the board canvas content background is
-        // the semantic `background` token, so it follows the system
-        // appearance. The IR no longer carries a board background.
-        let board_bg = board_canvas::board_background(colors);
-
-        let mut content = div()
-            .relative()
-            .w(gpui_kit::px(scaled_content_w))
-            .h(gpui_kit::px(scaled_content_h))
-            .bg(board_bg);
-
-        content = content.children(board.frames.iter().zip(shifted_rects.iter()).map(
-            |(placement, rect)| {
-                let fill = board_canvas::surface_fill(project, placement)
-                    .unwrap_or(board_canvas::SURFACE_FILL_FALLBACK);
-                let scaled = board_canvas::scale_rect(rect, scale);
-                let frame = project
-                    .workspace
-                    .frames
-                    .iter()
-                    .find(|(path, _)| path == &placement.frame)
-                    .map(|(_, frame)| frame);
-                match (rect.resolved, frame) {
-                    (true, Some(frame)) => {
-                        // Wave 9: evaluate and render the frame root inside
-                        // the placement, scaled by the canvas zoom. Every
-                        // emitted id is namespaced by the placement prefix
-                        // (project generation + board path + placement id).
-                        let id_prefix = frame_render::placement_id_prefix(
-                            state.generation,
-                            board_path,
-                            &placement.id,
-                        );
-                        let ctx = eval::EvalContext::new(
-                            &project.workspace,
-                            &project.themes,
-                            &placement.frame,
-                            frame,
-                            Some(placement),
-                        );
-                        let mut diags = diagnostics::RenderDiagnostics::new();
-                        let plan = frame_render::plan_frame(&ctx, scale, &id_prefix, &mut diags);
-                        log_render_diagnostics(&diags, &id_prefix);
-                        let rendered = {
-                            let mut entries = state.frame_scroll_handles.borrow_mut();
-                            let mut registry = frame_render::ScrollRegistry {
-                                entries: &mut entries,
-                                board_path,
-                                owner_counter: self.owner_counter.clone(),
-                            };
-                            frame_render::emit_node(
-                                &plan,
-                                &frame_render::ParentCtx::Viewport,
-                                &mut registry,
-                            )
-                        };
-                        board_canvas::placement_frame_element(
-                            &scaled, fill, colors, rendered, &id_prefix,
-                        )
-                    }
-                    _ => {
-                        let id_prefix = frame_render::placement_id_prefix(
-                            state.generation,
-                            board_path,
-                            &placement.id,
-                        );
-                        board_canvas::placement_rect_element(&scaled, fill, colors, &id_prefix)
-                    }
-                }
-            },
-        ));
-
         // Per-board scroll handle: each board retains its own ScrollHandle
         // keyed by stable board path, so switching tabs restores that
         // board's own offset. The ElementId is namespaced by project
@@ -2530,38 +2472,33 @@ impl CanvasView {
         // GPUI does not share element state across boards or project
         // reopens. Handles are pre-created on project open; fall back to
         // a fresh handle if somehow missing.
-        let scroll_element_id = frame_render::board_scroll_element_id(state.generation, board_path);
-        // Wave A2 prototype hook: when the `driver` feature is compiled in
-        // AND PROTO_CANVAS_CUSTOM_CANVAS_PROTOTYPE=1 is set, the board
-        // content comes from the custom application-rendered canvas
-        // element (`custom_canvas`) instead of the Div-based content built
-        // above. Disabled by default: without the feature or the variable
-        // the code is exactly the previous behavior.
+        let scroll_element_id = frame_plan::board_scroll_element_id(state.generation, board_path);
+        // Canvas-engine migration phase 3 (final): the custom paint-only
+        // engine (`custom_canvas`) is the ONLY board content construction
+        // — the legacy native Div emitter (`frame_render`) is deleted and
+        // no eager native build runs anymore. `prototype_content` is
+        // total: it always returns a canvas (an empty board yields an
+        // empty content root with zero placement children), so no
+        // fallback path exists. The custom engine renders ALL placements
+        // in board order (rect-only placements get a screen-space chip,
+        // multiline text is supported); the placement outline is a 1px
+        // screen-space hairline at any zoom while IR box borders scale
+        // with the zoom.
         //
-        // SCOPE (prototype): when active, this hook replaces the WHOLE
-        // Div `content` — the other placements and the
-        // placement label/chip are NOT rendered; only the first
-        // placement with a supported root (boxes + single-line text) is
-        // drawn by the custom element. The placement OUTLINE is drawn
-        // as a 1px screen-space hairline (1 GPUI logical px) at any
-        // zoom; IR box borders scale with the zoom. Preserving the
-        // other placements and the label/chip inside the existing
-        // `content` div was NOT implemented (out of the authorized
-        // scope).
-        #[cfg(feature = "driver")]
-        let content: gpui_kit::AnyElement = if custom_canvas::prototype_enabled() {
-            // Item 5: the custom path shares the view-owned inner scroll
-            // registry with the native emitter above (same keys, same
-            // retained handles). The native emission already ran for
-            // this frame and cleared any custom override; the custom
-            // path re-publishes its own metrics per scrollable node.
+        // Item 5: the custom path owns the view-owned inner scroll
+        // registry (same keys, same retained handles).
+        // `patch_scroll_handles` is the registry's only writer since the
+        // native emitter was deleted, so the old override-clearing
+        // semantics are gone: with a single total engine there is no
+        // second writer and no fallback frame that skips registry writes.
+        let content: gpui_kit::AnyElement = {
             let mut entries = state.frame_scroll_handles.borrow_mut();
-            let mut registry = frame_render::ScrollRegistry {
+            let mut registry = frame_plan::ScrollRegistry {
                 entries: &mut entries,
                 board_path,
                 owner_counter: self.owner_counter.clone(),
             };
-            match custom_canvas::prototype_content(
+            custom_canvas::prototype_content(
                 project,
                 board,
                 board_path,
@@ -2572,15 +2509,21 @@ impl CanvasView {
                 state.generation,
                 colors,
                 &mut registry,
-            ) {
-                Some(canvas) => canvas.into_any_element(),
-                None => content.into_any_element(),
-            }
-        } else {
-            content.into_any_element()
+            )
+            .into_any_element()
         };
-        #[cfg(not(feature = "driver"))]
-        let content: gpui_kit::AnyElement = content.into_any_element();
+        // Editor-owned app chrome: the board canvas content background is
+        // the semantic `background` token, so it follows the system
+        // appearance. The IR no longer carries a board background; the
+        // custom canvas root paints no background of its own, so this
+        // shows through wherever no placement covers it.
+        // Token contract (pinning test declined: gpui-kit test support
+        // does not inspect painted backgrounds, and this wiring is an
+        // inline `.bg(...)` with no helper to extract without changing
+        // production code): the scroll area paints `colors.background`,
+        // the same semantic token the deleted content div used; the
+        // custom canvas root must keep painting no background of its own
+        // so this token shows through.
         let scroll_area = div()
             .id(scroll_element_id)
             .flex_1()
@@ -2728,8 +2671,7 @@ impl CanvasView {
     /// Test helper: access the active project's frame scroll registry.
     fn test_frame_scroll_handles(
         &self,
-    ) -> &std::cell::RefCell<std::collections::HashMap<String, frame_render::FrameScrollEntry>>
-    {
+    ) -> &std::cell::RefCell<std::collections::HashMap<String, frame_plan::FrameScrollEntry>> {
         &self
             .active_project_state()
             .expect("no active project in test")
@@ -3047,6 +2989,23 @@ mod tests {
     /// dispatch real key events.
     ///
     /// Run with: `cargo test --features driver`
+    ///
+    /// Canvas-engine migration (phases 2-3, final): the custom paint
+    /// engine is the only renderer, so these tests previously asserted
+    /// native-emitter behavior. Inner scroller geometry is read via
+    /// [`scroller_viewport_bounds`] (the entry's `CustomScrollMetrics`
+    /// viewport; the retained handle's own bounds stay stale because no
+    /// native div prepaint runs anymore), and offsets via the shared
+    /// retained handles. Assertions deleted because they have no
+    /// custom-engine equivalent:
+    /// - `pan_invalidates_cached_canvas_panel_production`: the native
+    ///   emitter Label element lookup (by emitter element id) and its
+    ///   position-delta assertion were deleted — the custom engine paints
+    ///   glyphs directly and creates no Label elements, and its canvas
+    ///   element is not registered in gpui-kit's element-observation map.
+    ///   The test keeps its engine-agnostic coverage: the pan gesture must
+    ///   update the board's model offset immediately by the drag delta,
+    ///   and the notification-scheduled draw must not reset it.
     #[cfg(all(test, feature = "driver"))]
     mod production_tests {
         use super::*;
@@ -4019,27 +3978,25 @@ mod tests {
         /// Regression: a pan changes the scroll offset immediately, but the
         /// cached canvas panel must also repaint so the rendered content
         /// moves by the same delta in the notification-scheduled frame.
+        ///
+        /// Phase 2 migration: the original test also looked up a native
+        /// emitter Label element by its emitter element id and asserted
+        /// its position delta after the scheduled draw. That assertion is
+        /// DELETED: the custom engine paints glyphs directly and creates
+        /// no Label elements, and the custom canvas element is not
+        /// registered in gpui-kit's element-observation map, so the
+        /// native element-id lookup has no custom-engine equivalent (the
+        /// custom engine's per-node paint positions are only observable
+        /// through its test-only `Probe`, which the production hook does
+        /// not attach). What remains is engine-agnostic: the pan gesture
+        /// must update the board's model offset immediately by the drag
+        /// delta, and the notification-scheduled draw must run without
+        /// resetting that model state.
         #[gpui_kit::test]
         async fn pan_invalidates_cached_canvas_panel_production(cx: &mut TestAppContext) {
             let (window_handle, view) = open_hello_project(cx).await;
-            let label_id = cx.update(|cx| {
-                let generation = view
-                    .read(cx)
-                    .active_project_state()
-                    .expect("active project")
-                    .generation;
-                let prefix = frame_render::placement_id_prefix(
-                    generation,
-                    "hello.board.json",
-                    "hello-mobile",
-                );
-                let element_id =
-                    frame_render::namespaced_element_id(&prefix, "root/content/hello-text");
-                frame_render::namespaced_element_id(&element_id, "text")
-            });
-            let label_id = gpui_kit::ElementId::Name(label_id.into());
 
-            let (start, end, offset_before, label_before) = cx
+            let (start, end, offset_before) = cx
                 .update_window(window_handle, |_any_view, window, cx| {
                     // Focus before the baseline so the canvas focus ring is
                     // already painted; mouse down must not add a 2px layout
@@ -4063,8 +4020,7 @@ mod tests {
                         .scroll_handle_read("hello.board.json")
                         .expect("scroll handle exists")
                         .offset();
-                    let label_before = window.find(label_id.clone()).bounds();
-                    (start, end, offset_before, label_before)
+                    (start, end, offset_before)
                 })
                 .unwrap();
 
@@ -4107,14 +4063,19 @@ mod tests {
             );
 
             cx.update_window(window_handle, |_any_view, window, cx| {
-                // Deliberately no `refresh()` / `render_frame()`.
+                // Deliberately no `refresh()` / `render_frame()`: this is
+                // the frame scheduled by the pan notification alone. The
+                // draw must run cleanly and must not reset the model
+                // offset the gesture just wrote.
                 window.draw(cx).clear(cx);
-                let label_after = window.find(label_id.clone()).bounds();
-                let dx = label_after.origin.x.as_f32() - label_before.origin.x.as_f32();
-                let dy = label_after.origin.y.as_f32() - label_before.origin.y.as_f32();
-                assert!(
-                    (dx - 60.0).abs() < 1.0 && (dy - 40.0).abs() < 1.0,
-                    "painted content must follow the pan: expected delta (60, 40), got ({dx}, {dy}); before {label_before:?}, after {label_after:?}"
+                let offset_after_draw = view
+                    .read(cx)
+                    .scroll_handle_read("hello.board.json")
+                    .expect("scroll handle exists")
+                    .offset();
+                assert_eq!(
+                    offset_after_draw, offset_after_event,
+                    "the scheduled draw must not reset the panned model offset"
                 );
             })
             .unwrap();
@@ -5301,9 +5262,9 @@ mod tests {
         /// namespaced element id (`placement_id_prefix` + node path)
         /// combined injectively with the `scroll` suffix.
         fn inner_scroll_key(generation: u64, board_path: &str, placement_id: &str) -> String {
-            let prefix = frame_render::placement_id_prefix(generation, board_path, placement_id);
-            let element_id = frame_render::namespaced_element_id(&prefix, "root/scroller");
-            frame_render::scroll_registry_key(&element_id)
+            let prefix = frame_plan::placement_id_prefix(generation, board_path, placement_id);
+            let element_id = frame_plan::namespaced_element_id(&prefix, "root/scroller");
+            frame_plan::scroll_registry_key(&element_id)
         }
 
         /// Review regression test: two boards reuse the same placement id
@@ -5568,9 +5529,9 @@ mod tests {
 
         /// Registry key of one router-fixture inner scroller node.
         fn router_scroll_key(generation: u64, node_path: &str) -> String {
-            let prefix = frame_render::placement_id_prefix(generation, "router.board.json", "main");
-            let element_id = frame_render::namespaced_element_id(&prefix, node_path);
-            frame_render::scroll_registry_key(&element_id)
+            let prefix = frame_plan::placement_id_prefix(generation, "router.board.json", "main");
+            let element_id = frame_plan::namespaced_element_id(&prefix, node_path);
+            frame_plan::scroll_registry_key(&element_id)
         }
 
         /// Read a router-fixture inner handle by node path.
@@ -5588,6 +5549,51 @@ mod tests {
                 .unwrap_or_else(|| panic!("inner scroll handle retained for {node_path}"))
         }
 
+        /// Clone one inner-scroll registry entry by key.
+        fn frame_scroll_entry(
+            view: &gpui_kit::Entity<CanvasView>,
+            cx: &gpui_kit::App,
+            key: &str,
+        ) -> frame_plan::FrameScrollEntry {
+            view.read(cx)
+                .test_frame_scroll_handles()
+                .borrow()
+                .get(key)
+                .cloned()
+                .unwrap_or_else(|| panic!("inner scroll entry retained for {key}"))
+        }
+
+        /// SCREEN viewport bounds of one inner scroller.
+        ///
+        /// Since phase 3 the custom paint engine is the ONLY renderer:
+        /// its prepaint publishes the scroller's screen viewport bounds
+        /// and max offset into the entry's [`CustomScrollMetrics`], so
+        /// the retained handle's own `bounds()`/`max_offset()` stay
+        /// empty/stale (no native div prepaint runs anymore). Read the
+        /// custom metrics when present, else fall back to the handle.
+        fn scroller_viewport_bounds(
+            entry: &frame_plan::FrameScrollEntry,
+        ) -> Bounds<gpui_kit::Pixels> {
+            match &entry.custom_metrics {
+                Some(metrics) => *metrics.viewport.borrow(),
+                None => entry.handle.bounds(),
+            }
+        }
+
+        /// [`scroller_viewport_bounds`] for a router-fixture node path.
+        fn router_bounds(
+            view: &gpui_kit::Entity<CanvasView>,
+            cx: &gpui_kit::App,
+            generation: u64,
+            node_path: &str,
+        ) -> Bounds<gpui_kit::Pixels> {
+            scroller_viewport_bounds(&frame_scroll_entry(
+                view,
+                cx,
+                &router_scroll_key(generation, node_path),
+            ))
+        }
+
         /// Wave A2: an unmodified wheel over an inner frame scroller moves
         /// ONLY that scroller — the topmost hovered owner wins over the
         /// outer scroller and the board, and the event is consumed (no
@@ -5603,7 +5609,7 @@ mod tests {
                 let generation = view.read(cx).active_project_state().unwrap().generation;
                 let inner = router_handle(&view, cx, generation, "root/outer/inner");
                 let outer = router_handle(&view, cx, generation, "root/outer");
-                let inner_bounds = inner.bounds();
+                let inner_bounds = router_bounds(&view, cx, generation, "root/outer/inner");
                 assert!(
                     inner_bounds.size.height.as_f32() > 0.0,
                     "inner scroller bounds resolved"
@@ -5660,7 +5666,7 @@ mod tests {
                 let generation = view.read(cx).active_project_state().unwrap().generation;
                 let inner = router_handle(&view, cx, generation, "root/outer/inner");
                 let outer = router_handle(&view, cx, generation, "root/outer");
-                let outer_bounds = outer.bounds();
+                let outer_bounds = router_bounds(&view, cx, generation, "root/outer");
                 // Inside the outer viewport (200 tall) but below the inner
                 // viewport (100 tall): only the outer scroller contains it.
                 let at = point(
@@ -5668,7 +5674,7 @@ mod tests {
                     px(outer_bounds.origin.y.as_f32() + 150.0),
                 );
                 assert!(
-                    !inner.bounds().contains(&at),
+                    !router_bounds(&view, cx, generation, "root/outer/inner").contains(&at),
                     "precondition: point is outside the inner scroller"
                 );
 
@@ -5718,7 +5724,7 @@ mod tests {
                 let board_start = settle_board(window, cx, &view, "router.board.json");
                 let generation = view.read(cx).active_project_state().unwrap().generation;
                 let outer = router_handle(&view, cx, generation, "root/outer");
-                let outer_bounds = outer.bounds();
+                let outer_bounds = router_bounds(&view, cx, generation, "root/outer");
                 // The `plain` container sits at frame y 200..260, below the
                 // outer scroller viewport (200 tall): inside the frame root
                 // (non-scrolling content) but outside every scroller.
@@ -5860,14 +5866,14 @@ mod tests {
                 window.render_frame(cx);
                 assert_eq!(inner.offset(), point(px(0.0), px(-60.0)));
 
-                let inner_bounds = inner.bounds();
+                let inner_bounds = router_bounds(&view, cx, generation, "root/outer/inner");
                 let at = point(
                     px(inner_bounds.origin.x.as_f32() + inner_bounds.size.width.as_f32() / 2.0),
                     px(inner_bounds.origin.y.as_f32() + inner_bounds.size.height.as_f32() / 2.0),
                 );
                 // Scroll further down (negative delta.y): the inner scroller
                 // is already at its limit and clamps; the board must not move.
-                dispatch_scroll(
+                let result = dispatch_scroll(
                     window,
                     at,
                     gpui_kit::Modifiers::none(),
@@ -5876,6 +5882,13 @@ mod tests {
                 );
                 window.render_frame(cx);
 
+                // The gesture must actually be routed to (and consumed by)
+                // the inner scroller — otherwise the offset assertions below
+                // would pass vacuously with the point missing every owner.
+                assert!(
+                    !result.propagate,
+                    "the inner scroller owns the gesture even at its limit"
+                );
                 assert_eq!(
                     inner.offset(),
                     point(px(0.0), px(-60.0)),
@@ -5907,7 +5920,7 @@ mod tests {
                 window.render_frame(cx);
                 let generation = view.read(cx).active_project_state().unwrap().generation;
                 let inner = router_handle(&view, cx, generation, "root/outer/inner");
-                let inner_bounds = inner.bounds();
+                let inner_bounds = router_bounds(&view, cx, generation, "root/outer/inner");
                 let at = point(
                     px(inner_bounds.origin.x.as_f32() + inner_bounds.size.width.as_f32() / 2.0),
                     px(inner_bounds.origin.y.as_f32() + inner_bounds.size.height.as_f32() / 2.0),
@@ -5991,13 +6004,14 @@ mod tests {
                     .get(&key_b)
                     .map(|entry| entry.handle.clone())
                     .expect("board B inner handle retained");
+                let bounds_a = scroller_viewport_bounds(&frame_scroll_entry(&view, cx, &key_a));
+                let bounds_b = scroller_viewport_bounds(&frame_scroll_entry(&view, cx, &key_b));
                 assert_eq!(
-                    handle_a.bounds(),
-                    handle_b.bounds(),
+                    bounds_a, bounds_b,
                     "precondition: stale and live bounds are identical (same frame/placement)"
                 );
 
-                let bounds = handle_b.bounds();
+                let bounds = bounds_b;
                 let at = point(
                     px(bounds.origin.x.as_f32() + bounds.size.width.as_f32() / 2.0),
                     px(bounds.origin.y.as_f32() + bounds.size.height.as_f32() / 2.0),
@@ -6047,7 +6061,7 @@ mod tests {
                     .get(&key)
                     .map(|entry| entry.handle.clone())
                     .expect("inner handle retained");
-                let bounds = handle.bounds();
+                let bounds = scroller_viewport_bounds(&frame_scroll_entry(&view, cx, &key));
                 let at = point(
                     px(bounds.origin.x.as_f32() + bounds.size.width.as_f32() / 2.0),
                     px(bounds.origin.y.as_f32() + bounds.size.height.as_f32() / 2.0),
@@ -6091,7 +6105,7 @@ mod tests {
                     point(px(0.0), px(0.0)),
                     "the reopened project starts at offset zero"
                 );
-                let new_bounds = new_handle.bounds();
+                let new_bounds = scroller_viewport_bounds(&frame_scroll_entry(&view, cx, &new_key));
                 let at = point(
                     px(new_bounds.origin.x.as_f32() + new_bounds.size.width.as_f32() / 2.0),
                     px(new_bounds.origin.y.as_f32() + new_bounds.size.height.as_f32() / 2.0),
@@ -6294,9 +6308,8 @@ mod tests {
             cx.update_window(window_handle, |_any_view, window, cx| {
                 let board_start = settle_board(window, cx, &view, "clip.board.json");
                 let generation = view.read(cx).active_project_state().unwrap().generation;
-                let prefix =
-                    frame_render::placement_id_prefix(generation, "clip.board.json", "top");
-                let key = frame_render::scroll_registry_key(&frame_render::namespaced_element_id(
+                let prefix = frame_plan::placement_id_prefix(generation, "clip.board.json", "top");
+                let key = frame_plan::scroll_registry_key(&frame_plan::namespaced_element_id(
                     &prefix,
                     "root/late",
                 ));
@@ -6310,7 +6323,7 @@ mod tests {
                 let board_origin = scroll_bounds(&view, cx, "clip.board.json").origin;
                 let frame_x = board_origin.x.as_f32();
                 let frame_y = board_origin.y.as_f32();
-                let late_bounds = late.bounds();
+                let late_bounds = scroller_viewport_bounds(&frame_scroll_entry(&view, cx, &key));
                 // The scroller sits at frame y 250..450; the frame root
                 // clips at y 300, so only 250..300 is visible.
                 assert!(
@@ -6407,12 +6420,12 @@ mod tests {
                 let board_start = settle_board(window, cx, &view, "overlap.board.json");
                 let generation = view.read(cx).active_project_state().unwrap().generation;
                 let key_for = |placement: &str| {
-                    let prefix = frame_render::placement_id_prefix(
+                    let prefix = frame_plan::placement_id_prefix(
                         generation,
                         "overlap.board.json",
                         placement,
                     );
-                    frame_render::scroll_registry_key(&frame_render::namespaced_element_id(
+                    frame_plan::scroll_registry_key(&frame_plan::namespaced_element_id(
                         &prefix, "root/s",
                     ))
                 };
@@ -6424,10 +6437,13 @@ mod tests {
                         .map(|entry| entry.handle.clone())
                         .expect("scroller handle retained")
                 };
-                let bottom = handle_of(&key_for("a-bottom"));
-                let top = handle_of(&key_for("z-top"));
-                let bottom_bounds = bottom.bounds();
-                let top_bounds = top.bounds();
+                let key_bottom = key_for("a-bottom");
+                let key_top = key_for("z-top");
+                let bottom = handle_of(&key_bottom);
+                let top = handle_of(&key_top);
+                let bottom_bounds =
+                    scroller_viewport_bounds(&frame_scroll_entry(&view, cx, &key_bottom));
+                let top_bounds = scroller_viewport_bounds(&frame_scroll_entry(&view, cx, &key_top));
                 // Center of the overlap of the two scroller viewports.
                 let left = bottom_bounds
                     .origin
@@ -6544,7 +6560,7 @@ mod tests {
                 // Dispatch after several consecutive frames: the CURRENT
                 // frame's hitbox must route to the intended owner.
                 let inner = router_handle(&view, cx, generation, "root/outer/inner");
-                let inner_bounds = inner.bounds();
+                let inner_bounds = router_bounds(&view, cx, generation, "root/outer/inner");
                 let at = point(
                     px(inner_bounds.origin.x.as_f32() + inner_bounds.size.width.as_f32() / 2.0),
                     px(inner_bounds.origin.y.as_f32() + inner_bounds.size.height.as_f32() / 2.0),

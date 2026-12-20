@@ -7,18 +7,21 @@
 //! handle.
 //!
 //! The pure core ([`placement_rects`], [`effective_theme_ref`],
-//! [`placements_bbox`], [`virtual_content_bounds`], [`resolve_color`],
-//! [`scale_rect`]) resolves placements
+//! [`placements_bbox`], [`virtual_content_bounds`], [`resolve_color`])
+//! resolves placements
 //! against the workspace without any display: a placement's effective
 //! viewport is its own `viewport` override when present, else the referenced
 //! frame's viewport; a dangling frame reference yields an unresolved rect
-//! with a default size instead of a panic. [`scale_rect`] scales a rect's
-//! position and size by the viewport zoom factor for rendering.
+//! with a default size instead of a panic. (The wave-3 Div element helpers
+//! and the `scale_rect`/`board_background` helpers were removed in
+//! canvas-engine migration phase 3: the custom paint engine
+//! (`custom_canvas`) owns all placement rendering and scaling now.)
 //!
 //! Color ownership splits in two:
 //!
-//! - **Editor chrome colors** — the board canvas content background
-//!   ([`board_background`]), the viewport surround, the
+//! - **Editor chrome colors** — the board canvas content background (the
+//!   semantic `background` token, applied by the scroll area in
+//!   `super::CanvasView`), the viewport surround, the
 //!   placement outlines and labels, and the unresolved indicators — read
 //!   the semantic tokens passed in as `colors` (from `cx.theme()`), so they
 //!   follow the system-following app appearance. The IR no longer carries a
@@ -42,17 +45,13 @@
 //! bounds scale by the viewport scale. Label text and
 //! chip padding keep the theme's font/rem size (constant screen size, legible
 //! at 25%, 100% and 400%); 1px borders stay 1px hairlines at
-//! every zoom. The canvas renderer in `super::CanvasView` applies this.
+//! every zoom. The canvas engine (`custom_canvas`) applies this at paint
+//! time.
 
 use super::LoadedProject;
-use super::frame_render;
 use crate::{Board, IrValue, Placement, ThemeRef, ThemeSet, Workspace};
 use gpui_kit::component::ColorTokens;
-use gpui_kit::component::label::Label;
-use gpui_kit::{
-    AnyElement, Div, ElementId, Hsla, InteractiveElement, ParentElement, Rgba, Stateful, Styled,
-    div, px, rgb, rgba,
-};
+use gpui_kit::{Hsla, Rgba, rgb, rgba};
 
 /// Default rect size for a placement whose frame reference does not resolve.
 pub const UNRESOLVED_DEFAULT_SIZE: (f32, f32) = (320.0, 240.0);
@@ -302,15 +301,6 @@ pub(crate) fn surface_fill(project: &LoadedProject, placement: &Placement) -> Op
     )
 }
 
-/// The board canvas content background: editor-owned app chrome — the
-/// semantic `background` token of the active app appearance (from
-/// `cx.theme()`), so the canvas content follows the system appearance.
-/// The IR no longer carries a board background; only placement and frame
-/// fills remain IR-controlled.
-pub(crate) fn board_background(colors: &ColorTokens) -> Hsla {
-    colors.background
-}
-
 /// The editor chrome treatment of one placement rectangle.
 ///
 /// Pure: everything derives from the app theme's semantic tokens (`colors`)
@@ -354,111 +344,6 @@ pub fn placement_chrome(rect: &PlacementRect, fill: Rgba, colors: &ColorTokens) 
         border,
         label_text,
         label_chip: chip,
-    }
-}
-
-/// One placement rectangle: absolutely positioned at (x, y) with size
-/// (w, h), a 1px contrast-aware chrome border, the resolved IR surface fill,
-/// and the label at its top-left on an opaque semantic chip. Unresolved
-/// rects get the destructive treatment when it contrasts with the fill.
-///
-/// The rect's position and size are expected to be already scaled by the
-/// viewport zoom (see [`scale_rect`]); the label text and chip padding keep
-/// the theme's font/rem size and the border stays a 1px hairline.
-///
-/// The rect carries a stable element id namespaced by `id_prefix`
-/// (project generation + board path + placement id, see
-/// [`frame_render::placement_id_prefix`]) so the label inside stays
-/// uniquely identified across boards, placements of the same frame, and
-/// project reopens.
-pub(crate) fn placement_rect_element(
-    rect: &PlacementRect,
-    fill: Rgba,
-    colors: &ColorTokens,
-    id_prefix: &str,
-) -> Stateful<Div> {
-    let chrome = placement_chrome(rect, fill, colors);
-    div()
-        .absolute()
-        .left(px(rect.x))
-        .top(px(rect.y))
-        .w(px(rect.w))
-        .h(px(rect.h))
-        .border_1()
-        .border_color(chrome.border)
-        .bg(fill)
-        .child(
-            div().bg(chrome.label_chip).p_1().child(
-                Label::new(rect.label.clone())
-                    .id(ElementId::Name(
-                        frame_render::namespaced_element_id(id_prefix, "placement-label").into(),
-                    ))
-                    .text_color(chrome.label_text),
-            ),
-        )
-        .id(ElementId::Name(
-            frame_render::namespaced_element_id(id_prefix, "placement").into(),
-        ))
-}
-
-/// One resolved placement: the editor chrome (contrast-aware 1px outline)
-/// around real frame content rendered inside the rect (wave 9).
-///
-/// The content is clipped to the placement rect — a frame is a viewport.
-/// The placement keeps its identity through a stable element id namespaced
-/// by `id_prefix` (project generation + board path + placement id), so
-/// node element ids inside the frame subtree stay unique across boards,
-/// repeated placements and project reopens. Unresolved placements keep
-/// [`placement_rect_element`] (rectangle, label chip, unresolved
-/// indicator).
-///
-/// The rect's position and size are expected to be already scaled by the
-/// viewport zoom (see [`scale_rect`]); the outline stays a 1px hairline at
-/// every zoom.
-pub(crate) fn placement_frame_element(
-    rect: &PlacementRect,
-    fill: Rgba,
-    colors: &ColorTokens,
-    content: Option<AnyElement>,
-    id_prefix: &str,
-) -> Stateful<Div> {
-    let chrome = placement_chrome(rect, fill, colors);
-    let mut el = div()
-        .absolute()
-        .left(px(rect.x))
-        .top(px(rect.y))
-        .w(px(rect.w))
-        .h(px(rect.h))
-        .border_1()
-        .border_color(chrome.border)
-        .bg(fill);
-    if let Some(content) = content {
-        el = el.child(
-            div()
-                .absolute()
-                .size_full()
-                .overflow_hidden()
-                .child(content),
-        );
-    }
-    el.id(ElementId::Name(
-        frame_render::namespaced_element_id(id_prefix, "placement").into(),
-    ))
-}
-
-/// Scale a placement rect's position and size by the viewport zoom factor.
-/// Pure: returns a new rect; the label and `resolved` flag are unchanged.
-/// The label text itself is not scaled (it keeps the theme font size), so
-/// labels stay legible at every zoom level.
-pub fn scale_rect(rect: &PlacementRect, scale: f32) -> PlacementRect {
-    PlacementRect {
-        id: rect.id.clone(),
-        x: rect.x * scale,
-        y: rect.y * scale,
-        w: rect.w * scale,
-        h: rect.h * scale,
-        label: rect.label.clone(),
-        resolved: rect.resolved,
     }
 }
 
@@ -728,33 +613,6 @@ mod tests {
     }
 
     #[test]
-    fn scale_rect_scales_position_and_size_but_keeps_label() {
-        let rect = PlacementRect {
-            id: "p".into(),
-            x: 100.0,
-            y: 50.0,
-            w: 200.0,
-            h: 100.0,
-            label: "p · Frame · 200x100".into(),
-            resolved: true,
-        };
-        let scaled = scale_rect(&rect, 2.0);
-        assert_eq!(
-            (scaled.x, scaled.y, scaled.w, scaled.h),
-            (200.0, 100.0, 400.0, 200.0)
-        );
-        assert_eq!(scaled.label, rect.label);
-        assert_eq!(scaled.id, rect.id);
-        assert!(scaled.resolved);
-
-        let scaled = scale_rect(&rect, 0.25);
-        assert_eq!(
-            (scaled.x, scaled.y, scaled.w, scaled.h),
-            (25.0, 12.5, 50.0, 25.0)
-        );
-    }
-
-    #[test]
     fn editor_owned_surface_fill_fallback_matches_the_documented_value() {
         // Wave 5 pins the fallback as a named constant so the documented
         // editor-owned value cannot drift silently. The board canvas
@@ -850,24 +708,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn board_background_is_the_semantic_token_and_follows_the_appearance() {
-        // Editor-owned app chrome: the board canvas content background is
-        // the semantic `background` token, so it switches with the system
-        // appearance (light: near-white, dark: near-black) and no longer
-        // resolves from the IR theme.
-        let light = ColorTokens::light();
-        let dark = ColorTokens::dark();
-        assert_eq!(board_background(&light), light.background);
-        assert_eq!(board_background(&dark), dark.background);
-        let light_bg: Rgba = board_background(&light).into();
-        let dark_bg: Rgba = board_background(&dark).into();
-        assert_ne!(light_bg, dark_bg, "appearances must differ");
-        // Light appearance background is near-white, dark near-black.
-        assert!(relative_luminance(light_bg) > 0.9);
-        assert!(relative_luminance(dark_bg) < 0.1);
     }
 
     #[test]

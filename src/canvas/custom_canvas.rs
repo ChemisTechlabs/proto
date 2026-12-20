@@ -1,16 +1,18 @@
-//! Wave A2 prototype: a custom application-rendered board canvas.
+//! The application-rendered (paint-only) board canvas — the ONLY canvas
+//! content engine.
 //!
-//! This module is a LIMITED, disabled-by-default prototype of virtual
-//! (paint-only) zoom for the board canvas. It is compiled only with the
-//! non-default `driver` cargo feature and activates only when the
-//! `PROTO_CANVAS_CUSTOM_CANVAS_PROTOTYPE=1` environment variable is set
-//! ([`prototype_enabled`]); normal GUI builds and driver runs without the
-//! variable keep the existing Div-based renderer unchanged.
+//! Canvas-engine migration phase 3 (final): under the plain `gui`
+//! feature this module is the default AND only board content
+//! construction. The hook in `render_board_canvas` (mod.rs) builds all
+//! board content through [`prototype_content`], which is total — it
+//! always returns a canvas, including for empty boards — so the legacy
+//! native Div emitter (`frame_render`) is deleted and no fallback path,
+//! renderer-selection switch or environment variable exists. Window
+//! tests remain gated on the `driver` feature (gpui-kit test support).
 //!
-//! Unlike the production renderer (`frame_render`), which emits GPUI Div
-//! elements whose metrics are multiplied by the zoom scale at plan time,
-//! this prototype keeps the LOGICAL layout at 100% and applies the zoom
-//! scale only when emitting primitives:
+//! The engine keeps the LOGICAL layout at 100% and applies the zoom
+//! scale only when emitting primitives (the deleted native Div emitter
+//! multiplied metrics by the zoom scale at plan time):
 //!
 //! - Layout: a custom [`Element`] requests a standard GPUI/Taffy layout
 //!   tree directly through `Window::request_layout` /
@@ -62,28 +64,32 @@
 //!   logical styles disable `flex_shrink` (IR sizing modes are exact,
 //!   like production).
 //!
-//! Prototype scope: ALL placements of the board, in board order, built
+//! Engine scope (this module is the sole canvas content engine under
+//! `gui`): ALL placements of the board, in board order, built
 //! into one logical tree (paint/hit order = tree order, later siblings
 //! on top). Resolved placements with a loaded frame render the frame
-//! content with NO label, exactly like production's
-//! `placement_frame_element`; rect-only/unresolved placements (or
-//! dangling frame references) follow production's
-//! `placement_rect_element`: rect + contrast-aware hairline outline +
+//! content with NO label; rect-only/unresolved placements (or
+//! dangling frame references) follow the rect-only treatment:
+//! rect + contrast-aware hairline outline +
 //! IR surface fill + a screen-space label chip ([`ProtoNode::Chrome`]).
 //! Boxes support row/column/grid/stack layout, fixed/fill/hug sizing,
 //! padding, margin, gap, align/justify, wrap, gradients, drop shadows,
 //! opacity, per-box border-inset overflow clipping and — since item 5 —
 //! INNER SCROLLING with native gpui-base scrollbars routed through the
-//! production Wave A2 scroll router; text leaves support multiline
+//! Wave A2 scroll router; text leaves support multiline
 //! content and font weight/family. No images, SVG, interactive
 //! primitives or component-instance expansion (instances render as
 //! identified placeholders). `NodePlan::Placeholder` converts to
-//! identified content (never a silent skip); a resolved root outside
-//! the envelope renders an identified fallback inside its placement
-//! plus a `DiagnosticKind::PrototypeUnsupported` diagnostic, and the
-//! board falls back to the production renderer only when NO placement
-//! is renderable. The remaining envelope skip (a text leaf carrying box
-//! paint) is intentional, documented and never a panic. Text leaves
+//! identified content (never a silent skip), and a hidden root renders
+//! an empty placement. Conversion is TOTAL: the only `None` conversion
+//! result is `NodePlan::Hidden`, which the planner filters out of child
+//! lists and `build_placement` handles separately, so no real input
+//! reaches the unsupported-root fallback arm in `build_placement` —
+//! that arm and its `DiagnosticKind::PrototypeUnsupported` diagnostic
+//! are kept only as an explicit DEFENSIVE totality guard, so a future
+//! conversion change fails loudly instead of panicking. A text leaf
+//! carrying box paint converts through the painted-text path (outer
+//! box + inner label column). Text leaves
 //! shape through `shape_text` (gpui text_system.rs:828-835), so
 //! content with explicit `\n` newlines renders as multiple lines and
 //! `font_weight`/`font_family` are honored: font matching happens
@@ -91,42 +97,50 @@
 //! the run carries the family/weight and the shaped runs carry the
 //! resolved `font_id` that `paint_glyph` consumes, the same path
 //! production's `TextStyle::to_run` takes (gpui style.rs:559-573).
-//! Documented divergences from production's `Label` path: (a) NO
-//! auto-wrap — `shape_text` is called with `wrap_width: None`, so only
-//! explicit `\n` breaks create lines, whereas production wraps at the
-//! available width (gpui elements/text.rs:674-681); (b) `\r` is not
-//! rejected — it flows into the text system exactly like production
-//! (`shape_text` splits only on `\n`, text_system.rs:920); (c) text
-//! that fails to shape is measured as empty and paints nothing, like
-//! production (elements/text.rs:755-763). Repeat expansion happens in
-//! the shared production planner (`plan_frame`) BEFORE conversion, so
-//! expanded boxes/text render when supported. Emoji glyphs are emitted
-//! through the monochrome `paint_glyph` path; production branches emoji
-//! glyphs to `paint_emoji` (text_system/line.rs:729-748) — color emoji
-//! fidelity is NOT claimed and is outside the envelope. Text without a
-//! resolved size/line-height uses the documented prototype fallback
-//! constants (`PROTOTYPE_FALLBACK_FONT_SIZE`/`_RATIO`) instead of
-//! production's gpui-component `Label` default; text sizing props are
-//! applied and alignment follows the parent. The placement box paints
-//! the IR surface fill as its background (production `.bg(fill)`).
-//! WHEN ENABLED, the hook replaces the board content div with one
-//! [`CustomCanvas`] holding EVERY placement in board order (resolved
-//! content, rect-only rects with label chips, identified placeholders
-//! and identified root fallbacks). The canvas element id is board-level
-//! (generation + board path), independent of the placement set or
-//! order; inner ids stay placement-namespaced. The whole board falls
-//! back to the production renderer only when no placement is
-//! renderable. The placement OUTLINE is drawn as a 1px screen-space
-//! hairline (1 GPUI logical px) at any zoom; IR box borders scale with
-//! the zoom. WHEN DISABLED the path is unchanged. This is NOT completed
-//! virtual zoom and NOT a custom-canvas migration; it proves the
-//! mechanism across the whole board (every placement).
+//! Text measurement wraps at a known or definite available width, and
+//! prepaint reshapes at the final logical width; explicit `\n` and soft
+//! wraps both contribute visual lines. The prepaint reshape does not
+//! reuse the final measurement's stored lines like production: at
+//! fractional widths, measurement ceiling/device snapping can reserve
+//! one extra blank line, a documented residual rather than overlapping
+//! glyphs. `\r` flows into the text system exactly like production
+//! (`shape_text` splits only on `\n`, text_system.rs:920), and text that
+//! fails to shape is measured as empty and paints nothing (elements/
+//! text.rs:755-763). Repeat expansion happens in the shared production
+//! planner (`plan_frame`) BEFORE conversion, so expanded boxes/text
+//! render when supported. Emoji glyphs branch to `paint_emoji`, while
+//! monochrome glyphs use `paint_glyph`, matching production's
+//! text_system/line.rs:729-748 path. Text without a resolved
+//! size/line-height uses the Label-default rem ratios (1.0 and 1.25)
+//! resolved against `Window::rem_size()`, matching production's
+//! gpui-component `Label` default; text sizing props are applied and
+//! alignment follows the parent. The placement box paints the IR surface
+//! fill as its background (production `.bg(fill)`).
+//! Accessibility: when GPUI accessibility is active, the canvas exposes a
+//! neutral GenericContainer with a flat synthetic subtree of Role::Label
+//! leaves for visible, nonempty frame text, placeholders and rect chips.
+//! Keys are the namespaced production Label element ids, values are the
+//! text content, and bounds are the screen rects intersected with the
+//! active content masks and converted to physical px with the display
+//! scale. Empty or fully clipped labels are omitted; scrolling a label
+//! back into view restores the same synthetic id. This visible-bounds
+//! contract is intentionally stricter than the deleted native emitter's
+//! real elements, whose GPUI core bounds are not overflow-mask clipped.
+//! The hook in `render_board_canvas` (mod.rs) builds the board content
+//! as one [`CustomCanvas`] holding EVERY placement in board order
+//! (resolved content, rect-only rects with label chips, identified
+//! placeholders and identified root fallbacks); an empty board yields a
+//! canvas whose content root has zero placement children. The canvas
+//! element id is board-level (generation + board path), independent of
+//! the placement set or order; inner ids stay placement-namespaced. The
+//! placement OUTLINE is drawn as a 1px screen-space hairline (1 GPUI
+//! logical px) at any zoom; IR box borders scale with the zoom.
 //!
 //! Item-4 divergences from production (documented and pinned by tests):
 //! - Placeholder metrics (gap 4, padding 8, border width 1, label font)
 //!   are LOGICAL and scale with the zoom; production emits constant
-//!   SCREEN px (frame_render `emit_node` receives no scale and the plan
-//!   carries no metrics for placeholders). Constant-screen in-flow
+//!   SCREEN px (the legacy Div emitter received no scale and the
+//!   plan carries no metrics for placeholders). Constant-screen in-flow
 //!   metrics would make the logical layout zoom-dependent, breaking
 //!   this prototype's zoom-invariant-layout claim.
 //! - The placeholder border paints TRANSPARENT: production never sets
@@ -134,30 +148,32 @@
 //!   `Style::is_border_visible` requires one (gpui-0.3.0 style.rs:
 //!   763-768), so production's dashed border is never painted. The
 //!   layout inset (`border_widths`) still matches production.
-//! - The rect-only label chip is screen-space constant (rem ratios
-//!   read from `Window::rem_size()` at prepaint: padding 0.25rem =
-//!   production `p_1`, font 1rem = GPUI `TextStyle::default`, line
-//!   height 1.25rem = gpui-component `Label` default), anchored at the
-//!   placement's SCREEN origin + 1 screen px (production's `border_1`
-//!   inset) — avoiding the outline's documented 1-logical-px inset
-//!   divergence. Like production's `placement_rect_element`, the chip
-//!   is NOT clipped by the placement rect (`clip_children = false`).
+//! - The rect-only label chip reads padding 0.25rem, font 1rem and line
+//!   height 1.25rem from `Window::rem_size()` at prepaint, anchored at
+//!   the placement's SCREEN origin + 1 screen px (production's `border_1`
+//!   inset). Its width stretches to the parent's screen content width and
+//!   its label wraps at the inner width, matching production's block chip;
+//!   zoom therefore changes chip width and wrapping while the logical
+//!   placeholder stays scale-free. Height hugs the wrapped text. The
+//!   chip is NOT clipped by the placement rect (`clip_children = false`),
+//!   matching the rect-only placement treatment.
 //!
 //! Item 5 — inner scrolling, scrollbars and Wave A2 routing:
 //! - A box whose IR `scroll` prop is not `none` converts with the same
-//!   overflow style production's `emit_box` applies plus a [`ProtoScroll`]
-//!   runtime plan. `prototype_content` registers every scroller in the
-//!   view-owned scroll registry under the SAME key the native emitter
-//!   uses (`scroll_registry_key`), reusing the retained `ScrollHandle`
-//!   and owner hitbox state, and publishes a [`CustomScrollMetrics`]
-//!   override into the entry; the native emission clears that override
-//!   unconditionally every frame it emits (the eager production build
-//!   runs even when the hook replaces the content), and the custom path
-//!   re-publishes `Some` only when it actually builds the canvas — the
-//!   whole-board fallback performs no registry writes. The router reads
-//!   `FrameScrollEntry::effective_max_offset()` (custom override else
-//!   native handle max) for inner owners, so wheel deltas (SCREEN px)
-//!   clamp exactly like a native scroller.
+//!   overflow style the deleted native emitter's `emit_box` applied,
+//!   plus a [`ProtoScroll`] runtime plan. `prototype_content` registers
+//!   every scroller in the view-owned scroll registry under
+//!   `scroll_registry_key` (through [`patch_scroll_handles`] — the
+//!   registry's ONLY writer since the native emitter was deleted),
+//!   reusing the retained `ScrollHandle` and owner hitbox state across
+//!   frames, and publishes a [`CustomScrollMetrics`] override into the
+//!   entry every frame it builds the canvas (the function is total, so
+//!   that is every frame). No override-clearing semantics are needed
+//!   anymore: with a single engine there is no second writer and no
+//!   fallback frame that skips registry writes. The router reads
+//!   `FrameScrollEntry::effective_max_offset()` (the published custom
+//!   override) for inner owners, so wheel deltas (SCREEN px) clamp
+//!   exactly like a native scroller.
 //! - Mapping: descendants of a scroller receive the accumulated SCREEN
 //!   offset of their ancestor scrollers (handle offsets are negative
 //!   when scrolled), applied AFTER the zoom scale; the scroller itself
@@ -178,9 +194,9 @@
 //!   zoom).
 //! - Router hit-testing: each scroller registers its visible-region
 //!   hitbox through `OwnerHitState::register` (the same helper as the
-//!   native `OwnerHitbox`) and allocates its paint-order sequence from
+//!   board's `OwnerHitbox`) and allocates its paint-order sequence from
 //!   the SHARED view counter before its children — board < parent <
-//!   child, exactly like the native path; ancestor/border-inset masks
+//!   child; ancestor/border-inset masks
 //!   still apply to paint and hit-testing.
 //! - Scrollbars are real gpui-base `Scrollbar` elements driven manually
 //!   exactly once per frame (request_layout → prepaint → paint) from
@@ -212,8 +228,8 @@ use gpui_kit::{
 
 use super::board_canvas::PlacementRect;
 use super::eval::EvalContext;
-use super::frame_render::ScrollRegistry;
-use super::frame_render::{
+use super::frame_plan::ScrollRegistry;
+use super::frame_plan::{
     BoxRender, FrameScrollEntry, NodePlan, NodeRender, OverflowMode, PaintPlan, ParentCtx,
     SizeSpec, StackPlacement, TextRender, TrackSpec, board_scroll_element_id, grid_row_chunks,
     namespaced_element_id, overflow_mode, placement_id_prefix, plan_frame, scroll_registry_key,
@@ -224,26 +240,11 @@ use super::{CustomScrollMetrics, LoadedProject, OwnerHitState};
 use crate::primitives::{Align, Justify, Layout, Scroll};
 use crate::{Board, Placement, Workspace};
 
-/// Environment variable that enables the prototype at runtime. The module
-/// itself is compiled only with the `driver` feature, so the gate is
-/// `driver` feature AND this variable.
-pub const PROTOTYPE_ENV: &str = "PROTO_CANVAS_CUSTOM_CANVAS_PROTOTYPE";
-
-/// Whether the prototype is active in this process: the `driver` feature
-/// is compiled in (the module only exists then) and the environment
-/// variable is exactly `1`. Reads the process-global environment on every
-/// call; tests must not mutate it (see the module tests, which construct
-/// [`CustomCanvas`] directly and never touch the environment).
-pub fn prototype_enabled() -> bool {
-    std::env::var(PROTOTYPE_ENV).as_deref() == Ok("1")
-}
-
-// Test-only observation counters for the gated full-path test:
+// Test-only observation counters for the full-path hook test:
 //
 // - `PROTOTYPE_CONTENT_CALLS`: times `prototype_content` was invoked
-//   through the production hook on this thread.
-// - `PROTOTYPE_CANVAS_BUILT`: times it successfully built a
-//   [`CustomCanvas`] (the custom render path was selected).
+//   through the `render_board_canvas` hook (mod.rs) on this thread.
+// - `PROTOTYPE_CANVAS_BUILT`: times it built a [`CustomCanvas`].
 //
 // Thread-local keeps parallel tests isolated: each `#[gpui_kit::test]`
 // renders on its own thread, so increments from other tests cannot
@@ -397,6 +398,16 @@ fn painted_border_width(space: BorderSpace, logical_width: f32, scale: f32) -> f
     }
 }
 
+/// Border inset used by overflow masks. GPUI applies the inset only for
+/// a non-transparent border color; a transparent border still participates
+/// in layout but does not reduce the overflow clip (style.rs:648-660).
+fn border_clip_inset(border: Option<&ProtoBorder>, scale: f32) -> f32 {
+    border
+        .filter(|border| !border.color.is_transparent())
+        .map(|border| painted_border_width(border.space, border.logical_width, scale))
+        .unwrap_or(0.0)
+}
+
 /// Inset a screen rect by `amount` GPUI logical px on every side,
 /// saturating at zero size. This is the border-inset overflow mask:
 /// children are clipped to the padding box so they cannot paint over
@@ -448,8 +459,8 @@ pub enum PaintPhase {
 
 /// Base logical style for every prototype node. GPUI `Style::default()`
 /// leaves `flex_shrink` at 1.0 (gpui style.rs:802), but IR sizing modes
-/// are exact (fixed/fill/hug) and production disables shrinking on every
-/// emitted node (frame_render `emit_render`); without this, fixed-size
+/// are exact (fixed/fill/hug) and production disabled shrinking on every
+/// emitted node before the legacy Div emitter was removed; without this, fixed-size
 /// children collapse instead of overflowing (and clipping).
 fn base_style() -> Style {
     let mut style = Style::default();
@@ -459,7 +470,7 @@ fn base_style() -> Style {
 
 /// A box border: color, logical width, line style and paint space.
 /// The line style uses the production mapping
-/// (`frame_render::border_paint`): solid stays solid, dashed stays
+/// (`frame_plan::border_paint`): solid stays solid, dashed stays
 /// dashed, dotted renders as dashed (GPUI has no dotted border style).
 #[derive(Debug, Clone)]
 pub struct ProtoBorder {
@@ -478,9 +489,9 @@ pub struct ProtoBox {
     /// Logical layout style (never contains the zoom scale).
     pub style: Style,
     /// Background paint, if any: a solid color or a two-stop linear
-    /// gradient (the same shapes `frame_render::gradient_background`
-    /// emits; unsupported gradient shapes never reach the prototype
-    /// because the production planner substitutes the flat fallback).
+    /// gradient (the same shapes the legacy Div emitter painted;
+    /// unsupported gradient shapes never reach the prototype
+    /// because the shared planner (frame_plan.rs) substitutes the flat fallback).
     pub background: Option<Background>,
     /// Border, if any. `Logical` borders are also written into
     /// `style.border_widths` so layout insets children by them.
@@ -494,8 +505,7 @@ pub struct ProtoBox {
     /// Whether children are clipped to this box's border-inset (padding)
     /// box for both paint and hit-testing. `true` for every content box
     /// (production's `overflow_hidden` mapping); `false` for
-    /// rect-only/unresolved placements, whose production div
-    /// (`placement_rect_element`, board_canvas.rs:374-415) has NO
+    /// rect-only/unresolved placements, whose rect-only box has NO
     /// overflow clip — the label chip may overflow the rect. When
     /// `false`, `style.overflow` stays `Visible` (layout side) and
     /// prepaint/paint recurse in the current ancestor mask without
@@ -519,7 +529,8 @@ pub struct ProtoBox {
 #[derive(Debug, Clone)]
 pub struct ProtoScroll {
     /// Registry key (`scroll_registry_key` of the node's element id) —
-    /// the same key the native emitter uses, intentionally shared.
+    /// historically shared with the deleted native emitter, so retained
+    /// scroll state keys stay stable.
     pub registry_key: String,
     /// The node's element id (namespaces the native scrollbar's id).
     pub element_id: String,
@@ -547,8 +558,8 @@ pub struct ProtoScroll {
 }
 
 /// The native scrollbar plan of a scroller (item 5), mirroring
-/// production's `make_scrollbar` (frame_render.rs): axis from the IR
-/// `scroll` prop, show mode from the resolved visibility (default /
+/// production's scrollbar construction (the legacy Div emitter's, removed): axis from
+/// the IR `scroll` prop, show mode from the resolved visibility (default /
 /// absent composite = `Hover`), colors with the accumulated group
 /// opacity applied, and EXPLICIT width/radius in LOGICAL px — multiplied
 /// by the zoom scale only when the native scrollbar is created (gpui-base
@@ -565,33 +576,47 @@ pub struct ProtoScrollbarPlan {
     pub radius: Option<f32>,
 }
 
-/// A text leaf, shaped once per line at the logical font size and
-/// re-emitted glyph-by-glyph at the scaled origin/font size. Explicit
-/// `\n` newlines produce multiple shaped lines (no auto-wrap: documented
-/// divergence, see the module docs).
+/// A text leaf, shaped at resolved logical metrics and re-emitted
+/// glyph-by-glyph at the scaled origin/font size. Explicit newlines and
+/// automatic wraps at the final logical width produce multiple lines.
 #[derive(Debug, Clone)]
 pub struct ProtoText {
     pub path: String,
+    /// Stable production Label element id used as the synthetic a11y key.
+    /// This is namespaced per placement, unlike the raw frame-relative
+    /// `path`, so repeated placements cannot collide in the a11y tree.
+    pub a11y_key: String,
     /// Logical layout style (scale-free; the node hugs its measured size).
     pub style: Style,
     pub content: SharedString,
+    /// Explicit logical-pixel font size. When `font_size_rem` is `Some`,
+    /// this value is unused and the ratio is resolved against the window
+    /// rem during layout instead.
     pub font_size: Pixels,
+    /// Optional Label-default font ratio (`rems(1)`), resolved in the
+    /// window-aware layout phase rather than during IR conversion.
+    pub font_size_rem: Option<f32>,
+    /// Explicit logical-pixel line height. When `line_height_rem` is
+    /// `Some`, this value is unused and the ratio is resolved against the
+    /// window rem during layout instead.
     pub line_height: Pixels,
+    /// Optional Label-default line-height ratio (`rems(1.25)`).
+    pub line_height_rem: Option<f32>,
     pub color: Hsla,
     /// The run font (family/weight/style). Font matching happens inside
     /// the text system at shape time, exactly like production's
     /// `TextStyle::to_run` (gpui style.rs:559-573); the default is
     /// `Font::default()` (`.SystemUIFont`, weight 400), matching what
-    /// production's `make_label` leaves when the plan carries no
-    /// family/weight (frame_render.rs:1476-1495).
+    /// production's label builder left when the plan carries no
+    /// family/weight (before the legacy Div emitter was removed).
     pub font: Font,
 }
 
 /// Pure layout scaffolding: a wrapper with a scale-free logical style and
 /// children, but NO paint data. Grid row/cell wrappers and stack placement
-/// wrappers are Groups: production emits them as plain Divs
-/// (frame_render `emit_box` grid arm, `wrap_stack_child`), which paint
-/// nothing themselves, insert no hitbox (gpui div.rs
+/// wrappers are Groups: production emitted them as plain Divs
+/// (the legacy Div emitter's grid arm and stack wrapper, both removed),
+/// which paint nothing themselves, insert no hitbox (gpui div.rs
 /// `should_insert_hitbox` requires listeners/cursor/scroll/focus) and do
 /// not clip their children (overflow visible). The `Group` arms of
 /// `build_logical_tree`/`prepaint_tree`/`paint_tree` reproduce exactly
@@ -610,15 +635,15 @@ pub struct ProtoGroup {
 /// zero-size absolute `LayoutId` is requested only to satisfy the tree
 /// structure (see `build_logical_tree`), and prepaint/paint derive the
 /// chip rect from the PARENT's screen rect plus constant screen-space
-/// values, so the chip stays constant size at every zoom while its
-/// anchor scales with the placement.
+/// insets and rem metrics. Its width follows the scaled placement content
+/// width and its label rewraps, while the logical tree stays scale-free.
 #[derive(Debug, Clone)]
 pub struct ProtoChrome {
     /// Stable node path (probe observation and diagnostics).
     pub path: String,
     /// Constant screen-px offset from the parent box's screen origin.
-    /// The label chip uses (1, 1): production's `border_1` inset on
-    /// `placement_rect_element` (board_canvas.rs:374-415).
+    /// The label chip uses (1, 1): the 1px outline inset of the
+    /// rect-only placement box.
     pub offset_screen: (f32, f32),
     pub kind: ChromeKind,
 }
@@ -629,12 +654,12 @@ pub enum ChromeKind {
     LabelChip(LabelChipPlan),
 }
 
-/// The rect-only placement label chip, mirroring production's
-/// `placement_rect_element` chip (board_canvas.rs:374-415):
+/// The rect-only placement label chip:
 /// `div().bg(chrome.label_chip).p_1().child(Label...text_color(...))`.
-/// Every metric is a REM RATIO resolved against `Window::rem_size()` at
-/// prepaint, so text, padding and line height stay constant in screen
-/// px at every zoom.
+/// Text, padding and line height are REM RATIOS resolved against
+/// `Window::rem_size()` at prepaint, so they stay constant in screen px
+/// at every zoom. The chip width comes from the parent's screen content
+/// width and the label wraps at that width minus padding.
 #[derive(Debug, Clone)]
 pub struct LabelChipPlan {
     pub text: SharedString,
@@ -656,23 +681,33 @@ pub struct LabelChipPlan {
     pub font: Font,
 }
 
-/// Chip anchor inset: production's `border_1` on the rect-only
-/// placement div insets the in-flow chip by 1 SCREEN px
-/// (board_canvas.rs:374-415).
+/// Chip anchor inset: 1 SCREEN px, matching the `border_1` inset of the
+/// deleted native rect-only placement element (the deleted
+/// `placement_rect_element`; surviving chrome:
+/// [`super::board_canvas::placement_chrome`], rect-only box:
+/// [`unresolved_placement_proto_box`]).
 const CHIP_ANCHOR_INSET_SCREEN: (f32, f32) = (1.0, 1.0);
 /// Chip padding ratio: production `p_1` = `rems(0.25)` = 4px at the
 /// default rem (gpui-macros-0.2.2 styles.rs:985-986).
 const CHIP_PADDING_REM: f32 = 0.25;
 /// Chip font size ratio: GPUI `TextStyle::default` `font_size:
 /// rems(1.)` (gpui-0.3.0 style.rs:497); `Label` sets no size.
-const CHIP_FONT_SIZE_REM: f32 = 1.0;
+const LABEL_FONT_SIZE_REM: f32 = 1.0;
 /// Chip line height ratio: gpui-component `Label` default
 /// `.line_height(rems(1.25))` (gpui-component-1.0.0 label.rs:244).
-const CHIP_LINE_HEIGHT_REM: f32 = 1.25;
+const LABEL_LINE_HEIGHT_REM: f32 = 1.25;
+
+/// App-chrome colors captured for one conversion pass. Placeholder labels
+/// are the only converted content that uses the live app foreground;
+/// ordinary text keeps its IR-resolved color.
+#[derive(Clone, Copy)]
+struct ConvertColors {
+    placeholder_text: Hsla,
+}
 
 /// Convert one identified placeholder plan into prototype content,
-/// mirroring production's `emit_node` placeholder arm
-/// (frame_render.rs:1270-1287): flex column, centered, gap 4, padding 8
+/// mirroring production's placeholder arm of the legacy Div emitter
+/// (removed): flex column, centered, gap 4, padding 8
 /// (`p_2`), 1px dashed border, one label child. Always converts —
 /// never a silent skip, never a panic.
 ///
@@ -690,10 +725,14 @@ const CHIP_LINE_HEIGHT_REM: f32 = 1.25;
 /// border color here is therefore transparent: the layout inset
 /// (`border_widths`) matches production and the painted border matches
 /// production's invisible render. No visible color is invented. The
-/// label uses the documented prototype fallback font/color constants
-/// (production's `Label` theme default cannot be replicated by the
-/// custom glyph path).
-fn placeholder_to_proto(element_id: &str, label: &str, inherited_opacity: f32) -> ProtoNode {
+/// label uses the same app-theme foreground as production's bare Label;
+/// it is app chrome, not an IR content color.
+fn placeholder_to_proto(
+    element_id: &str,
+    label: &str,
+    inherited_opacity: f32,
+    colors: ConvertColors,
+) -> ProtoNode {
     let mut style = base_style();
     style.display = Display::Flex;
     style.flex_direction = FlexDirection::Column;
@@ -710,11 +749,14 @@ fn placeholder_to_proto(element_id: &str, label: &str, inherited_opacity: f32) -
     style.border_widths = Edges::all(gpui_kit::AbsoluteLength::from(px(1.0)));
     let text = ProtoText {
         path: namespaced_element_id(element_id, "label"),
+        a11y_key: namespaced_element_id(element_id, "label"),
         style: base_style(),
         content: SharedString::from(label),
-        font_size: px(PROTOTYPE_FALLBACK_FONT_SIZE),
-        line_height: px(PROTOTYPE_FALLBACK_FONT_SIZE * PROTOTYPE_FALLBACK_LINE_HEIGHT_RATIO),
-        color: Hsla::from(FALLBACK_TEXT_COLOR).opacity(inherited_opacity),
+        font_size: px(0.0),
+        font_size_rem: Some(LABEL_FONT_SIZE_REM),
+        line_height: px(0.0),
+        line_height_rem: Some(LABEL_LINE_HEIGHT_REM),
+        color: colors.placeholder_text.opacity(inherited_opacity),
         font: Font::default(),
     };
     ProtoNode::Box(ProtoBox {
@@ -731,7 +773,9 @@ fn placeholder_to_proto(element_id: &str, label: &str, inherited_opacity: f32) -
         }),
         radius: 0.0,
         shadows: Vec::new(),
-        clip_children: true,
+        // Production's placeholder arm emits no overflow style, so its
+        // label is not clipped by the placeholder bounds.
+        clip_children: false,
         scroll: None,
         children: vec![ProtoNode::Text(text)],
     })
@@ -739,15 +783,14 @@ fn placeholder_to_proto(element_id: &str, label: &str, inherited_opacity: f32) -
 
 /// Convert one production render plan node into prototype content.
 ///
-/// Returns `None` for anything outside the prototype scope (hidden
-/// nodes, text leaves carrying box paint) — the caller skips the
-/// subtree. Scrolling boxes and scrollbar composites are INSIDE the
-/// envelope since item 5 (they convert to a [`ProtoScroll`] plan).
-/// `NodePlan::Placeholder` always converts to identified content
-/// ([`placeholder_to_proto`]), never a silent skip. Never panics.
+/// Returns `None` for hidden nodes. Scrolling boxes, scrollbar
+/// composites and painted text leaves convert to their corresponding
+/// paint-engine nodes. `NodePlan::Placeholder` always converts to
+/// identified content ([`placeholder_to_proto`]), never a silent skip.
+/// Never panics.
 /// `parent` is the production parent context ([`ParentCtx`]): IR `fill`
-/// sizing resolves against it exactly like the production emitter's
-/// `apply_one_size` (frame_render.rs:1428-1474) — viewport root → full
+/// sizing resolves against it exactly like the legacy Div emitter's
+/// sizing application (removed with it) — viewport root → full
 /// size; flex main axis → grow 1 + zero basis; cross axis → stretch;
 /// grid cell → the cell track governs the width and a fill height
 /// stretches; stack child → full size on both axes.
@@ -756,48 +799,192 @@ fn placeholder_to_proto(element_id: &str, label: &str, inherited_opacity: f32) -
 /// (`with_element_opacity`, window.rs:5021-5036), and the prototype
 /// replicates that by multiplying the alpha of each painted color at
 /// conversion time — GPUI's `Background` fields are crate-private, so
-/// opacity must be applied while constructing the colors. Documented
-/// divergence: overlapping children do not composite as a group the way
-/// a real opacity layer would.
+/// opacity must be applied while constructing the colors. GPUI 0.3.0
+/// element opacity is PER-PRIMITIVE multiplicative alpha, not a
+/// compositing layer: every paint primitive bakes the scalar into its
+/// own color at paint time (window.rs:5496-5504 quads, :5370/:5384
+/// shadows, :5682-5736 glyphs), and gpui's own test
+/// (window.rs:11164-11174) pins nested 0.5 opacities over alpha 0.5 as
+/// 0.125. The conversion-time baking therefore matches the production
+/// emitter pixel-for-pixel, including overlapping translucent children
+/// (stack layouts); any deviation from CSS group-opacity semantics is
+/// shared with production, not a custom-engine divergence. Known
+/// residual: emoji under an opacity<1 ancestor paint at full opacity —
+/// `window.paint_emoji` takes no color and stamps the sprite with the
+/// crate-private `element_opacity()` scalar (window.rs:5806-5815),
+/// which is always 1.0 on the custom path; fixing it requires a gpui
+/// API change, so it is documented rather than silently ignored.
+/// Test-only compatibility entry with the historical neutral placeholder
+/// color. Production conversion uses [`plan_to_proto_with_colors`] so the
+/// app foreground cannot accidentally fall back to the IR neutral.
+#[cfg(test)]
 fn plan_to_proto_in(
     plan: &NodePlan,
     parent: &ParentCtx,
     inherited_opacity: f32,
 ) -> Option<ProtoNode> {
+    plan_to_proto_with_colors(
+        plan,
+        parent,
+        inherited_opacity,
+        ConvertColors {
+            placeholder_text: Hsla::from(FALLBACK_TEXT_COLOR),
+        },
+    )
+}
+
+fn plan_to_proto_with_colors(
+    plan: &NodePlan,
+    parent: &ParentCtx,
+    inherited_opacity: f32,
+    colors: ConvertColors,
+) -> Option<ProtoNode> {
     match plan {
         NodePlan::Hidden => None,
-        NodePlan::Placeholder { element_id, label } => {
-            Some(placeholder_to_proto(element_id, label, inherited_opacity))
-        }
-        NodePlan::Node(render) => node_to_proto(render, parent, inherited_opacity),
+        NodePlan::Placeholder { element_id, label } => Some(placeholder_to_proto(
+            element_id,
+            label,
+            inherited_opacity,
+            colors,
+        )),
+        NodePlan::Node(render) => node_to_proto(render, parent, inherited_opacity, colors),
     }
+}
+
+/// Convert a text node that also carries box paint. Production applied
+/// the paint and sizing to the text node's outer div, then placed the
+/// Label inside a plain flex-column div (legacy Div emitter, removed).
+/// Reuse the container conversion for that outer box and retain an inner
+/// column so paint order, border inset and text measurement keep the same
+/// ownership instead of duplicating the box paint implementation.
+fn painted_text_to_proto(
+    render: &NodeRender,
+    text: &TextRender,
+    parent: &ParentCtx,
+    inherited_opacity: f32,
+    colors: ConvertColors,
+) -> Option<ProtoNode> {
+    let opacity = inherited_opacity * render.paint.opacity.unwrap_or(1.0);
+
+    let mut outer_render = render.clone();
+    outer_render.text = None;
+    outer_render.children = Vec::new();
+    let Some(ProtoNode::Box(mut outer)) =
+        node_to_proto(&outer_render, parent, inherited_opacity, colors)
+    else {
+        return None;
+    };
+
+    // The outer box owns sizing and box paint. The inner label retains
+    // only text paint/typography and hugs its content, as production's
+    // Label does inside the plain column.
+    let mut inner_render = render.clone();
+    // Keep the raw `node_path` so probes and screen rects retain the
+    // plan identity; only the element ID is namespaced, which makes the
+    // a11y key exactly `namespaced_element_id(element_id, "text")` like
+    // the plain text path in `node_to_proto`.
+    inner_render.element_id = namespaced_element_id(&render.element_id, "text");
+    inner_render.paint.background = None;
+    inner_render.paint.border = None;
+    inner_render.paint.border_color = None;
+    inner_render.paint.radius = None;
+    inner_render.paint.opacity = None;
+    inner_render.paint.shadow = None;
+    inner_render.paint.scrollbar = None;
+    inner_render.width = SizeSpec::Hug;
+    inner_render.height = SizeSpec::Hug;
+    inner_render.min_width = None;
+    inner_render.max_width = None;
+    inner_render.min_height = None;
+    inner_render.max_height = None;
+    inner_render.layout = None;
+    inner_render.stack = None;
+    inner_render.children = Vec::new();
+
+    let mut column_children = vec![text_to_proto(
+        &inner_render,
+        text,
+        parent,
+        opacity,
+        inner_render.element_id.clone(),
+    )?];
+    // Invalid IR can still attach children to a text node. Production
+    // keeps the renderer total and emits them below the Label with a leaf
+    // parent context; preserve that behavior rather than dropping them.
+    for child in &render.children {
+        if let Some(child) = plan_to_proto_with_colors(child, &ParentCtx::Leaf, opacity, colors) {
+            column_children.push(child);
+        }
+    }
+
+    let mut column_style = base_style();
+    column_style.display = Display::Flex;
+    column_style.flex_direction = FlexDirection::Column;
+    column_style.flex_shrink = 0.0;
+    outer.children = vec![ProtoNode::Group(ProtoGroup {
+        path: format!("{}/label-column", render.node_path),
+        style: column_style,
+        children: column_children,
+    })];
+    Some(ProtoNode::Box(outer))
 }
 
 fn node_to_proto(
     render: &NodeRender,
     parent: &ParentCtx,
     inherited_opacity: f32,
+    colors: ConvertColors,
 ) -> Option<ProtoNode> {
-    // Unsupported paint guard: reject the node (subtree skip or root
-    // fallback) instead of silently dropping unsupported paint.
     // Supported: solid/gradient background, border (production
     // line-style mapping), radius, drop shadows, opacity; text
-    // color/typography; inner scrolling with native scrollbars (item 5 —
-    // the resolved scrollbar composite feeds the scroll plan instead of
-    // rejecting the node). NOT supported: any box paint on a text leaf.
-    // Accumulated group opacity: this node's own `opacity` composed
-    // with every ancestor's, matching GPUI's multiplicative
-    // `element_opacity`.
+    // color/typography, including box paint on a text node; inner
+    // scrolling with native scrollbars (item 5 — the resolved scrollbar
+    // composite feeds the scroll plan). Accumulated group opacity: this
+    // node's own `opacity` composed with every ancestor's, matching
+    // GPUI's multiplicative `element_opacity`.
     let opacity = inherited_opacity * render.paint.opacity.unwrap_or(1.0);
     if let Some(text) = &render.text {
-        // A text leaf carries no box paint in the prototype envelope.
         if render.paint.background.is_some()
             || render.paint.border.is_some()
             || render.paint.radius.is_some_and(|r| r != 0.0)
+            || render.paint.shadow.is_some()
         {
-            return None;
+            return painted_text_to_proto(render, text, parent, inherited_opacity, colors);
         }
-        return text_to_proto(render, text, parent, opacity);
+        let Some(leaf) = text_to_proto(
+            render,
+            text,
+            parent,
+            opacity,
+            namespaced_element_id(&render.element_id, "text"),
+        ) else {
+            return None;
+        };
+        if render.children.is_empty() {
+            return Some(leaf);
+        }
+        // Invalid IR can attach children to a plain text node (rejected
+        // at load). Production stayed total: the label rendered inside a
+        // plain flex column and the children rendered below it
+        // (legacy Div emitter, removed). Mirror that instead of silently
+        // dropping them; the painted-text arm does the same inside its
+        // outer box. The leaf keeps its exact path and a11y key.
+        let mut column_children = vec![leaf];
+        for child in &render.children {
+            if let Some(child) = plan_to_proto_with_colors(child, &ParentCtx::Leaf, opacity, colors)
+            {
+                column_children.push(child);
+            }
+        }
+        let mut column_style = base_style();
+        column_style.display = Display::Flex;
+        column_style.flex_direction = FlexDirection::Column;
+        column_style.flex_shrink = 0.0;
+        return Some(ProtoNode::Group(ProtoGroup {
+            path: format!("{}/label-column", render.node_path),
+            style: column_style,
+            children: column_children,
+        }));
     }
     // A container without a `layout` prop renders its children in plain
     // flow in production; the prototype keeps them in a plain block box.
@@ -808,18 +995,18 @@ fn node_to_proto(
     // runtime plan.
     let layout = render.layout.clone();
     let mut style = base_style();
-    // Production `emit_box` maps the IR `scroll` prop to the div's
-    // overflow (frame_render.rs:1623-1645): scroll:none →
-    // `overflow_hidden`; vertical → `overflow_y_scroll` +
-    // `overflow_x_hidden`; horizontal → the mirror; both →
+    // Production's box emitter mapped the IR `scroll` prop to the div's overflow
+    // (legacy Div emitter, removed); the shared planner encodes the same mapping
+    // (`frame_plan::overflow_mode`): scroll:none → `overflow_hidden`; vertical →
+    // `overflow_y_scroll` + `overflow_x_hidden`; horizontal → the mirror; both →
     // `overflow_scroll`. taffy then gives the box an automatic minimum
     // size of 0 as a flex item (taffy-0.16.1 flexbox.rs:1220-1258), so
     // fill siblings split the free space evenly instead of respecting
     // min-content. The manual per-box masks below are kept; this Style
     // overflow reproduces the layout-side behavior. Layout-less boxes
-    // and text keep `overflow: Visible`, matching production's other
-    // emit arms (frame_render.rs:1308-1328) — their automatic minimum
-    // is min-content.
+    // and text keep `overflow: Visible`, matching what production's other
+    // emit arms did before the legacy Div emitter was removed — their automatic
+    // minimum is min-content.
     match layout.as_ref().map(|l| overflow_mode(l.scroll)) {
         Some(OverflowMode::ClipBoth) => {
             style.overflow = Point {
@@ -857,8 +1044,8 @@ fn node_to_proto(
                 };
             }
             Layout::Stack => {
-                // Production's stack arm applies only `.relative()`
-                // (frame_render.rs:1580): the stack box stays a plain
+                // Production's stack arm applied only `.relative()`
+                // (legacy Div emitter, removed): the stack box stays a plain
                 // block container and every child is positioned by its
                 // own absolute wrapper. `Position::Relative` is the GPUI
                 // default (style.rs:783) — set explicitly for parity.
@@ -903,8 +1090,8 @@ fn node_to_proto(
         match l.layout {
             Layout::Row | Layout::Column => {
                 if let Some(gap) = l.gap {
-                    // Production `.gap(px(gap))` (frame_render.rs:1549-1551)
-                    // sets BOTH axes — main and cross — so the cross-axis
+                    // Production's `.gap(px(gap))` call (legacy Div emitter, removed) sets
+                    // BOTH axes — main and cross — so the cross-axis
                     // gap is set here too. Wrapped rows/columns are covered
                     // by the same arm (`wrap` is handled below).
                     style.gap.width = DefiniteLength::from(px(gap));
@@ -928,10 +1115,10 @@ fn node_to_proto(
                 }
             }
             Layout::Grid => {
-                // Production's grid arm applies only `gap_y(row_gap)`
-                // (frame_render.rs:1547-1550). The `gap` shorthand was
+                // Production's grid arm applied only `gap_y(row_gap)`
+                // (legacy Div emitter, removed). The `gap` shorthand was
                 // already folded into row_gap/col_gap at plan time
-                // (frame_render.rs:1001-1011) and is never applied here;
+                // (now `frame_plan::plan_box`) and is never applied here;
                 // `align`/`justify` have no grid meaning (diagnosed
                 // UnsupportedLayoutProp at plan time) and `wrap` is
                 // invalid IR on a grid — production's grid arm ignores
@@ -941,9 +1128,9 @@ fn node_to_proto(
                 }
             }
             Layout::Stack => {
-                // Production's stack arm applies no gap/align/justify
-                // (frame_render.rs:1579-1611); padding/margin above still
-                // apply, like production's apply_sizing/apply_margins.
+                // Production's stack arm applied no gap/align/justify
+                // (legacy Div emitter, removed); padding/margin above still
+                // apply, like production's sizing/margin application did.
             }
         }
     }
@@ -990,18 +1177,18 @@ fn node_to_proto(
             color: Hsla::from(b.color).opacity(opacity),
             logical_width: b.width,
             // Same mapping as production: dotted renders as dashed.
-            style: super::frame_render::border_paint(b.style).0,
+            style: super::frame_plan::border_paint(b.style).0,
             space: BorderSpace::Logical,
         }
     });
     let radius = render.paint.radius.unwrap_or(0.0);
     // Children resolve their `fill` sizing against THIS box's layout,
-    // mirroring production's child ParentCtx (frame_render.rs:1044-1053):
+    // mirroring the shared planner's child ParentCtx (`frame_plan::ParentCtx`):
     // row/column → the flex main axis, grid → a grid cell, stack → a
-    // stack child (placement already resolved in each child's plan),
-    // layout-less → column-like flex (the prototype's documented
-    // plain-flow choice; production passes the grandparent context
-    // through, frame_render.rs:1320-1327 — known divergence).
+    // stack child (placement already resolved in each child's plan).
+    // A layout-less container passes the incoming grandparent context
+    // through unchanged, exactly like production's plain-flow arm did
+    // before the legacy Div emitter was removed.
     let child_parent = match &layout {
         Some(l) => match l.layout {
             Layout::Row => ParentCtx::Flex {
@@ -1015,26 +1202,25 @@ fn node_to_proto(
                 stack_id: String::new(),
             },
         },
-        None => ParentCtx::Flex {
-            main_horizontal: false,
-        },
+        None => parent.clone(),
     };
     let children = match &layout {
-        Some(l) if l.layout == Layout::Grid => grid_children_to_proto(render, l, opacity),
-        Some(l) if l.layout == Layout::Stack => stack_children_to_proto(render, opacity),
+        Some(l) if l.layout == Layout::Grid => grid_children_to_proto(render, l, opacity, colors),
+        Some(l) if l.layout == Layout::Stack => stack_children_to_proto(render, opacity, colors),
         _ => render
             .children
             .iter()
-            .filter_map(|child| plan_to_proto_in(child, &child_parent, opacity))
+            .filter_map(|child| plan_to_proto_with_colors(child, &child_parent, opacity, colors))
             .collect(),
     };
-    // Item 5: inner-scroll runtime plan, mirroring production's
-    // `emit_box` scroll arm (frame_render.rs:1614-1645). The retained
+    // Item 5: inner-scroll runtime plan, mirroring production's box
+    // scroll arm of the legacy Div emitter (removed). The retained
     // handle/owner are wired to the view-owned registry afterwards by
     // [`patch_scroll_handles`] (in `prototype_content`); standalone test
-    // canvases keep these fresh values. Scrollers always clip their
-    // children (`clip_children: true` above), like production's
-    // overflow mapping.
+    // canvases keep these fresh values. Laid-out boxes and scrollers clip
+    // through the same overflow mapping as production; layout-less boxes
+    // keep visible overflow because production never emits an overflow
+    // style for its plain-flow arm.
     let scroll = match &layout {
         Some(l) if l.scroll != Scroll::None => Some(ProtoScroll {
             registry_key: scroll_registry_key(&render.element_id),
@@ -1055,16 +1241,16 @@ fn node_to_proto(
         border,
         radius,
         shadows,
-        clip_children: true,
+        clip_children: layout.is_some(),
         scroll,
         children,
     }))
 }
 
-/// Plan the native scrollbar of a scroller, mirroring production's
-/// `make_scrollbar` (frame_render.rs:1726-1780). `None` when the
-/// resolved visibility is `none` — production renders NO scrollbar
-/// element then (the `?` in `make_scrollbar`). A scroller with no
+/// Plan the native scrollbar of a scroller, mirroring production's scrollbar
+/// construction before the legacy Div emitter was removed. `None` when the
+/// resolved visibility is `none` — production rendered NO scrollbar
+/// element then. A scroller with no
 /// resolved scrollbar composite gets the default `Hover` mode so it
 /// stays draggable, exactly like production. Colors carry the
 /// accumulated group opacity (GPUI multiplies `element_opacity` down
@@ -1186,20 +1372,27 @@ fn build_native_scrollbar(
 }
 
 /// Convert the children of a `layout: "grid"` box into row/cell wrapper
-/// Groups, mirroring production's grid emit arm
-/// (frame_render.rs:1546-1577).
+/// Groups, mirroring production's grid emit arm of the legacy Div
+/// emitter (removed).
 ///
 /// Chunking runs over the PLAN child list (`render.children`) — hidden
 /// children were already filtered at plan time
-/// (frame_render.rs:1055-1075), so they consume no cell — never over the
-/// converted list: a child that fails conversion (a text leaf carrying
-/// box paint — the remaining envelope skip) still keeps its cell as an
-/// EMPTY Group, exactly like production creates a cell div per plan child
-/// (frame_render.rs:1559-1575). Placeholders CONVERT
+/// (the shared planner, frame_plan.rs), so they consume no cell — never over the
+/// converted list: a child that fails conversion still keeps its cell as
+/// an EMPTY Group, exactly like production created a cell div per plan
+/// child (legacy Div emitter, removed). In practice conversion is total
+/// (only `NodePlan::Hidden` yields `None`, and hidden children are
+/// filtered at plan time), so the empty-cell arm is defensive.
+/// Placeholders CONVERT
 /// ([`placeholder_to_proto`]) and occupy their cell like production's
 /// placeholder div. Re-chunking the converted list would shift every
 /// following child into an earlier cell.
-fn grid_children_to_proto(render: &NodeRender, layout: &BoxRender, opacity: f32) -> Vec<ProtoNode> {
+fn grid_children_to_proto(
+    render: &NodeRender,
+    layout: &BoxRender,
+    opacity: f32,
+    colors: ConvertColors,
+) -> Vec<ProtoNode> {
     let columns = layout.columns.len().max(1);
     let mut rows = Vec::new();
     for (start, count) in grid_row_chunks(render.children.len(), columns) {
@@ -1207,7 +1400,7 @@ fn grid_children_to_proto(render: &NodeRender, layout: &BoxRender, opacity: f32)
         row_style.display = Display::Flex;
         row_style.flex_direction = FlexDirection::Row;
         // Production row div: `.flex().flex_row().flex_shrink(0.0)` plus
-        // `gap_x(col_gap)` (frame_render.rs:1553-1556); base_style
+        // `gap_x(col_gap)` (legacy Div emitter, removed); base_style
         // already disables shrinking.
         if let Some(col_gap) = layout.col_gap {
             row_style.gap.width = DefiniteLength::from(px(col_gap));
@@ -1215,7 +1408,7 @@ fn grid_children_to_proto(render: &NodeRender, layout: &BoxRender, opacity: f32)
         let mut cells = Vec::with_capacity(count);
         for (offset, child) in render.children[start..start + count].iter().enumerate() {
             // Track lookup by position WITHIN the row — the track list
-            // repeats per row (frame_render.rs:1561-1566); the
+            // repeats per row (legacy Div emitter, removed); the
             // `unwrap_or` is the same totality guard production uses for
             // hand-built plans.
             let track = layout
@@ -1228,7 +1421,7 @@ fn grid_children_to_proto(render: &NodeRender, layout: &BoxRender, opacity: f32)
             cell_style.flex_direction = FlexDirection::Column;
             // Production cell: `w(px(v))` / `flex_1()` /
             // `min_w(px(min)).flex_1()`, always `flex_shrink(0.0)`
-            // (frame_render.rs:1567-1573). base_style already disables
+            // (legacy Div emitter, removed). base_style already disables
             // shrinking; `flex_1` semantics are grow 1 + zero basis.
             match track {
                 TrackSpec::Fixed(v) => cell_style.size.width = Length::from(px(v)),
@@ -1245,7 +1438,7 @@ fn grid_children_to_proto(render: &NodeRender, layout: &BoxRender, opacity: f32)
             // A child that fails conversion keeps its cell as an empty
             // Group; placeholders convert and fill their cell (see the
             // doc comment above).
-            let children = plan_to_proto_in(child, &ParentCtx::Grid, opacity)
+            let children = plan_to_proto_with_colors(child, &ParentCtx::Grid, opacity, colors)
                 .into_iter()
                 .collect();
             cells.push(ProtoNode::Group(ProtoGroup {
@@ -1264,45 +1457,50 @@ fn grid_children_to_proto(render: &NodeRender, layout: &BoxRender, opacity: f32)
 }
 
 /// Convert the children of a `layout: "stack"` box into placement wrapper
-/// Groups, mirroring production's stack emit arm (frame_render.rs:1579-1611).
+/// Groups, mirroring production's stack emit arm of the legacy Div emitter (removed).
 ///
 /// Each child's placement is ALREADY resolved in its plan
 /// (`NodeRender.stack`, via `resolve_stack_placement` at plan time);
-/// like production's emit (which passes an empty stack id,
-/// frame_render.rs:1588-1590), conversion never re-resolves anchors.
+/// like production's emit did before the legacy Div emitter was removed
+/// (it passed an empty stack id), conversion never re-resolves anchors.
 /// Mirrors production's per-child dispatch exactly
-/// (frame_render.rs:1592-1612): `Hidden` emits nothing (absent);
+/// (legacy Div emitter, removed): `Hidden` emits nothing (absent);
 /// `Placeholder` converts and renders IN FLOW with no stack wrapper
-/// (production passes `ParentCtx::Leaf` for non-Node plans and adds the
-/// element directly, frame_render.rs:1598-1602); a `Node` that fails
+/// (production passed `ParentCtx::Leaf` for non-Node plans and added
+/// the element directly in flow before the emitter was removed); a `Node` that fails
 /// conversion is skipped — the prototype's standing policy for
 /// unsupported nodes; unlike a grid cell, a skipped stack child shifts
 /// no sibling (every child is positioned independently).
-fn stack_children_to_proto(render: &NodeRender, opacity: f32) -> Vec<ProtoNode> {
-    // Emit-time precedent: the placement is already resolved, so the
-    // stack id is empty (frame_render.rs:1588-1590).
+fn stack_children_to_proto(
+    render: &NodeRender,
+    opacity: f32,
+    colors: ConvertColors,
+) -> Vec<ProtoNode> {
+    // Production's emit-time precedent: the placement is already resolved, so the
+    // stack id was empty (legacy Div emitter, removed).
     let stack_parent = ParentCtx::Stack {
         stack_id: String::new(),
     };
     let leaf_parent = ParentCtx::Leaf;
     let mut children = Vec::new();
     for child in &render.children {
-        // Production passes the stack context only to Node plans; every
-        // other plan (placeholder) gets the leaf context
-        // (frame_render.rs:1592-1596).
+        // Production passed the stack context only to Node plans; every
+        // other plan (placeholder) got the leaf context
+        // (legacy Div emitter, removed).
         let child_parent = if matches!(child, NodePlan::Node(_)) {
             &stack_parent
         } else {
             &leaf_parent
         };
-        let Some(converted) = plan_to_proto_in(child, child_parent, opacity) else {
+        let Some(converted) = plan_to_proto_with_colors(child, child_parent, opacity, colors)
+        else {
             // Hidden (and any unconvertible node) is absent, like
             // production's `emit_node` returning None.
             continue;
         };
         let NodePlan::Node(child_render) = child else {
-            // Placeholder: production adds it in flow with NO stack
-            // wrapper (frame_render.rs:1598-1602).
+            // Placeholder: production added it in flow with NO stack
+            // wrapper (legacy Div emitter, removed).
             children.push(converted);
             continue;
         };
@@ -1319,13 +1517,13 @@ fn stack_children_to_proto(render: &NodeRender, opacity: f32) -> Vec<ProtoNode> 
     children
 }
 
-/// Port of production's `wrap_stack_child` (frame_render.rs:1653-1692):
+/// Port of production's stack-child wrapper (the legacy Div emitter's, removed):
 /// wrap one converted stack child in its absolutely-positioned wrapper
 /// Group. `Parent` anchors at the stack parent's top-left corner at the
 /// (logical) offset; `Center` fills the stack box and centers the child,
 /// with a non-zero offset applied through an inner RELATIVE wrapper
-/// (margins would shift by half — production comment,
-/// frame_render.rs:1648-1652). Wrappers are pure layout scaffolding: no
+/// (margins would shift by half — a comment in the legacy Div emitter's
+/// source, removed with it). Wrappers are pure layout scaffolding: no
 /// paint, no hitbox, no clip. Offsets arrive logical (the prototype plans
 /// at scale 1.0) and scale at paint time like every other metric.
 fn wrap_stack_child_proto(path: &str, child: ProtoNode, placement: &StackPlacement) -> ProtoNode {
@@ -1389,8 +1587,8 @@ fn wrap_stack_child_proto(path: &str, child: ProtoNode, placement: &StackPlaceme
 }
 
 /// Build the paint-time linear gradient background with `opacity`
-/// multiplied into every stop's alpha. Mirrors
-/// `frame_render::gradient_background` (same angle normalization and
+/// multiplied into every stop's alpha. Mirrors the legacy Div emitter's
+/// gradient background (same angle normalization and
 /// two-stop shape) plus the prototype's color-level opacity; returns
 /// `None` for any shape GPUI cannot represent (the production planner
 /// substitutes the flat fallback for those before conversion).
@@ -1398,7 +1596,7 @@ fn proto_gradient_background(
     gradient: &super::presentation::ResolvedGradient,
     opacity: f32,
 ) -> Option<Background> {
-    if !super::frame_render::gradient_is_paintable(gradient) {
+    if !super::frame_plan::gradient_is_paintable(gradient) {
         return None;
     }
     let angle = gradient.angle.rem_euclid(360.0);
@@ -1412,8 +1610,8 @@ fn proto_gradient_background(
     ))
 }
 
-/// Apply one IR sizing spec to a logical style, mirroring production's
-/// `apply_one_size` (frame_render.rs:1428-1474) per parent context:
+/// Apply one IR sizing spec to a logical style, mirroring the legacy Div
+/// emitter's sizing application per parent context (removed with it):
 /// `Fixed` sets the axis size and `Hug` stays auto under every parent;
 /// `Fill` under the viewport (frame root) becomes `w_full`/`h_full`
 /// (100% of the parent), on a flex parent's main axis becomes `flex_1()`
@@ -1451,14 +1649,14 @@ fn apply_size(style: &mut Style, spec: &SizeSpec, horizontal: bool, parent: &Par
             ParentCtx::Grid => {
                 // The grid cell wrapper applies the track sizing to the
                 // cell width; a fill height stretches across the row
-                // (frame_render.rs:1460-1466).
+                // (legacy Div emitter, removed).
                 if !horizontal {
                     style.align_self = Some(AlignItems::Stretch);
                 }
             }
             ParentCtx::Stack { .. } => {
-                // Production maps stack-child Fill to `size_full()`
-                // (frame_render.rs:1467-1470): 100% on both axes.
+                // Production mapped stack-child Fill to `size_full()`
+                // (legacy Div emitter, removed): 100% on both axes.
                 if horizontal {
                     style.size.width = Length::Definite(DefiniteLength::Fraction(1.0));
                 } else {
@@ -1471,14 +1669,15 @@ fn apply_size(style: &mut Style, spec: &SizeSpec, horizontal: bool, parent: &Par
     }
 }
 
-/// Prototype fallback for text whose IR carries no resolved font size
-/// or line height. Production falls through to the gpui-component
-/// `Label` default (frame_render `make_label` applies nothing when the
-/// plan has no size); the custom glyph path cannot replicate that
-/// component default, so this explicit constant is used instead. This
-/// is a documented divergence, not production fidelity.
-const PROTOTYPE_FALLBACK_FONT_SIZE: f32 = 16.0;
-const PROTOTYPE_FALLBACK_LINE_HEIGHT_RATIO: f32 = 1.5;
+/// Resolve one explicit logical-pixel metric or a Label-default rem
+/// ratio in the window-aware layout phase. Explicit IR metrics never
+/// read the application rem; Label defaults do, matching production.
+fn resolve_text_metric(logical: Pixels, rem: Option<f32>, window: &Window) -> Pixels {
+    match rem {
+        Some(ratio) => px(ratio * window.rem_size().as_f32()),
+        None => logical,
+    }
+}
 
 /// Convert one production text render plan into a prototype text leaf.
 /// Multiline content (explicit `\n`) and `font_weight`/`font_family`
@@ -1494,29 +1693,30 @@ fn text_to_proto(
     text: &TextRender,
     parent: &ParentCtx,
     inherited_opacity: f32,
+    a11y_key: String,
 ) -> Option<ProtoNode> {
     let font_size = text
         .font_size
-        .or_else(|| render.paint.typography.as_ref().and_then(|t| t.font_size))
-        .unwrap_or(PROTOTYPE_FALLBACK_FONT_SIZE);
+        .or_else(|| render.paint.typography.as_ref().and_then(|t| t.font_size));
     let line_height = text
         .line_height
         .or(render.paint.line_height)
-        .or_else(|| render.paint.typography.as_ref().and_then(|t| t.line_height))
-        .unwrap_or(font_size * PROTOTYPE_FALLBACK_LINE_HEIGHT_RATIO);
+        .or_else(|| render.paint.typography.as_ref().and_then(|t| t.line_height));
+    let font_size_rem = font_size.is_none().then_some(LABEL_FONT_SIZE_REM);
+    let line_height_rem = line_height.is_none().then_some(LABEL_LINE_HEIGHT_REM);
     let color = render
         .paint
         .color
         .map(Hsla::from)
         .unwrap_or_else(|| Hsla::from(FALLBACK_TEXT_COLOR))
         .opacity(inherited_opacity);
-    // The run font, built exactly like production's `make_label`
-    // (frame_render.rs:1476-1495) maps the plan onto the Label style:
+    // The run font, built exactly like production's label builder did
+    // before the legacy Div emitter was removed, mapping the plan onto the Label style:
     // family/weight are applied only when the plan carries them,
     // otherwise the defaults (`.SystemUIFont`, weight 400) apply — which
     // is `Font::default()`. `TextRender` already carries the values
     // merged from the typography composite by `plan_text`
-    // (frame_render.rs:1204-1207). Font matching itself is deferred to
+    // (now `frame_plan::plan_text`). Font matching itself is deferred to
     // the text system (`resolve_font`) at shape time, as in production.
     let mut font = Font::default();
     if let Some(family) = &text.font_family {
@@ -1542,10 +1742,13 @@ fn text_to_proto(
     }
     Some(ProtoNode::Text(ProtoText {
         path: render.node_path.clone(),
+        a11y_key,
         style,
         content: SharedString::from(text.content.clone()),
-        font_size: px(font_size),
-        line_height: px(line_height),
+        font_size: px(font_size.unwrap_or(0.0)),
+        font_size_rem,
+        line_height: px(line_height.unwrap_or(0.0)),
+        line_height_rem,
         color,
         font,
     }))
@@ -1555,8 +1758,34 @@ fn text_to_proto(
 // Test observation probe
 // ------------------------------------------------------------------
 
+/// One glyph emitted through `paint_glyph`/`paint_emoji` during the last
+/// paint, recorded for the fractional-zoom residual characterization
+/// tests: the node path, the screen origin passed to the paint call,
+/// the painted (scaled) font size, the shaped glyph id and whether the
+/// emoji paint path was used.
+// Fields are read only by the driver-gated window tests; allow dead_code
+// everywhere else (non-test builds and plain-`gui` test builds).
+#[cfg_attr(not(all(test, feature = "driver")), allow(dead_code))]
+#[derive(Debug, Clone)]
+pub struct PaintedGlyph {
+    pub path: String,
+    pub origin: Point<Pixels>,
+    pub font_size: Pixels,
+    pub glyph_id: gpui_kit::GlyphId,
+    pub is_emoji: bool,
+}
+
 /// Shared observation state for tests: measurement-count instrumentation
 /// and the hitboxes/screen rects emitted during prepaint.
+///
+/// DELIBERATE DECISION: this instrumentation is compiled into ALL builds
+/// (not cfg-gated) so the prepaint/paint code paths stay identical
+/// between test and production builds — cfg-gating the fields would
+/// diverge the very paths the tests observe. In production the canvas
+/// holds `probe = None`, which makes every recording site inert (each
+/// site is an `if let Some(probe) = ...` skip); only the constructors
+/// that attach a probe ([`CustomCanvas::with_probe`]) are driver-test-
+/// gated. Do NOT cfg-gate these fields.
 #[derive(Debug, Default)]
 pub struct Probe {
     /// Number of times a text measure closure ran (layout instrumentation).
@@ -1584,9 +1813,26 @@ pub struct Probe {
     /// background-quad paint time, inside the own mask), this records
     /// the mask the shadow actually paints under.
     pub shadow_clips: RefCell<Vec<(String, Bounds<Pixels>)>>,
-    /// Number of glyphs emitted through `paint_glyph` during the last
-    /// paint (cleared at the start of every paint, like the vectors).
+    /// Number of monochrome glyphs emitted through `paint_glyph` during
+    /// the last paint (cleared at the start of every paint).
     pub glyph_count: Cell<usize>,
+    /// Number of emoji emitted through `paint_emoji` during the last
+    /// paint (cleared at the start of every paint).
+    pub emoji_count: Cell<usize>,
+    /// Every glyph emitted through `paint_glyph`/`paint_emoji` during
+    /// the last paint, in paint order (cleared at the start of every
+    /// paint). Records the actual painted origins/font sizes so tests
+    /// can MEASURE fractional-zoom glyph residuals against an
+    /// independent production-mechanism expectation instead of
+    /// assuming them away.
+    pub painted_glyphs: RefCell<Vec<PaintedGlyph>>,
+    /// `(path, logical font size, logical line height, visual line count)`
+    /// recorded during prepaint for text parity assertions. Visual lines
+    /// include soft wraps from `wrap_boundaries`.
+    pub text_metrics: RefCell<Vec<(String, f32, f32, usize)>>,
+    /// Visible a11y labels from the last prepaint, including their
+    /// mask-clipped logical screen bounds for geometry assertions.
+    a11y_labels: RefCell<Vec<A11yLabel>>,
 }
 
 // ------------------------------------------------------------------
@@ -1642,22 +1888,24 @@ impl CustomCanvas {
         self
     }
 
-    /// Attach a test observation probe (tests only).
-    #[cfg(test)]
+    /// Attach a test observation probe (window tests only, hence the
+    /// `driver` gate: only the driver-gated `window_tests` submodule
+    /// constructs a [`Probe`]).
+    #[cfg(all(test, feature = "driver"))]
     pub fn with_probe(mut self, probe: Rc<Probe>) -> Self {
         self.probe = Some(probe);
         self
     }
 
-    /// Set the zoom scale (the logical tree is unchanged; tests only).
-    #[cfg(test)]
+    /// Set the zoom scale (the logical tree is unchanged; window tests only).
+    #[cfg(all(test, feature = "driver"))]
     pub fn set_scale(&mut self, scale: f32) {
         self.scale = scale;
     }
 
-    /// Replace the logical content tree (tests only; used to verify
+    /// Replace the logical content tree (window tests only; used to verify
     /// measure-key invalidation when text inputs change).
-    #[cfg(test)]
+    #[cfg(all(test, feature = "driver"))]
     pub fn set_root(&mut self, root: ProtoNode) {
         self.root = root;
     }
@@ -1706,6 +1954,7 @@ enum NodePaint {
 #[derive(Clone)]
 struct TextSpec {
     content: SharedString,
+    a11y_key: String,
     font_size: Pixels,
     line_height: Pixels,
     color: Hsla,
@@ -1720,10 +1969,9 @@ pub struct RequestState {
 }
 
 /// A paint-ready node in tree order: screen rect, paint data and (for
-/// text) the shaped lines at the logical font size plus screen origin.
-/// One `WrappedLine` per explicit `\n`-separated line (no auto-wrap:
-/// `shape_text` is called with `wrap_width: None`, so wrap boundaries
-/// are always empty, gpui text_system/line_layout.rs:836-841).
+/// text) the shaped lines at the resolved logical font metrics plus
+/// screen origin. Lines include explicit newlines and automatic wraps
+/// at the final logical width.
 struct PaintNode {
     path: String,
     screen: Bounds<Pixels>,
@@ -1736,14 +1984,49 @@ struct PaintNode {
     children: Vec<PaintNode>,
 }
 
+/// One visible text-like node collected for the synthetic a11y subtree.
+#[derive(Debug, Clone)]
+struct A11yLabel {
+    key: String,
+    value: SharedString,
+    /// Screen bounds intersected with the active content mask.
+    visible: Bounds<Pixels>,
+}
+
 /// State carried from prepaint to paint.
 pub struct PrepaintState {
     tree: PaintNode,
+    a11y_labels: Vec<A11yLabel>,
+    /// Display scale captured because the synthetic-children callback has
+    /// no Window. This is distinct from the canvas zoom.
+    a11y_scale_factor: f32,
 }
 
-/// Key for text measurement. Deliberately EXCLUDES the zoom scale: while
-/// the key is unchanged, `request_keyed_measured_layout` reuses the
-/// previously measured size without calling the measure closure again.
+/// Construct one AccessKit label with physical-pixel bounds, mirroring
+/// GPUI core's real-element bounds conversion (element.rs:431-439).
+fn synthetic_label_node(
+    value: &str,
+    visible: Bounds<Pixels>,
+    scale_factor: f32,
+) -> gpui_kit::accesskit::Node {
+    let mut node = gpui_kit::accesskit::Node::new(gpui_kit::Role::Label);
+    node.set_value(value);
+    node.set_bounds(gpui_kit::accesskit::Rect {
+        x0: (visible.origin.x.as_f32() * scale_factor) as f64,
+        y0: (visible.origin.y.as_f32() * scale_factor) as f64,
+        x1: ((visible.origin.x.as_f32() + visible.size.width.as_f32()) * scale_factor) as f64,
+        y1: ((visible.origin.y.as_f32() + visible.size.height.as_f32()) * scale_factor) as f64,
+    });
+    node
+}
+
+/// Key for text measurement. Deliberately EXCLUDES the canvas zoom:
+/// while the key is unchanged, `request_keyed_measured_layout` reuses
+/// the previously measured size without calling the measure closure.
+/// Known dimensions and available space are supplied by the layout
+/// engine and therefore are not key fields; the measure closure derives
+/// wrap width from them on every sizing pass. Resolved rem metrics and
+/// display scale are included because they change shaping or snapping.
 /// The whole `Font` (family/weight/style/features) is part of the key
 /// because any of them can change the shaped result; like production's
 /// `TextMeasure` (gpui elements/text.rs:616-645), a font change must
@@ -1757,8 +2040,14 @@ pub struct PrepaintState {
 struct TextKey {
     path: String,
     content: String,
+    /// Resolved logical font metrics. Label-default rem ratios are
+    /// resolved before key construction, so rem changes invalidate the
+    /// measurement while canvas-zoom-only changes do not.
     font_size: f32,
     line_height: f32,
+    /// Display scale affects pixel snapping and glyph shaping. This is
+    /// distinct from the canvas zoom, which remains excluded.
+    scale_factor: f32,
     font: Font,
 }
 
@@ -1774,6 +2063,28 @@ impl Element for CustomCanvas {
 
     fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
         None
+    }
+
+    fn a11y_role(&self) -> Option<gpui_kit::Role> {
+        // A neutral board-owned parent is required for GPUI to invoke the
+        // synthetic-children callback. The visible labels are flat leaves.
+        Some(gpui_kit::Role::GenericContainer)
+    }
+
+    fn a11y_synthetic_children(
+        &mut self,
+        prepaint: &mut Self::PrepaintState,
+        builder: &mut gpui_kit::A11ySubtreeBuilder,
+    ) {
+        for label in &prepaint.a11y_labels {
+            let id = builder.synthetic_node_id(&label.key);
+            let node = synthetic_label_node(
+                label.value.as_str(),
+                label.visible,
+                prepaint.a11y_scale_factor,
+            );
+            builder.push_child(id, node);
+        }
     }
 
     fn request_layout(
@@ -1817,6 +2128,10 @@ impl Element for CustomCanvas {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
+        if let Some(probe) = &self.probe {
+            probe.text_metrics.borrow_mut().clear();
+            probe.a11y_labels.borrow_mut().clear();
+        }
         // Compute the logical (unscaled) layout tree once per frame and
         // read back the logical bounds of every node.
         window.compute_layout(
@@ -1834,6 +2149,8 @@ impl Element for CustomCanvas {
         let mut hitboxes = Vec::new();
         let mut logical_rects = Vec::new();
         let mut screen_rects = Vec::new();
+        let mut a11y_labels = Vec::new();
+        let a11y_scale_factor = window.scale_factor();
         // Clip everything to this element's (scaled) bounds. Per-box
         // masks nest inside (`with_content_mask` intersects with the
         // current mask, gpui window.rs:4972-4987), and every hitbox
@@ -1843,6 +2160,7 @@ impl Element for CustomCanvas {
         // so reverse hit-test order gives later siblings priority.
         let mask = gpui_kit::ContentMask { bounds };
         let owner_counter = self.owner_counter.clone();
+        let probe = self.probe.clone();
         let tree = window.with_content_mask(Some(mask), |window| {
             prepaint_tree(
                 &mut request_layout.tree,
@@ -1853,6 +2171,8 @@ impl Element for CustomCanvas {
                 scale,
                 Point::default(),
                 &owner_counter,
+                probe.as_ref(),
+                &mut a11y_labels,
                 bounds,
                 &mut hitboxes,
                 &mut logical_rects,
@@ -1864,9 +2184,14 @@ impl Element for CustomCanvas {
             *probe.hitboxes.borrow_mut() = hitboxes;
             *probe.screen_rects.borrow_mut() = screen_rects;
             *probe.logical_rects.borrow_mut() = logical_rects;
+            *probe.a11y_labels.borrow_mut() = a11y_labels.clone();
         }
 
-        PrepaintState { tree }
+        PrepaintState {
+            tree,
+            a11y_labels,
+            a11y_scale_factor,
+        }
     }
 
     fn paint(
@@ -1888,6 +2213,8 @@ impl Element for CustomCanvas {
             probe.shadow_clips.borrow_mut().clear();
             probe.painted_borders.borrow_mut().clear();
             probe.glyph_count.set(0);
+            probe.emoji_count.set(0);
+            probe.painted_glyphs.borrow_mut().clear();
         }
         // Clip all emitted primitives to this element's (scaled) bounds;
         // per-box masks nest inside (with_content_mask intersects).
@@ -1968,23 +2295,28 @@ fn build_logical_tree(
             )
         }
         ProtoNode::Text(t) => {
+            let font_size = resolve_text_metric(t.font_size, t.font_size_rem, window);
+            let line_height = window.pixel_snap(resolve_text_metric(
+                t.line_height,
+                t.line_height_rem,
+                window,
+            ));
             let key = TextKey {
                 path: t.path.clone(),
                 content: t.content.to_string(),
-                font_size: t.font_size.as_f32(),
-                line_height: t.line_height.as_f32(),
+                font_size: font_size.as_f32(),
+                line_height: line_height.as_f32(),
+                scale_factor: window.scale_factor(),
                 font: t.font.clone(),
             };
             let measure_probe = probe.clone();
             let content = t.content.clone();
-            let font_size = t.font_size;
-            let line_height = t.line_height;
             let color = t.color;
             let font = t.font.clone();
             let layout_id = window.request_keyed_measured_layout(
                 t.style.clone(),
                 key,
-                move |_known, _available, window, _cx| {
+                move |known, available, window, _cx| {
                     if let Some(probe) = &measure_probe {
                         probe.measure_count.set(probe.measure_count.get() + 1);
                     }
@@ -1994,20 +2326,19 @@ fn build_logical_tree(
                         color,
                         ..Default::default()
                     };
-                    // Multiline shaping with NO auto-wrap (wrap_width
-                    // None): one WrappedLine per explicit `\n`-separated
-                    // line. Text that fails to shape is measured as
-                    // empty, exactly like production's TextMeasure
-                    // (gpui elements/text.rs:755-763) — total, never a
-                    // panic. The aggregate mirrors production's
-                    // per-line sum (elements/text.rs:768-773):
-                    // height accumulates line.size(line_height) (which
-                    // is line_height per unwrapped line,
-                    // line_layout.rs:498-506) and width is the maximum
-                    // line width, ceiled.
+                    // Match production TextMeasure: normal white-space
+                    // wraps at a known width or a definite available
+                    // width. Explicit newlines remain intact, and text
+                    // that fails to shape is measured as empty rather
+                    // than panicking (gpui elements/text.rs:648-681,
+                    // 755-773).
+                    let wrap_width = known.width.or(match available.width {
+                        AvailableSpace::Definite(width) => Some(width),
+                        _ => None,
+                    });
                     let lines = window
                         .text_system()
-                        .shape_text(content.clone(), font_size, &[run], None, None)
+                        .shape_text(content.clone(), font_size, &[run], wrap_width, None)
                         .unwrap_or_default();
                     let mut measured: Size<Pixels> = Size::default();
                     for line in &lines {
@@ -2025,8 +2356,9 @@ fn build_logical_tree(
                     layout_id,
                     paint: NodePaint::Text(TextSpec {
                         content: t.content.clone(),
-                        font_size: t.font_size,
-                        line_height: t.line_height,
+                        a11y_key: t.a11y_key.clone(),
+                        font_size,
+                        line_height,
                         color: t.color,
                         font: t.font.clone(),
                     }),
@@ -2065,10 +2397,10 @@ fn build_logical_tree(
         ProtoNode::Chrome(c) => {
             // Zero-size absolute LayoutId: satisfies the tree structure
             // ONLY. The chip's prepaint/paint ignore logical metrics and
-            // derive everything from the parent's SCREEN rect plus
-            // constant screen-space values (see `prepaint_chrome`), so
-            // the chip stays constant size at every zoom while its
-            // anchor scales with the placement. Absolute + zero size
+            // derive its rect from the parent's SCREEN rect, constant
+            // screen insets and rem metrics (see `prepaint_chrome`). Its
+            // width and wrapping follow the scaled placement while this
+            // logical placeholder stays scale-free. Absolute + zero size
             // keeps it out of flow: siblings' layout is undisturbed.
             let mut style = base_style();
             style.position = Position::Absolute;
@@ -2199,6 +2531,8 @@ fn prepaint_children(
     scale: f32,
     scroll_offset: Point<Pixels>,
     owner_counter: &Rc<Cell<u64>>,
+    probe: Option<&Rc<Probe>>,
+    a11y_labels: &mut Vec<A11yLabel>,
     parent_screen: Bounds<Pixels>,
     hitboxes: &mut Vec<Hitbox>,
     logical_rects: &mut Vec<(String, Bounds<Pixels>)>,
@@ -2216,6 +2550,8 @@ fn prepaint_children(
                 scale,
                 scroll_offset,
                 owner_counter,
+                probe,
+                a11y_labels,
                 parent_screen,
                 hitboxes,
                 logical_rects,
@@ -2255,6 +2591,8 @@ fn prepaint_tree(
     scale: f32,
     scroll_offset: Point<Pixels>,
     owner_counter: &Rc<Cell<u64>>,
+    probe: Option<&Rc<Probe>>,
+    a11y_labels: &mut Vec<A11yLabel>,
     parent_screen: Bounds<Pixels>,
     hitboxes: &mut Vec<Hitbox>,
     logical_rects: &mut Vec<(String, Bounds<Pixels>)>,
@@ -2263,11 +2601,21 @@ fn prepaint_tree(
     // Paint-only chrome derives its screen rect from the PARENT's screen
     // rect plus constant screen-space metrics — never from logical layout
     // bounds (its zero-size absolute LayoutId is structure only).
+    //
+    // INVARIANT: this early return does not apply `scroll_offset`.
+    // Current chrome (placement labels/chips) is placement-owned, and the
+    // `parent_screen` it receives already carries every ancestor scroll
+    // offset through the normal `map_rect_with_offset` mapping of the
+    // parent chain. A chrome node placed DIRECTLY under a scroller is not
+    // presently constructed; if one is ever added, this arm must apply
+    // the accumulated `scroll_offset` explicitly or the chip will not
+    // track the scrolled content.
     if let NodePaint::Chrome(chrome) = node.paint.clone() {
         return prepaint_chrome(
             node,
             &chrome,
             window,
+            a11y_labels,
             parent_screen,
             hitboxes,
             logical_rects,
@@ -2290,24 +2638,57 @@ fn prepaint_tree(
     if let Some(scroll) = &scroll {
         OwnerHitState::register(&scroll.owner, owner_counter, screen, window);
     }
-    // Scaled hitbox for pointer hit-testing (prepaint phase), inserted
-    // inside the ancestor masks only (this node's own clip applies to
-    // its children, matching div overflow semantics). Scaffolding Groups
-    // insert NO hitbox: production's grid/stack wrapper Divs are plain
-    // divs, which insert none without listeners, cursor, scroll or focus
-    // (gpui div.rs `should_insert_hitbox`, div.rs:2512-2537).
+    // Scaled hitbox for pointer hit-testing. A scroller's own hitbox is
+    // inserted inside its own border-inset overflow mask, exactly like
+    // production's tracked-scroll Div (gpui div.rs:2477-2484); the border
+    // ring therefore does not hit. Other per-node hitboxes are geometry
+    // instrumentation for probes/tests and stay in the ancestor mask.
+    // Scaffolding Groups insert NO hitbox: production's grid/stack
+    // wrapper Divs are plain divs, which insert none without listeners,
+    // cursor, scroll or focus (div.rs:2512-2537).
     if !matches!(node.paint, NodePaint::Group) {
-        let hitbox = window.insert_hitbox(screen, HitboxBehavior::Normal);
+        let own_scroll_mask = if scroll.is_some() {
+            let inset = match &node.paint {
+                NodePaint::Box { border, .. } => border_clip_inset(border.as_ref(), scale),
+                _ => 0.0,
+            };
+            Some(gpui_kit::ContentMask {
+                bounds: inset_bounds(screen, inset),
+            })
+        } else {
+            None
+        };
+        let hitbox = if let Some(mask) = own_scroll_mask {
+            window.with_content_mask(Some(mask), |window| {
+                window.insert_hitbox(screen, HitboxBehavior::Normal)
+            })
+        } else {
+            window.insert_hitbox(screen, HitboxBehavior::Normal)
+        };
         hitboxes.push(hitbox);
     }
     logical_rects.push((node.path.clone(), logical));
     screen_rects.push((node.path.clone(), screen));
     let shaped = match &node.paint {
         NodePaint::Text(spec) => {
-            // Shape once per line at the LOGICAL font size; glyphs are
-            // re-emitted at the scaled origin/font size in paint. Same
-            // total fallback as the measure closure: unshapeable text
-            // yields no lines and paints nothing, never a panic.
+            if window.is_a11y_active() && !spec.content.is_empty() {
+                let visible = screen.intersect(&window.content_mask().bounds);
+                if !visible.is_empty() {
+                    a11y_labels.push(A11yLabel {
+                        key: spec.a11y_key.clone(),
+                        value: spec.content.clone(),
+                        visible,
+                    });
+                }
+            }
+            // Reshape at the resolved logical metrics against the final
+            // logical width for paint. Measurement uses known/definite
+            // available width and may ceil/device-snap it; at fractional
+            // widths this can reserve one more line than painting needs.
+            // The final width is not narrower than the measurement wrap
+            // width, so the residual is blank space, not overlapping
+            // glyphs. Canvas-zoom-only changes leave both unchanged.
+            // Unshapeable text yields no lines, never a panic.
             let run = TextRun {
                 len: spec.content.len(),
                 font: spec.font.clone(),
@@ -2316,8 +2697,26 @@ fn prepaint_tree(
             };
             let lines = window
                 .text_system()
-                .shape_text(spec.content.clone(), spec.font_size, &[run], None, None)
+                .shape_text(
+                    spec.content.clone(),
+                    spec.font_size,
+                    &[run],
+                    Some(logical.size.width),
+                    None,
+                )
                 .unwrap_or_default();
+            if let Some(probe) = probe {
+                let visual_line_count = lines
+                    .iter()
+                    .map(|line| line.wrap_boundaries.len() + 1)
+                    .sum();
+                probe.text_metrics.borrow_mut().push((
+                    node.path.clone(),
+                    spec.font_size.as_f32(),
+                    spec.line_height.as_f32(),
+                    visual_line_count,
+                ));
+            }
             let screen_origin = map_point_with_offset(
                 logical.origin,
                 root_origin,
@@ -2367,15 +2766,12 @@ fn prepaint_tree(
             // (padding) box, matching gpui's border-inset overflow mask
             // (style.rs:648-660), so overflowing or negatively-positioned
             // children cannot paint over or hold hit area over the
-            // border. Non-clipping boxes (rect-only placements —
-            // production's `placement_rect_element` has no overflow
-            // clip): recurse inside the CURRENT ancestor mask, adding no
-            // mask of their own, so the label chip may overflow the rect.
+            // border. Non-clipping boxes (rect-only placements have no
+            // overflow clip): recurse inside the CURRENT ancestor mask,
+            // adding no mask of their own, so the label chip may overflow
+            // the rect.
             if clip {
-                let inset = border
-                    .as_ref()
-                    .map(|b| painted_border_width(b.space, b.logical_width, scale))
-                    .unwrap_or(0.0);
+                let inset = border_clip_inset(border.as_ref(), scale);
                 let mask = gpui_kit::ContentMask {
                     bounds: inset_bounds(screen, inset),
                 };
@@ -2389,6 +2785,8 @@ fn prepaint_tree(
                         scale,
                         child_scroll_offset,
                         owner_counter,
+                        probe,
+                        a11y_labels,
                         screen,
                         hitboxes,
                         logical_rects,
@@ -2412,6 +2810,8 @@ fn prepaint_tree(
                     scale,
                     child_scroll_offset,
                     owner_counter,
+                    probe,
+                    a11y_labels,
                     screen,
                     hitboxes,
                     logical_rects,
@@ -2435,6 +2835,8 @@ fn prepaint_tree(
             scale,
             child_scroll_offset,
             owner_counter,
+            probe,
+            a11y_labels,
             screen,
             hitboxes,
             logical_rects,
@@ -2457,6 +2859,7 @@ fn prepaint_chrome(
     node: &LogicalNode,
     chrome: &ProtoChrome,
     window: &mut Window,
+    a11y_labels: &mut Vec<A11yLabel>,
     parent_screen: Bounds<Pixels>,
     hitboxes: &mut Vec<Hitbox>,
     logical_rects: &mut Vec<(String, Bounds<Pixels>)>,
@@ -2467,10 +2870,18 @@ fn prepaint_chrome(
     let padding = px(chip.padding_rem * rem);
     let font_size = px(chip.font_size_rem * rem);
     let line_height = px(chip.line_height_rem * rem);
-    // Shape once at the SCREEN font size. Same total fallback as the
-    // text measure closure: unshapeable text yields no lines and paints
-    // nothing, never a panic. Aggregate like the measure closure (max
-    // line width ceiled, summed line heights) so any content is total.
+    // Production's rect-only chip is an in-flow block child: it stretches
+    // to the placement's content width, while its height hugs the wrapped
+    // Label. The parent screen rect includes the placement border box;
+    // the constant (1, 1) anchor is the production border_1 inset.
+    let chip_width =
+        px((parent_screen.size.width.as_f32() - 2.0 * chrome.offset_screen.0).max(0.0));
+    let wrap_width = px((chip_width.as_f32() - 2.0 * padding.as_f32()).max(0.0));
+    // Shape once at the SCREEN font size against the chip's inner width,
+    // matching production TextMeasure's definite available width. Same
+    // total fallback as the text measure closure: unshapeable text yields
+    // no lines and paints nothing, never a panic. WrappedLine::size
+    // includes soft-wrap boundaries in its height.
     let run = TextRun {
         len: chip.text.len(),
         font: chip.font.clone(),
@@ -2479,16 +2890,15 @@ fn prepaint_chrome(
     };
     let lines = window
         .text_system()
-        .shape_text(chip.text.clone(), font_size, &[run], None, None)
+        .shape_text(chip.text.clone(), font_size, &[run], Some(wrap_width), None)
         .unwrap_or_default();
-    let mut text_size: Size<Pixels> = Size::default();
+    let mut text_height = px(0.0);
     for line in &lines {
-        let line_size = line.size(line_height);
-        text_size.height += line_size.height;
-        text_size.width = text_size.width.max(line_size.width).ceil();
+        text_height += line.size(line_height).height;
     }
-    // Chip rect: parent screen origin + constant screen offset, sized by
-    // the measured text plus constant padding on every side.
+    // Chip rect: parent screen origin + constant screen offset, stretched
+    // to the placement content width and sized vertically by the wrapped
+    // text plus constant padding on every side.
     let origin = point(
         px(parent_screen.origin.x.as_f32() + chrome.offset_screen.0),
         px(parent_screen.origin.y.as_f32() + chrome.offset_screen.1),
@@ -2496,10 +2906,20 @@ fn prepaint_chrome(
     let screen = Bounds {
         origin,
         size: size(
-            px(text_size.width.as_f32() + 2.0 * padding.as_f32()),
-            px(text_size.height.as_f32() + 2.0 * padding.as_f32()),
+            chip_width,
+            px(text_height.as_f32() + 2.0 * padding.as_f32()),
         ),
     };
+    if window.is_a11y_active() && !chip.text.is_empty() {
+        let visible = screen.intersect(&window.content_mask().bounds);
+        if !visible.is_empty() {
+            a11y_labels.push(A11yLabel {
+                key: chrome.path.clone(),
+                value: chip.text.clone(),
+                visible,
+            });
+        }
+    }
     // Hitbox in the CURRENT ancestor mask (a non-clipping rect-only
     // parent added no mask of its own), so hit-testing matches paint.
     let hitbox = window.insert_hitbox(screen, HitboxBehavior::Normal);
@@ -2520,6 +2940,95 @@ fn prepaint_chrome(
         shaped: Some((lines.into_iter().collect(), text_origin)),
         scrollbar: None,
         children: Vec::new(),
+    }
+}
+
+/// Paint shaped text with GPUI's soft-wrap semantics. `shape_text`
+/// returns one `WrappedLine` per explicit newline; each entry's
+/// `wrap_boundaries` adds visual lines inside that physical line. At a
+/// boundary, GPUI starts the next visual line at the boundary glyph,
+/// subtracts that glyph's unwrapped x position from subsequent glyph
+/// positions, and advances the baseline by one line height
+/// (gpui-0.3.0 text_system/line.rs:535-748). The same relative geometry
+/// is scaled here for normal canvas text; screen-space chrome passes
+/// scale 1.0.
+///
+/// `path` is the painted node's path: it threads into the probe's
+/// [`Probe::painted_glyphs`] records (test observation only). The paint
+/// math itself is unchanged by the recording.
+#[allow(clippy::too_many_arguments)]
+fn paint_text_lines(
+    window: &mut Window,
+    probe: Option<&Rc<Probe>>,
+    path: &str,
+    lines: &[gpui_kit::WrappedLine],
+    origin: Point<Pixels>,
+    font_size: Pixels,
+    line_height: Pixels,
+    color: Hsla,
+    scale: f32,
+) {
+    let painted_font_size = px(font_size.as_f32() * scale);
+    let mut visual_line = 0usize;
+    for line in lines {
+        let padding_top = (line_height - line.ascent() - line.descent()) / 2.0;
+        let mut wrap_start_x = px(0.0);
+        let mut wraps = line.wrap_boundaries.iter().peekable();
+        for (run_ix, run) in line.runs().iter().enumerate() {
+            for (glyph_ix, glyph) in run.glyphs.iter().enumerate() {
+                if wraps.peek().is_some_and(|boundary| {
+                    boundary.run_ix == run_ix && boundary.glyph_ix == glyph_ix
+                }) {
+                    wraps.next();
+                    visual_line += 1;
+                    wrap_start_x = glyph.position.x;
+                }
+                let baseline =
+                    padding_top + line.ascent() + px(line_height.as_f32() * visual_line as f32);
+                let gx = origin.x.as_f32() + (glyph.position.x - wrap_start_x).as_f32() * scale;
+                let gy =
+                    origin.y.as_f32() + (baseline.as_f32() + glyph.position.y.as_f32()) * scale;
+                if glyph.is_emoji {
+                    if let Some(probe) = probe {
+                        probe.emoji_count.set(probe.emoji_count.get() + 1);
+                        probe.painted_glyphs.borrow_mut().push(PaintedGlyph {
+                            path: path.to_string(),
+                            origin: point(px(gx), px(gy)),
+                            font_size: painted_font_size,
+                            glyph_id: glyph.id,
+                            is_emoji: true,
+                        });
+                    }
+                    let _ = window.paint_emoji(
+                        point(px(gx), px(gy)),
+                        run.font_id,
+                        glyph.id,
+                        painted_font_size,
+                    );
+                } else {
+                    if let Some(probe) = probe {
+                        probe.glyph_count.set(probe.glyph_count.get() + 1);
+                        probe.painted_glyphs.borrow_mut().push(PaintedGlyph {
+                            path: path.to_string(),
+                            origin: point(px(gx), px(gy)),
+                            font_size: painted_font_size,
+                            glyph_id: glyph.id,
+                            is_emoji: false,
+                        });
+                    }
+                    let _ = window.paint_glyph(
+                        point(px(gx), px(gy)),
+                        run.font_id,
+                        glyph.id,
+                        painted_font_size,
+                        color,
+                    );
+                }
+            }
+        }
+        // The next explicit newline starts after all visual lines of
+        // this physical line, including its soft wraps.
+        visual_line += 1;
     }
 }
 
@@ -2612,12 +3121,9 @@ fn paint_tree(
                 // mask. Non-clipping boxes paint their children AFTER
                 // this closure, in the current ancestor mask (see
                 // below), so the label chip may overflow the rect like
-                // production's `placement_rect_element`.
+                // the rect-only placement box.
                 if *clip_children {
-                    let inset = border
-                        .as_ref()
-                        .map(|b| painted_border_width(b.space, b.logical_width, scale))
-                        .unwrap_or(0.0);
+                    let inset = border_clip_inset(border.as_ref(), scale);
                     let child_mask = gpui_kit::ContentMask {
                         bounds: inset_bounds(node.screen, inset),
                     };
@@ -2716,34 +3222,17 @@ fn paint_tree(
                     .push((node.path.clone(), PaintPhase::Text));
             }
             if let Some((lines, screen_origin)) = &node.shaped {
-                // Replicate GPUI's baseline math (text_system/line.rs
-                // `paint_line`) at the scaled size, per shaped line:
-                // padding_top centers the line box, the baseline sits at
-                // padding_top + ascent, line i starts i*line_height below
-                // the first line, and each glyph adds its logical position
-                // scaled.
-                for (i, line) in lines.iter().enumerate() {
-                    let padding_top = (spec.line_height - line.ascent() - line.descent()) / 2.0;
-                    let baseline =
-                        padding_top + line.ascent() + px(spec.line_height.as_f32() * i as f32);
-                    for run in line.runs() {
-                        for glyph in &run.glyphs {
-                            let gx = screen_origin.x.as_f32() + glyph.position.x.as_f32() * scale;
-                            let gy = screen_origin.y.as_f32()
-                                + (baseline.as_f32() + glyph.position.y.as_f32()) * scale;
-                            if let Some(probe) = probe {
-                                probe.glyph_count.set(probe.glyph_count.get() + 1);
-                            }
-                            let _ = window.paint_glyph(
-                                point(px(gx), px(gy)),
-                                run.font_id,
-                                glyph.id,
-                                px(spec.font_size.as_f32() * scale),
-                                spec.color,
-                            );
-                        }
-                    }
-                }
+                paint_text_lines(
+                    window,
+                    probe.as_ref(),
+                    &node.path,
+                    lines,
+                    *screen_origin,
+                    spec.font_size,
+                    spec.line_height,
+                    spec.color,
+                    scale,
+                );
             }
         }
 
@@ -2786,32 +3275,19 @@ fn paint_tree(
                         .borrow_mut()
                         .push((node.path.clone(), PaintPhase::ChromeText));
                 }
-                // Same baseline math as the scaled text arm, but every
-                // metric is already screen px: glyph positions and font
-                // size are NOT multiplied by the zoom scale.
-                for (i, line) in lines.iter().enumerate() {
-                    let padding_top = (line_height - line.ascent() - line.descent()) / 2.0;
-                    let baseline =
-                        padding_top + line.ascent() + px(line_height.as_f32() * i as f32);
-                    for run in line.runs() {
-                        for glyph in &run.glyphs {
-                            let gx = text_origin.x.as_f32() + glyph.position.x.as_f32();
-                            let gy = text_origin.y.as_f32()
-                                + baseline.as_f32()
-                                + glyph.position.y.as_f32();
-                            if let Some(probe) = probe {
-                                probe.glyph_count.set(probe.glyph_count.get() + 1);
-                            }
-                            let _ = window.paint_glyph(
-                                point(px(gx), px(gy)),
-                                run.font_id,
-                                glyph.id,
-                                font_size,
-                                chip.text_color,
-                            );
-                        }
-                    }
-                }
+                // Chrome metrics are already screen px, so the shared
+                // wrapped-line painter receives scale 1.0.
+                paint_text_lines(
+                    window,
+                    probe.as_ref(),
+                    &node.path,
+                    lines,
+                    *text_origin,
+                    font_size,
+                    line_height,
+                    chip.text_color,
+                    1.0,
+                );
             }
         }
 
@@ -2826,7 +3302,8 @@ fn paint_tree(
 }
 
 // ------------------------------------------------------------------
-// Production hook: build the prototype content for one board
+// App hook (`render_board_canvas` in mod.rs): build the canvas content
+// for one board
 // ------------------------------------------------------------------
 
 /// The stable frame-relative path of a plan root, for diagnostics.
@@ -2838,31 +3315,28 @@ fn plan_root_path(plan: &NodePlan) -> String {
     }
 }
 
-/// One placement's prototype subtree plus its renderability and the
-/// diagnostics collected while building it. Factored out of
-/// [`prototype_content`] so tests can inspect nodes and diagnostics
-/// without a window.
+/// One placement's canvas subtree plus the diagnostics collected
+/// while building it. Factored out of [`prototype_content`] so tests can
+/// inspect nodes and diagnostics without a window.
 struct PlacementBuild {
     node: ProtoNode,
-    /// Whether this placement can use the custom path: a resolved
-    /// placement whose root converts (or is intentionally hidden) or a
-    /// rect-only/unresolved placement. Drives the whole-board production
-    /// fallback in [`prototype_content`].
-    renderable: bool,
     diags: super::diagnostics::RenderDiagnostics,
 }
 
-/// Build one placement's subtree, mirroring production's per-placement
-/// dispatch in `render_board_canvas` (mod.rs): `(rect.resolved, frame)`
+/// Build one placement's subtree, mirroring the per-placement dispatch
+/// of `render_board_canvas` (mod.rs): `(rect.resolved, frame)`
 /// = `(true, Some(frame))` renders the frame content with no label;
-/// every other case follows `placement_rect_element` (rect + label
+/// every other case follows the rect-only treatment (rect + label
 /// chip), with the `rect.resolved` flag flowing into `placement_chrome`
-/// for the contrast-aware treatment. A resolved root outside the
-/// prototype envelope renders an identified fallback inside its
-/// placement and pushes a `PrototypeUnsupported` diagnostic BEFORE the
-/// caller logs the diagnostics. A hidden root renders an empty
-/// placement (production's `emit_node` returns `None` for it), which
-/// counts as renderable.
+/// for the contrast-aware treatment. Conversion is total — the only
+/// `None` conversion result is `NodePlan::Hidden`, handled by the
+/// hidden-root arm below — so the unsupported-root fallback arm is a
+/// DEFENSIVE guard no real input reaches; it pushes a
+/// `PrototypeUnsupported` diagnostic BEFORE the caller logs the
+/// diagnostics, kept so a future conversion change fails loudly instead
+/// of panicking. A hidden root renders an empty
+/// placement (the deleted native emitter's `emit_node` returned `None`
+/// for it).
 fn build_placement(
     project: &LoadedProject,
     id_prefix: &str,
@@ -2891,10 +3365,11 @@ fn build_placement(
             let plan = plan_frame(&ctx, 1.0, id_prefix, &mut diags);
             match &plan {
                 NodePlan::Hidden => {
-                    // Production emits no content for a hidden root
-                    // (`emit_node` → None): the placement renders as
-                    // outline + fill only. An inert empty Group mirrors
-                    // that (paints nothing, lays out nothing).
+                    // The deleted native emitter emitted no content for a
+                    // hidden root (`emit_node` → None): the placement
+                    // renders as outline + fill only. An inert empty
+                    // Group mirrors that (paints nothing, lays out
+                    // nothing).
                     PlacementBuild {
                         node: ProtoNode::Box(placement_proto_box(
                             id_prefix,
@@ -2907,50 +3382,63 @@ fn build_placement(
                                 children: Vec::new(),
                             }),
                         )),
-                        renderable: true,
                         diags,
                     }
                 }
-                _ => match plan_to_proto_in(&plan, &ParentCtx::Viewport, 1.0) {
+                _ => match plan_to_proto_with_colors(
+                    &plan,
+                    &ParentCtx::Viewport,
+                    1.0,
+                    ConvertColors {
+                        placeholder_text: colors.foreground,
+                    },
+                ) {
                     Some(frame_root) => PlacementBuild {
                         node: ProtoNode::Box(placement_proto_box(
                             id_prefix, rect, fill, colors, frame_root,
                         )),
-                        renderable: true,
                         diags,
                     },
                     None => {
-                        // Identified fallback inside the placement plus a
-                        // diagnostic pushed BEFORE the caller logs.
+                        // DEFENSIVE TOTALITY GUARD — unreachable by
+                        // construction: conversion is total (the only
+                        // `None` result is `NodePlan::Hidden`, handled by
+                        // the hidden-root arm above), so no real input
+                        // reaches this arm. Kept so a future conversion
+                        // change fails loudly (identified fallback plus a
+                        // diagnostic pushed BEFORE the caller logs)
+                        // instead of panicking or silently dropping the
+                        // placement.
                         diags.push(super::diagnostics::RenderDiagnostic::new(
                             plan_root_path(&plan),
                             None,
                             super::diagnostics::DiagnosticKind::PrototypeUnsupported,
-                            "placement root is outside the custom-canvas prototype envelope; identified fallback rendered",
+                            "placement root conversion returned None unexpectedly; identified fallback rendered (defensive totality guard)",
                         ));
                         let fallback = placeholder_to_proto(
                             &namespaced_element_id(id_prefix, "unsupported-root"),
-                            "prototype: unsupported placement root",
+                            "unsupported placement root",
                             1.0,
+                            ConvertColors {
+                                placeholder_text: colors.foreground,
+                            },
                         );
                         PlacementBuild {
                             node: ProtoNode::Box(placement_proto_box(
                                 id_prefix, rect, fill, colors, fallback,
                             )),
-                            renderable: false,
                             diags,
                         }
                     }
                 },
             }
         }
-        // Rect-only/unresolved or dangling frame: production's
-        // `placement_rect_element` path (rect + label chip).
+        // Rect-only/unresolved or dangling frame: the rect-only path
+        // (rect + label chip).
         _ => PlacementBuild {
             node: ProtoNode::Box(unresolved_placement_proto_box(
                 id_prefix, rect, fill, colors,
             )),
-            renderable: true,
             diags,
         },
     }
@@ -2964,14 +3452,18 @@ fn placement_border(rect: &PlacementRect, fill: Rgba, colors: &ColorTokens) -> H
 }
 
 /// The placement chrome box: absolutely positioned at the placement
-/// rect, painting the IR surface fill as its background (production
-/// paints `.bg(fill)`, board_canvas.rs:436-444) and the semantic
-/// outline as a screen-space 1px hairline (1 GPUI logical px) overlay.
+/// rect, painting the IR surface fill as its background (the fill from
+/// [`super::board_canvas::surface_fill`]; the deleted native placement
+/// element painted it as `.bg(fill)`) and the semantic outline from
+/// [`super::board_canvas::placement_chrome`] as a screen-space 1px
+/// hairline (1 GPUI logical px) overlay.
 /// NOTE (documented divergence): the layout inset is a constant
-/// 1 LOGICAL px, which becomes `scale` screen px at zoom z, whereas
-/// production scales the rect and then applies a 1-SCREEN-px border;
-/// the outline itself always paints as 1 screen-space px. A redesign
-/// to match production exactly is NOT authorized in this prototype.
+/// 1 LOGICAL px, which becomes `scale` screen px at zoom z, whereas the
+/// deleted native emitter scaled the rect and then applied a 1-SCREEN-px
+/// border; the outline itself always paints as 1 screen-space px. A
+/// redesign to match the deleted emitter exactly is NOT authorized in
+/// this engine — the custom canvas is the sole engine and the divergence
+/// is documented and pinned by tests.
 fn placement_proto_box(
     id_prefix: &str,
     rect: &PlacementRect,
@@ -2992,9 +3484,10 @@ fn placement_proto_box(
     // Constant 1-logical-px layout inset (zoom-independent); see the
     // divergence note above.
     placement_style.border_widths = Edges::all(gpui_kit::AbsoluteLength::from(px(1.0)));
-    // Production wraps placement content in a `size_full()
-    // .overflow_hidden()` div (board_canvas.rs:446-450); match its
-    // clipping and automatic-minimum-0 flex behavior.
+    // The deleted native emitter wrapped placement content in a
+    // `size_full().overflow_hidden()` div (the deleted
+    // `placement_frame_element`); match its clipping and
+    // automatic-minimum-0 flex behavior.
     placement_style.overflow = gpui_kit::Point {
         x: gpui_kit::Overflow::Hidden,
         y: gpui_kit::Overflow::Hidden,
@@ -3011,24 +3504,23 @@ fn placement_proto_box(
         }),
         radius: 0.0,
         shadows: Vec::new(),
-        // Resolved placements clip their content like production's
-        // `size_full().overflow_hidden()` content wrapper
-        // (board_canvas.rs:446-450).
+        // Resolved placements clip their content like the deleted native
+        // emitter's `size_full().overflow_hidden()` content wrapper
+        // (the deleted `placement_frame_element`).
         clip_children: true,
         scroll: None,
         children: vec![frame_root],
     }
 }
 
-/// Build the rect-only/unresolved placement box, mirroring production's
-/// `placement_rect_element` (board_canvas.rs:374-415): absolutely
+/// Build the rect-only/unresolved placement box: absolutely
 /// positioned rect at the placement offset, IR surface fill background,
 /// contrast-aware 1px screen-space hairline outline, and the label chip
 /// as a paint-only screen-space chrome child. Unlike the resolved
 /// placement box, this box does NOT clip its children
 /// (`clip_children: false`, `Style.overflow` stays `Visible`) because
-/// production's rect-only div has no overflow clip — the chip may
-/// overflow the rect. The `rect.resolved` flag flows into
+/// the deleted native emitter's rect-only div had no overflow clip —
+/// the chip may overflow the rect. The `rect.resolved` flag flows into
 /// `placement_chrome` for the contrast-aware (destructive) treatment.
 fn unresolved_placement_proto_box(
     id_prefix: &str,
@@ -3051,8 +3543,8 @@ fn unresolved_placement_proto_box(
     // box (documented divergence, see `placement_proto_box`); the chip
     // itself anchors at +1 SCREEN px (see `label_chip_chrome`).
     style.border_widths = Edges::all(gpui_kit::AbsoluteLength::from(px(1.0)));
-    // `Style.overflow` stays `Visible` (base_style default): production's
-    // rect-only div has no overflow clip (layout side of
+    // `Style.overflow` stays `Visible` (base_style default): the deleted
+    // native emitter's rect-only div had no overflow clip (layout side of
     // `clip_children: false`).
     ProtoBox {
         path: format!("{id_prefix}/placement"),
@@ -3078,11 +3570,14 @@ fn unresolved_placement_proto_box(
 
 /// Build the paint-only screen-space label chip for a rect-only
 /// placement. Anchored at the parent placement's SCREEN origin +
-/// [`CHIP_ANCHOR_INSET_SCREEN`] (production's `border_1` inset); text,
-/// padding and line height are rem ratios resolved at prepaint, so the
-/// chip stays constant in screen px at every zoom. Colors come from the
-/// same contrast-aware [`super::board_canvas::placement_chrome`] as the
-/// outline (opaque semantic chip + legible text).
+/// [`CHIP_ANCHOR_INSET_SCREEN`] (the deleted native emitter's `border_1`
+/// inset); text,
+/// padding and line height are rem ratios resolved at prepaint. Width
+/// stretches to the parent's screen content width and the label wraps at
+/// the inner width, while the logical placeholder remains scale-free.
+/// Colors come from the same contrast-aware
+/// [`super::board_canvas::placement_chrome`] as the outline (opaque
+/// semantic chip + legible text).
 fn label_chip_chrome(
     path: String,
     rect: &PlacementRect,
@@ -3096,36 +3591,40 @@ fn label_chip_chrome(
             chip_bg: chrome.label_chip,
             text_color: chrome.label_text,
             padding_rem: CHIP_PADDING_REM,
-            font_size_rem: CHIP_FONT_SIZE_REM,
-            line_height_rem: CHIP_LINE_HEIGHT_REM,
+            font_size_rem: LABEL_FONT_SIZE_REM,
+            line_height_rem: LABEL_LINE_HEIGHT_REM,
             font: Font::default(),
         }),
     })
 }
 
-/// Build the prototype [`CustomCanvas`] for ALL placements of the board,
-/// in board order (item 4). Every placement becomes one child of the
-/// logical content root, so paint/hit order equals tree order (later
-/// siblings on top), matching production's `content.children(...)` in
+/// Build the [`CustomCanvas`] for ALL placements of the board, in board
+/// order. Every placement becomes one child of the logical content root,
+/// so paint/hit order equals tree order (later siblings on top), in
 /// board order (mod.rs). Resolved placements with a loaded frame render
 /// the frame content with no label; rect-only/unresolved placements (or
-/// dangling frames) render the rect + screen-space label chip; resolved
-/// roots outside the envelope render an identified fallback inside their
-/// placement with a `PrototypeUnsupported` diagnostic. Per-placement
+/// dangling frames) render the rect + screen-space label chip; a hidden
+/// root renders an empty placement (the content-empty arm). Conversion is
+/// total, so the defensive unsupported-root fallback arm (with its
+/// `PrototypeUnsupported` diagnostic) is unreachable by construction —
+/// kept so a future conversion change fails loudly instead of panicking.
+/// Per-placement
 /// plan diagnostics are logged through `super::log_render_diagnostics`.
-/// Returns `None` — keeping the production renderer via the existing
-/// hook — only when NO placement is renderable (no convertible resolved
-/// root and no rect-only placement); a hidden root counts as renderable
-/// (empty placement, like production). Frames are planned at scale 1.0
-/// (logical metrics) through the production evaluation/planning pipeline
-/// and converted with [`plan_to_proto_in`]. The canvas element id and
-/// the root path are board-level (generation + board path), independent
-/// of the placement set or order; inner ids stay placement-namespaced.
+///
+/// The function is TOTAL (canvas-engine migration phase 3): it always
+/// returns a canvas — an empty board (zero placements) yields an empty
+/// content root with zero placement children — so the `render_board_canvas`
+/// hook has no fallback path and the legacy native Div emitter could be
+/// deleted. Frames are planned at scale 1.0 (logical metrics) through
+/// the shared evaluation/planning pipeline ([`plan_frame`]) and converted
+/// with [`plan_to_proto_in`]. The canvas element id and the root path are
+/// board-level (generation + board path), independent of the placement
+/// set or order; inner ids stay placement-namespaced.
 /// Item 5: `scrolls` is the view-owned scroll registry — every scroller
-/// is registered there (shared keys with the native emitter) with its
-/// custom metrics override, and the canvas shares the registry's owner
-/// counter so router sequences order against the board's native
-/// `OwnerHitbox`.
+/// is registered there by [`patch_scroll_handles`] (the registry's only
+/// writer since the native emitter was deleted) with its custom metrics
+/// override, and the canvas shares the registry's owner counter so router
+/// sequences order against the board's `OwnerHitbox`.
 pub fn prototype_content(
     project: &LoadedProject,
     board: &Board,
@@ -3137,36 +3636,26 @@ pub fn prototype_content(
     generation: u64,
     colors: &ColorTokens,
     scrolls: &mut ScrollRegistry<'_>,
-) -> Option<CustomCanvas> {
+) -> CustomCanvas {
     #[cfg(test)]
     PROTOTYPE_CONTENT_CALLS.with(|c| c.set(c.get() + 1));
     // Every placement in board order; paint/hit order = tree order.
     let mut children = Vec::with_capacity(board.frames.len());
-    let mut renderable = 0usize;
     for (placement, rect) in board.frames.iter().zip(rects.iter()) {
         let id_prefix = placement_id_prefix(generation, board_path, &placement.id);
         let build = build_placement(project, &id_prefix, placement, rect, colors);
         // Per-placement plan diagnostics log (preserved): runs after
-        // build_placement pushed any fallback diagnostic, so the
-        // PrototypeUnsupported entry is logged too.
+        // build_placement, so even the defensive-guard
+        // PrototypeUnsupported entry would be logged too.
         super::log_render_diagnostics(&build.diags, &id_prefix);
-        renderable += usize::from(build.renderable);
         children.push(build.node);
     }
-    if renderable == 0 {
-        // Whole-board fallback: the existing hook (mod.rs) keeps the
-        // production renderer when no placement can use the custom path.
-        // NO registry writes happen on this path (the walk below runs
-        // only when the canvas is actually built), so the entries stay
-        // native-owned and the router keeps using native max offsets.
-        return None;
-    }
 
-    // Item 5 phase 2: register every scroller in the shared registry and
-    // wire the retained runtime state (handle, owner hitbox state,
-    // metrics override) into the scroll plans. The native emitter ran
-    // earlier this frame (eager production build) and cleared any custom
-    // override; this re-publishes `Some` for the custom scrollers.
+    // Item 5: register every scroller in the shared registry and wire
+    // the retained runtime state (handle, owner hitbox state, metrics
+    // override) into the scroll plans. patch_scroll_handles is the
+    // registry's only writer since the native emitter was deleted; with
+    // a single total engine no override-clearing semantics are needed.
     for child in &mut children {
         patch_scroll_handles(child, scrolls);
     }
@@ -3194,30 +3683,30 @@ pub fn prototype_content(
 
     #[cfg(test)]
     PROTOTYPE_CANVAS_BUILT.with(|c| c.set(c.get() + 1));
-    Some(
-        CustomCanvas::new(
-            custom_canvas_element_id(generation, board_path),
-            scale,
-            size(px(content_w), px(content_h)),
-            root,
-        )
-        // Item 5: custom scroller prepaints allocate router sequences in
-        // the same order space as the board's native OwnerHitbox.
-        .with_owner_counter(scrolls.owner_counter.clone()),
+    CustomCanvas::new(
+        custom_canvas_element_id(generation, board_path),
+        scale,
+        size(px(content_w), px(content_h)),
+        root,
     )
+    // Item 5: custom scroller prepaints allocate router sequences in
+    // the same order space as the board's OwnerHitbox.
+    .with_owner_counter(scrolls.owner_counter.clone())
 }
 
-/// Item 5 phase 2: register one built subtree's scrollers in the
-/// view-owned scroll registry and wire the retained runtime state into
-/// their [`ProtoScroll`] plans. The registry key is the same one the
-/// native emitter uses (`scroll_registry_key` of the element id), so a
-/// native entry created by the eager production build earlier this frame
-/// is REUSED (same retained handle — scroll position survives frames and
-/// path toggles); the entry's custom-metrics override is set to the
-/// plan's shared metrics `Rc`s, which the scroller's prepaint publishes
-/// into every frame. Runs ONLY when the canvas is actually built (never
-/// on the whole-board fallback), so a fallback frame leaves the entries
-/// native-owned.
+/// Item 5: register one built subtree's scrollers in the view-owned
+/// scroll registry and wire the retained runtime state into their
+/// [`ProtoScroll`] plans. Since canvas-engine migration phase 3 this is
+/// the registry's ONLY writer (the native Div emitter is deleted):
+/// entries are created here on first use and REUSED across frames (same
+/// retained handle — scroll position survives frames and tab switches; a
+/// successful project open resets the registry at the generation
+/// boundary). The entry's custom-metrics override is set to the plan's
+/// shared metrics `Rc`s, which the scroller's prepaint publishes every
+/// frame. No clearing semantics are needed anymore: with a single engine
+/// there is no second writer and no fallback frame that skips registry
+/// writes — [`prototype_content`] is total and re-publishes the override
+/// for every scroller it builds, every frame.
 fn patch_scroll_handles(node: &mut ProtoNode, scrolls: &mut ScrollRegistry<'_>) {
     match node {
         ProtoNode::Box(b) => {
@@ -3233,6 +3722,12 @@ fn patch_scroll_handles(node: &mut ProtoNode, scrolls: &mut ScrollRegistry<'_>) 
                         owner: Rc::new(RefCell::new(OwnerHitState::default())),
                         custom_metrics: None,
                     });
+                // Refresh the mode on REUSE as well as on insert:
+                // identical to the old semantics and unreachable in
+                // practice with static IR (a node's overflow axis never
+                // changes between frames), but harmless — and it keeps
+                // the entry correct if conversion ever becomes dynamic.
+                entry.mode = scroll.mode;
                 entry.custom_metrics = Some(scroll.metrics.clone());
                 scroll.handle = entry.handle.clone();
                 scroll.owner = entry.owner.clone();
@@ -3274,10 +3769,10 @@ fn custom_canvas_element_id(generation: u64, board_path: &str) -> ElementId {
 
 #[cfg(test)]
 mod tests {
-    use super::super::frame_render::BorderPaint;
+    use super::super::frame_plan::BorderPaint;
     use super::super::presentation::BorderLineStyle;
     use super::*;
-    use gpui_kit::{AppContext as _, IntoElement, point, px, size};
+    use gpui_kit::{point, px, size};
 
     fn logical_rect(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
         Bounds {
@@ -3358,11 +3853,6 @@ mod tests {
     }
 
     #[test]
-    fn prototype_env_name_is_stable() {
-        assert_eq!(PROTOTYPE_ENV, "PROTO_CANVAS_CUSTOM_CANVAS_PROTOTYPE");
-    }
-
-    #[test]
     fn plan_to_proto_skips_hidden_but_converts_placeholder() {
         // Hidden stays absent (strict false visibility).
         assert!(plan_to_proto_in(&NodePlan::Hidden, &col_parent(), 1.0).is_none());
@@ -3370,13 +3860,17 @@ mod tests {
         // being silently skipped — mirroring production's emit_node
         // placeholder arm (flex column, centered, gap 4, padding 8,
         // 1px dashed border, one label child).
-        let Some(ProtoNode::Box(b)) = plan_to_proto_in(
+        let colors = ColorTokens::light();
+        let Some(ProtoNode::Box(b)) = plan_to_proto_with_colors(
             &NodePlan::Placeholder {
                 element_id: "x".into(),
                 label: "y".into(),
             },
             &col_parent(),
             1.0,
+            ConvertColors {
+                placeholder_text: colors.foreground,
+            },
         ) else {
             panic!("placeholder must convert");
         };
@@ -3401,20 +3895,63 @@ mod tests {
             b.style.border_widths,
             Edges::all(gpui_kit::AbsoluteLength::from(px(1.0)))
         );
-        // One label child with the documented fallback font/color.
+        assert!(
+            !b.clip_children,
+            "production placeholders do not clip their label"
+        );
+        // One label child with Label-default rem metrics.
         assert_eq!(b.children.len(), 1);
         let ProtoNode::Text(t) = &b.children[0] else {
             panic!("placeholder child must be the label text");
         };
         assert_eq!(t.content, SharedString::from("y"));
         assert_eq!(t.path, namespaced_element_id("x", "label"));
-        assert_eq!(t.font_size, px(PROTOTYPE_FALLBACK_FONT_SIZE));
-        assert_eq!(t.color, Hsla::from(FALLBACK_TEXT_COLOR));
+        assert_eq!(t.font_size_rem, Some(LABEL_FONT_SIZE_REM));
+        assert_eq!(t.line_height_rem, Some(LABEL_LINE_HEIGHT_REM));
+        assert_eq!(t.color, colors.foreground);
+    }
+
+    #[test]
+    fn placeholder_color_follows_app_tokens_and_opacity() {
+        let light = ColorTokens::light();
+        let dark = ColorTokens::dark();
+        assert_ne!(light.foreground, dark.foreground);
+        for colors in [light, dark] {
+            let mut render = box_plan(
+                "root",
+                100.0,
+                100.0,
+                Layout::Column,
+                None,
+                vec![NodePlan::Placeholder {
+                    element_id: "root/placeholder".into(),
+                    label: "placeholder".into(),
+                }],
+            );
+            render.paint.opacity = Some(0.5);
+            let Some(ProtoNode::Box(root)) = plan_to_proto_with_colors(
+                &NodePlan::Node(render),
+                &col_parent(),
+                1.0,
+                ConvertColors {
+                    placeholder_text: colors.foreground,
+                },
+            ) else {
+                panic!("placeholder parent must convert");
+            };
+            let ProtoNode::Box(placeholder) = &root.children[0] else {
+                panic!("nested placeholder must remain a box");
+            };
+            let ProtoNode::Text(text) = &placeholder.children[0] else {
+                panic!("nested placeholder must retain its label");
+            };
+            assert_eq!(text.color, colors.foreground.opacity(0.5));
+        }
     }
 
     #[test]
     fn plan_to_proto_converts_a_simple_box_tree() {
-        use super::super::frame_render::{BoxRender, NodeRender, PaintPlan, RenderKind, SizeSpec};
+        use super::super::frame_plan::{BoxRender, NodeRender, PaintPlan, RenderKind, SizeSpec};
         use crate::primitives::{Align, Justify, Scroll};
 
         let leaf = NodeRender {
@@ -3488,7 +4025,7 @@ mod tests {
 
     #[test]
     fn plan_to_proto_converts_a_text_leaf() {
-        use super::super::frame_render::{NodeRender, PaintPlan, RenderKind, SizeSpec, TextRender};
+        use super::super::frame_plan::{NodeRender, PaintPlan, RenderKind, SizeSpec, TextRender};
 
         let text = NodeRender {
             node_path: "root/label".into(),
@@ -3527,7 +4064,7 @@ mod tests {
 
     #[test]
     fn plan_to_proto_converts_a_layoutless_container_as_a_plain_box() {
-        use super::super::frame_render::{NodeRender, PaintPlan, RenderKind, SizeSpec};
+        use super::super::frame_plan::{NodeRender, PaintPlan, RenderKind, SizeSpec};
 
         // A container with no `layout` prop: production renders it in
         // plain flow; the prototype must keep it (not skip it) as a box.
@@ -3562,6 +4099,60 @@ mod tests {
             b.background,
             Some(Background::from(Hsla::from(gpui_kit::rgb(0x4f46e5))))
         );
+    }
+
+    #[test]
+    fn layoutless_container_preserves_fill_context_and_does_not_clip() {
+        let mut fill = box_plan(
+            "root/row/plain/fill",
+            10.0,
+            10.0,
+            Layout::Column,
+            None,
+            vec![],
+        );
+        fill.width = SizeSpec::Fill;
+        fill.height = SizeSpec::Hug;
+
+        let mut plain = box_plan(
+            "root/row/plain",
+            20.0,
+            20.0,
+            Layout::Column,
+            None,
+            vec![NodePlan::Node(fill)],
+        );
+        plain.layout = None;
+        plain.width = SizeSpec::Hug;
+        plain.height = SizeSpec::Hug;
+
+        let row = box_plan(
+            "root/row",
+            200.0,
+            50.0,
+            Layout::Row,
+            None,
+            vec![NodePlan::Node(plain)],
+        );
+        let Some(ProtoNode::Box(row)) = plan_to_proto_in(&NodePlan::Node(row), &col_parent(), 1.0)
+        else {
+            panic!("row must convert");
+        };
+        let ProtoNode::Box(plain) = &row.children[0] else {
+            panic!("layout-less child must remain a box");
+        };
+        assert!(
+            !plain.clip_children,
+            "production does not clip a layout-less container"
+        );
+        let ProtoNode::Box(fill) = &plain.children[0] else {
+            panic!("fill child must remain a box");
+        };
+        assert_eq!(
+            fill.style.flex_grow, 1.0,
+            "the row main-axis context must pass through the layout-less parent"
+        );
+        assert_eq!(fill.style.align_self, None);
     }
 
     #[test]
@@ -3699,96 +4290,8 @@ mod tests {
         }
     }
 
-    /// A tree with one editor-chrome box (screen-space 1 px hairline
-    /// outline) containing one IR box (logical border that scales with
-    /// the zoom).
-    fn chrome_and_ir_tree() -> ProtoNode {
-        let mut chrome_style = base_style();
-        chrome_style.display = Display::Flex;
-        chrome_style.flex_direction = FlexDirection::Column;
-        chrome_style.size = size(Length::from(px(200.0)), Length::from(px(100.0)));
-        // Mirror the production placement chrome: constant 1-logical-px
-        // layout inset (zoom-independent).
-        chrome_style.border_widths = Edges::all(gpui_kit::AbsoluteLength::from(px(1.0)));
-        let mut ir_style = base_style();
-        ir_style.size = size(Length::from(px(100.0)), Length::from(px(50.0)));
-        ProtoNode::Box(ProtoBox {
-            path: "root/chrome".into(),
-            style: chrome_style,
-            background: None,
-            border: Some(ProtoBorder {
-                color: Hsla::from(gpui_kit::rgb(0x000000)),
-                logical_width: 1.0,
-                style: gpui_kit::BorderStyle::Solid,
-                space: BorderSpace::Screen,
-            }),
-            radius: 0.0,
-            shadows: Vec::new(),
-            clip_children: true,
-            scroll: None,
-            children: vec![ProtoNode::Box(ProtoBox {
-                path: "root/chrome/ir".into(),
-                style: ir_style,
-                background: Some(Background::from(Hsla::from(gpui_kit::rgb(0xdddddd)))),
-                border: Some(ProtoBorder {
-                    color: Hsla::from(gpui_kit::rgb(0x000000)),
-                    logical_width: 2.0,
-                    style: gpui_kit::BorderStyle::Solid,
-                    space: BorderSpace::Logical,
-                }),
-                radius: 0.0,
-                shadows: Vec::new(),
-                clip_children: true,
-                scroll: None,
-                children: vec![],
-            })],
-        })
-    }
-
-    #[gpui_kit::test]
-    async fn chrome_outline_stays_hairline_while_ir_borders_scale(
-        cx: &mut gpui_kit::TestAppContext,
-    ) {
-        use gpui_kit::test::TestWindowExt as _;
-
-        let probe = Rc::new(Probe::default());
-        let (handle, view) = open_host_tree(cx, 1.0, probe.clone(), chrome_and_ir_tree()).await;
-
-        cx.update_window(handle, |_view, window, cx| {
-            for scale in [0.25, 1.0, 4.0] {
-                view.update(cx, |v, cx| {
-                    v.canvas.set_scale(scale);
-                    cx.notify();
-                });
-                probe.painted_borders.borrow_mut().clear();
-                window.render_frame(cx);
-                let painted = probe.painted_borders.borrow().clone();
-                let chrome = painted
-                    .iter()
-                    .find(|(p, _, _)| p == "root/chrome")
-                    .unwrap_or_else(|| panic!("chrome box must be painted at zoom {scale}"));
-                let ir = painted
-                    .iter()
-                    .find(|(p, _, _)| p == "root/chrome/ir")
-                    .unwrap_or_else(|| panic!("IR box must be painted at zoom {scale}"));
-                assert_eq!(
-                    chrome.1, 1.0,
-                    "chrome outline must stay a 1px hairline (1 GPUI logical px, screen-space) at zoom {scale}"
-                );
-                assert_eq!(chrome.2, gpui_kit::BorderStyle::Solid);
-                assert!(
-                    (ir.1 - 2.0 * scale).abs() < 0.001,
-                    "IR border must scale with zoom {scale}: painted {}",
-                    ir.1
-                );
-            }
-        })
-        .unwrap();
-    }
-
     // ---- F1-F6 regression helpers and tests ----
-
-    use super::super::frame_render::{
+    use super::super::frame_plan::{
         BoxRender, NodePlan, NodeRender, PaintPlan, RenderKind, SizeSpec, TextRender,
     };
     use crate::primitives::{Align, Justify, Scroll};
@@ -3869,10 +4372,47 @@ mod tests {
     }
 
     #[test]
+    fn synthetic_label_node_uses_physical_bounds_and_value() {
+        let node = synthetic_label_node(
+            "hello",
+            Bounds::new(point(px(10.0), px(20.0)), size(px(30.0), px(40.0))),
+            2.0,
+        );
+        assert_eq!(node.role(), gpui_kit::Role::Label);
+        assert_eq!(node.value(), Some("hello"));
+        assert_eq!(
+            node.bounds(),
+            Some(gpui_kit::accesskit::Rect {
+                x0: 20.0,
+                y0: 40.0,
+                x1: 80.0,
+                y1: 120.0,
+            })
+        );
+    }
+
+    #[test]
+    fn text_a11y_keys_are_namespaced_per_placement() {
+        let mut first = text_plan("root/text", "same", Some(16.0), None, None, SizeSpec::Hug);
+        first.element_id = "placement-a::root".into();
+        let mut second = first.clone();
+        second.element_id = "placement-b::root".into();
+        let key = |render: NodeRender| {
+            let Some(ProtoNode::Text(text)) =
+                plan_to_proto_in(&NodePlan::Node(render), &col_parent(), 1.0)
+            else {
+                panic!("text must convert");
+            };
+            text.a11y_key
+        };
+        assert_ne!(key(first), key(second));
+    }
+
+    #[test]
     fn border_line_style_follows_production_mapping() {
         // F5: the border line style is carried through the production
         // mapping (solid/dashed; dotted renders as dashed, like
-        // frame_render::border_paint) instead of being silently painted
+        // frame_plan::border_paint) instead of being silently painted
         // solid.
         let plan = |style: BorderLineStyle| {
             NodePlan::Node(box_plan(
@@ -3946,10 +4486,10 @@ mod tests {
     }
 
     #[test]
-    fn text_sizing_alignment_and_fallback_are_explicit() {
-        // F6: text sizing props are applied like production, no forced
-        // align_self (alignment follows the parent), and unresolved size
-        // uses the documented prototype fallback constants.
+    fn text_sizing_alignment_and_label_defaults_are_explicit() {
+        // Text sizing props are applied like production, with no forced
+        // align_self. Missing metrics retain independent Label-default
+        // rem ratios instead of being derived from one another.
         let plan = text_plan(
             "root",
             "sized",
@@ -3965,524 +4505,15 @@ mod tests {
         assert_eq!(t.style.size.width, Length::from(px(300.0)));
         assert_eq!(t.style.align_self, None);
         assert_eq!(t.font_size, px(20.0));
+        assert_eq!(t.font_size_rem, None);
+        assert_eq!(t.line_height_rem, Some(LABEL_LINE_HEIGHT_REM));
         let plan = text_plan("root", "plain", None, None, None, SizeSpec::Hug);
         let Some(ProtoNode::Text(t)) = plan_to_proto_in(&NodePlan::Node(plan), &col_parent(), 1.0)
         else {
             panic!("expected text")
         };
-        assert_eq!(t.font_size, px(PROTOTYPE_FALLBACK_FONT_SIZE));
-        assert_eq!(
-            t.line_height,
-            px(PROTOTYPE_FALLBACK_FONT_SIZE * PROTOTYPE_FALLBACK_LINE_HEIGHT_RATIO)
-        );
-    }
-
-    #[gpui_kit::test]
-    async fn ir_border_insets_children_in_logical_layout(cx: &mut gpui_kit::TestAppContext) {
-        use gpui_kit::test::TestWindowExt as _;
-        // F1: a 4px IR border on the parent insets the fixed child in
-        // the LOGICAL layout (zoom-independent), so children cannot
-        // paint over the border. Fails when borders are paint-only.
-        let child = NodePlan::Node(box_plan(
-            "root/child",
-            50.0,
-            50.0,
-            Layout::Column,
-            None,
-            vec![],
-        ));
-        let parent = NodePlan::Node(box_plan(
-            "root",
-            200.0,
-            100.0,
-            Layout::Column,
-            Some(BorderPaint {
-                color: gpui_kit::rgb(0x000000),
-                width: 4.0,
-                style: BorderLineStyle::Solid,
-            }),
-            vec![child],
-        ));
-        let Some(tree) = plan_to_proto_in(&parent, &col_parent(), 1.0) else {
-            panic!("expected supported root")
-        };
-        let probe = Rc::new(Probe::default());
-        let (handle, _view) = open_host_tree(cx, 1.0, probe.clone(), tree).await;
-        cx.update_window(handle, |_view, window, cx| {
-            window.render_frame(cx);
-            let logical = probe.logical_rects.borrow().clone();
-            let (_, parent_rect) = logical.iter().find(|(p, _)| p == "root").expect("parent");
-            let (_, child_rect) = logical
-                .iter()
-                .find(|(p, _)| p == "root/child")
-                .expect("child");
-            assert!(
-                (child_rect.origin.x.as_f32() - parent_rect.origin.x.as_f32() - 4.0).abs() < 0.01,
-                "child x must be inset by the border: {child_rect:?} vs {parent_rect:?}"
-            );
-            assert!(
-                (child_rect.origin.y.as_f32() - parent_rect.origin.y.as_f32() - 4.0).abs() < 0.01,
-                "child y must be inset by the border: {child_rect:?} vs {parent_rect:?}"
-            );
-        })
-        .unwrap();
-    }
-
-    #[gpui_kit::test]
-    async fn fixed_size_child_does_not_shrink_and_overflow_clips(
-        cx: &mut gpui_kit::TestAppContext,
-    ) {
-        use gpui_kit::test::TestWindowExt as _;
-        // F4+F2 through the converter: a fixed 200px child in a 100px
-        // row parent keeps its width (flex_shrink disabled) and its
-        // overflow is clipped for hit-testing by the parent mask.
-        let child = NodePlan::Node(box_plan(
-            "root/child",
-            200.0,
-            60.0,
-            Layout::Column,
-            None,
-            vec![],
-        ));
-        let parent = NodePlan::Node(box_plan(
-            "root",
-            100.0,
-            60.0,
-            Layout::Row,
-            None,
-            vec![child],
-        ));
-        let Some(tree) = plan_to_proto_in(&parent, &col_parent(), 1.0) else {
-            panic!("expected supported root")
-        };
-        let probe = Rc::new(Probe::default());
-        let (handle, _view) = open_host_tree(cx, 1.0, probe.clone(), tree).await;
-        cx.update_window(handle, |_view, window, cx| {
-            window.render_frame(cx);
-            let logical = probe.logical_rects.borrow().clone();
-            let (_, child_rect) = logical
-                .iter()
-                .find(|(p, _)| p == "root/child")
-                .expect("child");
-            assert!(
-                (child_rect.size.width.as_f32() - 200.0).abs() < 0.01,
-                "fixed child must not shrink: width {}",
-                child_rect.size.width.as_f32()
-            );
-            let screen = probe.screen_rects.borrow().clone();
-            let (_, root_rect) = screen.iter().find(|(p, _)| p == "root").expect("root");
-            let hitboxes = probe.hitboxes.borrow().clone();
-            let child_hitbox = hitboxes
-                .iter()
-                .zip(screen.iter())
-                .find(|(_, (p, _))| p == "root/child")
-                .map(|(h, _)| h)
-                .expect("child hitbox");
-            assert_eq!(
-                child_hitbox.content_mask.bounds, *root_rect,
-                "overflowing child hitbox must be clipped by the parent mask"
-            );
-        })
-        .unwrap();
-    }
-
-    /// Root 100x60 with one fixed 200x60 child (overflows).
-    fn overflow_tree() -> ProtoNode {
-        let mut root_style = base_style();
-        root_style.display = Display::Flex;
-        root_style.flex_direction = FlexDirection::Column;
-        root_style.size = size(Length::from(px(100.0)), Length::from(px(60.0)));
-        let mut child_style = base_style();
-        child_style.size = size(Length::from(px(200.0)), Length::from(px(60.0)));
-        ProtoNode::Box(ProtoBox {
-            path: "root".into(),
-            style: root_style,
-            background: Some(Background::from(Hsla::from(gpui_kit::rgb(0xffffff)))),
-            border: None,
-            radius: 0.0,
-            shadows: Vec::new(),
-            clip_children: true,
-            scroll: None,
-            children: vec![ProtoNode::Box(ProtoBox {
-                path: "root/child".into(),
-                style: child_style,
-                background: Some(Background::from(Hsla::from(gpui_kit::rgb(0xff0000)))),
-                border: None,
-                radius: 0.0,
-                shadows: Vec::new(),
-                clip_children: true,
-                scroll: None,
-                children: vec![],
-            })],
-        })
-    }
-
-    #[gpui_kit::test]
-    async fn overflow_child_is_clipped_for_paint_and_hitboxes(cx: &mut gpui_kit::TestAppContext) {
-        use gpui_kit::test::TestWindowExt as _;
-        // F2: an overflowing child is clipped BOTH for paint (quad
-        // painted under the parent's content mask) and for hit-testing
-        // (hitbox captures the ancestor mask at insertion). Fails when
-        // there is no per-box clipping.
-        let probe = Rc::new(Probe::default());
-        let (handle, _view) = open_host_tree(cx, 1.0, probe.clone(), overflow_tree()).await;
-        cx.update_window(handle, |_view, window, cx| {
-            probe.paint_clips.borrow_mut().clear();
-            window.render_frame(cx);
-            let screen = probe.screen_rects.borrow().clone();
-            let (_, root_rect) = screen.iter().find(|(p, _)| p == "root").expect("root");
-            let (_, child_rect) = screen
-                .iter()
-                .find(|(p, _)| p == "root/child")
-                .expect("child");
-            assert!(
-                child_rect.size.width.as_f32() > root_rect.size.width.as_f32(),
-                "sanity: the child must really overflow"
-            );
-            let hitboxes = probe.hitboxes.borrow().clone();
-            let child_hitbox = hitboxes
-                .iter()
-                .zip(screen.iter())
-                .find(|(_, (p, _))| p == "root/child")
-                .map(|(h, _)| h)
-                .expect("child hitbox");
-            assert_eq!(
-                child_hitbox.content_mask.bounds, *root_rect,
-                "child hitbox must capture the ancestor (root) clip"
-            );
-            let clips = probe.paint_clips.borrow().clone();
-            let (_, child_clip) = clips
-                .iter()
-                .find(|(p, _)| p == "root/child")
-                .expect("child paint clip");
-            assert_eq!(
-                *child_clip, *root_rect,
-                "child quad must be painted under the root clip"
-            );
-        })
-        .unwrap();
-    }
-
-    /// root 100x60; mid 50x60 with margin-left 80 (extends past the
-    /// root's right edge); child 200x60 inside mid.
-    fn nested_overflow_tree() -> ProtoNode {
-        let mut root_style = base_style();
-        root_style.display = Display::Flex;
-        root_style.flex_direction = FlexDirection::Column;
-        root_style.size = size(Length::from(px(100.0)), Length::from(px(60.0)));
-        let mut mid_style = base_style();
-        mid_style.display = Display::Flex;
-        mid_style.flex_direction = FlexDirection::Column;
-        mid_style.size = size(Length::from(px(50.0)), Length::from(px(60.0)));
-        mid_style.margin.left = Length::from(px(80.0));
-        let mut child_style = base_style();
-        child_style.size = size(Length::from(px(200.0)), Length::from(px(60.0)));
-        ProtoNode::Box(ProtoBox {
-            path: "root".into(),
-            style: root_style,
-            background: None,
-            border: None,
-            radius: 0.0,
-            shadows: Vec::new(),
-            clip_children: true,
-            scroll: None,
-            children: vec![ProtoNode::Box(ProtoBox {
-                path: "root/mid".into(),
-                style: mid_style,
-                background: None,
-                border: None,
-                radius: 0.0,
-                shadows: Vec::new(),
-                clip_children: true,
-                scroll: None,
-                children: vec![ProtoNode::Box(ProtoBox {
-                    path: "root/mid/child".into(),
-                    style: child_style,
-                    background: Some(Background::from(Hsla::from(gpui_kit::rgb(0x00ff00)))),
-                    border: None,
-                    radius: 0.0,
-                    shadows: Vec::new(),
-                    clip_children: true,
-                    scroll: None,
-                    children: vec![],
-                })],
-            })],
-        })
-    }
-
-    #[gpui_kit::test]
-    async fn ancestral_clipping_intersects_masks(cx: &mut gpui_kit::TestAppContext) {
-        use gpui_kit::test::TestWindowExt as _;
-        // F2 ancestral case: the child's clip is the INTERSECTION of
-        // the root and mid masks (mid extends past the root).
-        let probe = Rc::new(Probe::default());
-        let (handle, _view) = open_host_tree(cx, 1.0, probe.clone(), nested_overflow_tree()).await;
-        cx.update_window(handle, |_view, window, cx| {
-            probe.paint_clips.borrow_mut().clear();
-            window.render_frame(cx);
-            let screen = probe.screen_rects.borrow().clone();
-            let (_, root_rect) = screen.iter().find(|(p, _)| p == "root").expect("root");
-            let (_, mid_rect) = screen.iter().find(|(p, _)| p == "root/mid").expect("mid");
-            let expected = root_rect.intersect(mid_rect);
-            assert!(
-                expected.size.width.as_f32() < mid_rect.size.width.as_f32(),
-                "sanity: mid must extend past the root"
-            );
-            let hitboxes = probe.hitboxes.borrow().clone();
-            let child_hitbox = hitboxes
-                .iter()
-                .zip(screen.iter())
-                .find(|(_, (p, _))| p == "root/mid/child")
-                .map(|(h, _)| h)
-                .expect("child hitbox");
-            assert_eq!(
-                child_hitbox.content_mask.bounds, expected,
-                "child hitbox must capture the intersection of ancestor clips"
-            );
-            let clips = probe.paint_clips.borrow().clone();
-            let (_, child_clip) = clips
-                .iter()
-                .find(|(p, _)| p == "root/mid/child")
-                .expect("child paint clip");
-            assert_eq!(*child_clip, expected);
-        })
-        .unwrap();
-    }
-
-    /// Root 100x60 clipping a strictly-inside 40x30 child that carries
-    /// a drop shadow.
-    fn shadow_tree() -> ProtoNode {
-        let mut root_style = base_style();
-        root_style.display = Display::Flex;
-        root_style.flex_direction = FlexDirection::Column;
-        root_style.size = size(Length::from(px(100.0)), Length::from(px(60.0)));
-        let mut child_style = base_style();
-        child_style.size = size(Length::from(px(40.0)), Length::from(px(30.0)));
-        ProtoNode::Box(ProtoBox {
-            path: "root".into(),
-            style: root_style,
-            background: Some(Background::from(Hsla::from(gpui_kit::rgb(0xffffff)))),
-            border: None,
-            radius: 0.0,
-            shadows: Vec::new(),
-            clip_children: true,
-            scroll: None,
-            children: vec![ProtoNode::Box(ProtoBox {
-                path: "root/child".into(),
-                style: child_style,
-                background: Some(Background::from(Hsla::from(gpui_kit::rgb(0xff0000)))),
-                border: None,
-                radius: 0.0,
-                shadows: vec![BoxShadow {
-                    color: Hsla::from(gpui_kit::rgb(0x000000)),
-                    offset: point(px(4.0), px(4.0)),
-                    blur_radius: px(8.0),
-                    spread_radius: px(0.0),
-                    inset: false,
-                }],
-                clip_children: true,
-                scroll: None,
-                children: vec![],
-            })],
-        })
-    }
-
-    #[gpui_kit::test]
-    async fn drop_shadow_paints_outside_the_nodes_own_content_mask(
-        cx: &mut gpui_kit::TestAppContext,
-    ) {
-        use gpui_kit::test::TestWindowExt as _;
-        // F3: the exterior drop shadow must NOT be clipped by the
-        // node's own content mask. The shadow paints in the ANCESTOR
-        // mask (the root's clip), before the child's own
-        // `with_content_mask`; the child's background quad still
-        // paints INSIDE the child's own mask, exactly as before.
-        let probe = Rc::new(Probe::default());
-        let (handle, _view) = open_host_tree(cx, 1.0, probe.clone(), shadow_tree()).await;
-        cx.update_window(handle, |_view, window, cx| {
-            window.render_frame(cx);
-            let screen = probe.screen_rects.borrow().clone();
-            let (_, root_rect) = screen.iter().find(|(p, _)| p == "root").expect("root");
-            let (_, child_rect) = screen
-                .iter()
-                .find(|(p, _)| p == "root/child")
-                .expect("child");
-            assert!(
-                child_rect.size.width.as_f32() < root_rect.size.width.as_f32(),
-                "sanity: the child must be strictly inside the root"
-            );
-            // The shadow paints under the ANCESTOR (root) mask, not the
-            // child's own mask — fails when the shadow is painted inside
-            // the child's own `with_content_mask`.
-            let shadow_clips = probe.shadow_clips.borrow().clone();
-            assert_eq!(shadow_clips.len(), 1, "exactly one shadow painted");
-            let (shadow_path, shadow_clip) = &shadow_clips[0];
-            assert_eq!(shadow_path, "root/child");
-            assert_eq!(
-                *shadow_clip, *root_rect,
-                "shadow must paint under the ancestor (root) mask"
-            );
-            assert_ne!(
-                *shadow_clip, *child_rect,
-                "shadow must NOT be clipped by the child's own mask"
-            );
-            // The background quad still paints INSIDE the child's own
-            // mask, unchanged.
-            let clips = probe.paint_clips.borrow().clone();
-            let (_, child_clip) = clips
-                .iter()
-                .find(|(p, _)| p == "root/child")
-                .expect("child paint clip");
-            assert_eq!(
-                *child_clip, *child_rect,
-                "child background must still paint under its own mask"
-            );
-        })
-        .unwrap();
-    }
-
-    /// Root 200x100 with absolutely-positioned OVERLAPPING siblings:
-    /// box a, box b (same rect, later sibling), and a text leaf.
-    fn overlapping_siblings_tree() -> ProtoNode {
-        fn abs_box(path: &str, color: u32) -> ProtoNode {
-            let mut style = base_style();
-            style.position = Position::Absolute;
-            style.inset = Edges {
-                top: Length::from(px(0.0)),
-                left: Length::from(px(0.0)),
-                ..Edges::auto()
-            };
-            style.size = size(Length::from(px(100.0)), Length::from(px(50.0)));
-            ProtoNode::Box(ProtoBox {
-                path: path.into(),
-                style,
-                background: Some(Background::from(Hsla::from(gpui_kit::rgb(color)))),
-                border: None,
-                radius: 0.0,
-                shadows: Vec::new(),
-                clip_children: true,
-                scroll: None,
-                children: vec![],
-            })
-        }
-        let mut root_style = base_style();
-        root_style.display = Display::Flex;
-        root_style.flex_direction = FlexDirection::Column;
-        root_style.size = size(Length::from(px(200.0)), Length::from(px(100.0)));
-        let mut text_style = base_style();
-        text_style.position = Position::Absolute;
-        text_style.inset = Edges {
-            top: Length::from(px(60.0)),
-            left: Length::from(px(0.0)),
-            ..Edges::auto()
-        };
-        ProtoNode::Box(ProtoBox {
-            path: "root".into(),
-            style: root_style,
-            background: None,
-            border: None,
-            radius: 0.0,
-            shadows: Vec::new(),
-            clip_children: true,
-            scroll: None,
-            children: vec![
-                abs_box("root/a", 0xff0000),
-                abs_box("root/b", 0x0000ff),
-                ProtoNode::Text(ProtoText {
-                    path: "root/text".into(),
-                    style: text_style,
-                    content: SharedString::from("Hi"),
-                    font_size: px(16.0),
-                    line_height: px(24.0),
-                    color: Hsla::from(gpui_kit::rgb(0x000000)),
-                    font: Font::default(),
-                }),
-            ],
-        })
-    }
-
-    #[gpui_kit::test]
-    async fn siblings_paint_and_hitbox_insertion_follow_tree_order(
-        cx: &mut gpui_kit::TestAppContext,
-    ) {
-        use gpui_kit::test::TestWindowExt as _;
-        use gpui_kit::{InputEvent as _, Modifiers, MouseMoveEvent};
-        // Paint order is tree pre-order with box/text INTERLEAVED
-        // (later siblings on top), and hitboxes are inserted in the
-        // same order. NOTE on hit-testing: with `HitboxBehavior::Normal`
-        // GPUI's hit_test pushes ALL matching ids and only
-        // BlockMouse/BlockMouseExceptScroll truncate the hover stack
-        // (gpui window.rs:800-825, 1185-1207), so BOTH overlapping
-        // Normal siblings are hovered at the shared point — exclusive
-        // hit priority is NOT claimable with the prototype's Normal
-        // hitboxes (visual occlusion follows paint order; a BlockMouse
-        // case would test GPUI semantics, not this prototype). The
-        // insertion order still determines hit-test id order.
-        let probe = Rc::new(Probe::default());
-        let (handle, _view) =
-            open_host_tree(cx, 1.0, probe.clone(), overlapping_siblings_tree()).await;
-        cx.update_window(handle, |_view, window, cx| {
-            window.render_frame(cx);
-            let order = probe.paint_order.borrow().clone();
-            assert_eq!(
-                order,
-                vec![
-                    ("root".to_string(), PaintPhase::BoxBackground),
-                    ("root/a".to_string(), PaintPhase::BoxBackground),
-                    ("root/b".to_string(), PaintPhase::BoxBackground),
-                    ("root/text".to_string(), PaintPhase::Text),
-                ],
-                "paint must follow tree order with interleaved text"
-            );
-            let paths: Vec<String> = probe
-                .screen_rects
-                .borrow()
-                .iter()
-                .map(|(p, _)| p.clone())
-                .collect();
-            assert_eq!(
-                paths,
-                vec!["root", "root/a", "root/b", "root/text"],
-                "hitbox insertion must follow tree order"
-            );
-            // At the overlapping point BOTH Normal siblings are
-            // hovered (Normal hitboxes do not truncate the hover
-            // stack); insertion order (above) is what orders them.
-            let screen = probe.screen_rects.borrow().clone();
-            let (_, rect_a) = screen.iter().find(|(p, _)| p == "root/a").expect("a");
-            let target = point(
-                px(rect_a.origin.x.as_f32() + rect_a.size.width.as_f32() / 2.0),
-                px(rect_a.origin.y.as_f32() + rect_a.size.height.as_f32() / 2.0),
-            );
-            window.dispatch_event(
-                MouseMoveEvent {
-                    position: target,
-                    pressed_button: None,
-                    modifiers: Modifiers::default(),
-                }
-                .to_platform_input(),
-                cx,
-            );
-            window.render_frame(cx);
-            let hitboxes = probe.hitboxes.borrow().clone();
-            let hitbox_of = |path: &str| {
-                hitboxes
-                    .iter()
-                    .zip(screen.iter())
-                    .find(|(_, (p, _))| p == path)
-                    .map(|(h, _)| h.clone())
-                    .expect("hitbox")
-            };
-            assert!(
-                hitbox_of("root/a").is_hovered(window),
-                "Normal hitbox a must be hovered at the overlap point"
-            );
-            assert!(
-                hitbox_of("root/b").is_hovered(window),
-                "Normal hitbox b must be hovered at the overlap point"
-            );
-        })
-        .unwrap();
+        assert_eq!(t.font_size_rem, Some(LABEL_FONT_SIZE_REM));
+        assert_eq!(t.line_height_rem, Some(LABEL_LINE_HEIGHT_REM));
     }
 
     // ---- Final round regressions (items 1-6, 8) ----
@@ -4538,7 +4569,7 @@ mod tests {
     fn root_viewport_fill_is_full_size() {
         // Item 2: a frame root with Fill sizing under the viewport maps
         // to w_full/h_full (100% of the parent), not flex grow
-        // (frame_render apply_sizing ParentCtx::Viewport).
+        // (production's viewport-root Fill mapping, legacy Div emitter removed).
         let mut root = box_plan("root", 100.0, 50.0, Layout::Column, None, vec![]);
         root.width = SizeSpec::Fill;
         root.height = SizeSpec::Fill;
@@ -4557,194 +4588,12 @@ mod tests {
         );
     }
 
-    #[gpui_kit::test]
-    async fn fill_box_siblings_split_evenly_like_production(cx: &mut gpui_kit::TestAppContext) {
-        use gpui_kit::test::TestWindowExt as _;
-        // Fill comparison PRODUCTION vs PROTOTYPE: two Fill-width box
-        // siblings in a 400px row with different min-content (a 300px
-        // fixed child vs a 10px fixed child). Production boxes with
-        // scroll:none emit `overflow_hidden` (frame_render.rs:1623-1625),
-        // so taffy's automatic minimum size is 0 and both siblings split
-        // the free space evenly (flex_1 semantics, shrink disabled). The
-        // prototype's logical box styles carry the same `overflow:
-        // Hidden` (manual masks unchanged), so it must match production.
-        // NOTE: text leaves keep `overflow: Visible` like production's
-        // text arm (frame_render.rs:1308-1328), so their automatic
-        // minimum is min-content and text fill siblings size by content
-        // — they are NOT asserted to split evenly.
-        let mut child_a = box_plan("root/a", 100.0, 60.0, Layout::Column, None, vec![]);
-        child_a.width = SizeSpec::Fill;
-        child_a.children = vec![NodePlan::Node(box_plan(
-            "root/a/inner",
-            300.0,
-            40.0,
-            Layout::Column,
-            None,
-            vec![],
-        ))];
-        let mut child_b = box_plan("root/b", 100.0, 60.0, Layout::Column, None, vec![]);
-        child_b.width = SizeSpec::Fill;
-        child_b.children = vec![NodePlan::Node(box_plan(
-            "root/b/inner",
-            10.0,
-            10.0,
-            Layout::Column,
-            None,
-            vec![],
-        ))];
-        let parent = NodePlan::Node(box_plan(
-            "root",
-            400.0,
-            60.0,
-            Layout::Row,
-            None,
-            vec![NodePlan::Node(child_a), NodePlan::Node(child_b)],
-        ));
-
-        // Production side: the production-mirrored fill tree (see
-        // build_prod_fill_tree), with observation on each sibling.
-        cx.update(gpui_kit::init);
-        let (prod_handle, _prod_view) = cx
-            .update(move |cx| {
-                gpui_kit::open_window(
-                    gpui_kit::WindowOptions {
-                        window_bounds: Some(gpui_kit::WindowBounds::Windowed(Bounds::new(
-                            Default::default(),
-                            size(px(800.0), px(600.0)),
-                        ))),
-                        ..Default::default()
-                    },
-                    cx,
-                    move |_window, cx| cx.new(|_cx| ProdHost),
-                )
-            })
-            .await
-            .expect("open production test window");
-        cx.update_window(prod_handle.into(), |_view, window, cx| {
-            window.render_frame(cx);
-            let id = |name: &str| ElementId::Name(SharedString::from(name));
-            let bounds_a = window.find(id("root/a")).bounds();
-            let bounds_b = window.find(id("root/b")).bounds();
-            assert!(
-                (bounds_a.size.width.as_f32() - 200.0).abs() < 0.01,
-                "production fill sibling a must be 200px: {}",
-                bounds_a.size.width.as_f32()
-            );
-            assert!(
-                (bounds_b.size.width.as_f32() - 200.0).abs() < 0.01,
-                "production fill sibling b must be 200px: {}",
-                bounds_b.size.width.as_f32()
-            );
-        })
-        .unwrap();
-
-        // Prototype side: the same plan converted and mounted.
-        let Some(tree) = plan_to_proto_in(&parent, &col_parent(), 1.0) else {
-            panic!("expected supported root")
-        };
-        let probe = Rc::new(Probe::default());
-        let (handle, _view) = open_host_tree(cx, 1.0, probe.clone(), tree).await;
-        cx.update_window(handle, |_view, window, cx| {
-            window.render_frame(cx);
-            let logical = probe.logical_rects.borrow().clone();
-            let (_, rect_a) = logical.iter().find(|(p, _)| p == "root/a").expect("a");
-            let (_, rect_b) = logical.iter().find(|(p, _)| p == "root/b").expect("b");
-            assert!(
-                (rect_a.size.width.as_f32() - 200.0).abs() < 0.01,
-                "prototype fill sibling a must be 200px like production: {}",
-                rect_a.size.width.as_f32()
-            );
-            assert!(
-                (rect_b.size.width.as_f32() - 200.0).abs() < 0.01,
-                "prototype fill sibling b must be 200px like production: {}",
-                rect_b.size.width.as_f32()
-            );
-            assert_eq!(
-                rect_a.size.width, rect_b.size.width,
-                "prototype must match production's even split"
-            );
-        })
-        .unwrap();
-    }
-
-    #[gpui_kit::test]
-    async fn border_and_overflow_combine_clip_and_paint_order(cx: &mut gpui_kit::TestAppContext) {
-        use gpui_kit::test::TestWindowExt as _;
-        // Item 3: with a 4px IR border and an overflowing fixed child,
-        // the child is clipped to the border-inset box for paint AND
-        // hit-testing, and the border paints AFTER the child.
-        let child = NodePlan::Node(box_plan(
-            "root/child",
-            200.0,
-            60.0,
-            Layout::Column,
-            None,
-            vec![],
-        ));
-        let parent = NodePlan::Node(box_plan(
-            "root",
-            100.0,
-            60.0,
-            Layout::Column,
-            Some(BorderPaint {
-                color: gpui_kit::rgb(0x000000),
-                width: 4.0,
-                style: BorderLineStyle::Solid,
-            }),
-            vec![child],
-        ));
-        let Some(tree) = plan_to_proto_in(&parent, &col_parent(), 1.0) else {
-            panic!("expected supported root")
-        };
-        let probe = Rc::new(Probe::default());
-        let (handle, _view) = open_host_tree(cx, 1.0, probe.clone(), tree).await;
-        cx.update_window(handle, |_view, window, cx| {
-            window.render_frame(cx);
-            let screen = probe.screen_rects.borrow().clone();
-            let (_, root_rect) = screen.iter().find(|(p, _)| p == "root").expect("root");
-            let expected_clip = inset_bounds(*root_rect, 4.0);
-            let clips = probe.paint_clips.borrow().clone();
-            let (_, child_clip) = clips
-                .iter()
-                .find(|(p, _)| p == "root/child")
-                .expect("child clip");
-            assert_eq!(
-                *child_clip, expected_clip,
-                "child quad clipped to the border-inset box"
-            );
-            let hitboxes = probe.hitboxes.borrow().clone();
-            let child_hitbox = hitboxes
-                .iter()
-                .zip(screen.iter())
-                .find(|(_, (p, _))| p == "root/child")
-                .map(|(h, _)| h)
-                .expect("child hitbox");
-            assert_eq!(
-                child_hitbox.content_mask.bounds, expected_clip,
-                "child hitbox clipped to the border-inset box"
-            );
-            let order = probe.paint_order.borrow().clone();
-            let child_pos = order
-                .iter()
-                .position(|(p, _)| p == "root/child")
-                .expect("child painted");
-            let border_pos = order
-                .iter()
-                .position(|(p, ph)| p == "root" && *ph == PaintPhase::BoxBorder)
-                .expect("border painted");
-            assert!(
-                border_pos > child_pos,
-                "border must paint after the overflowing child"
-            );
-        })
-        .unwrap();
-    }
-
     #[test]
     fn placement_box_paints_surface_fill() {
         // Item 4: the placement chrome box paints the IR surface fill
-        // as its background (production paints .bg(fill),
-        // board_canvas.rs:436-444).
+        // as its background (the fill from
+        // `super::super::board_canvas::surface_fill`; the deleted native
+        // placement element painted it as .bg(fill)).
         let rect = super::super::board_canvas::PlacementRect {
             id: "p".into(),
             x: 40.0,
@@ -4778,15 +4627,134 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_paint_is_rejected_not_dropped() {
-        // Item 5 (updated envelope): the prototype now CONVERTS
-        // gradients, drop shadows, opacity AND inner scrolling with
-        // scrollbar composites — the accumulated group opacity is
-        // composed multiplicatively into every painted color's alpha
-        // (GPUI `element_opacity` semantics). Still REJECTED (node
-        // skipped / root fallback, never silently dropped): any box
-        // paint (background, border or non-zero radius) on a text leaf.
-        use super::super::frame_render::{ScrollbarPaint, ShadowPaint};
+    fn painted_text_preserves_content_and_box_paint() {
+        use super::super::frame_plan::ShadowPaint;
+        use super::super::presentation::Background as PaintBackground;
+
+        let mut text = text_plan(
+            "root/text",
+            "painted",
+            Some(16.0),
+            None,
+            None,
+            SizeSpec::Hug,
+        );
+        text.paint.background = Some(PaintBackground::Color(gpui_kit::rgb(0xffffff)));
+        text.paint.border = Some(BorderPaint {
+            color: gpui_kit::rgb(0x000000),
+            width: 2.0,
+            style: BorderLineStyle::Solid,
+        });
+        text.paint.radius = Some(4.0);
+        text.paint.shadow = Some(ShadowPaint {
+            offset: (1.0, 3.0),
+            blur: 6.0,
+            spread: 0.0,
+            color: gpui_kit::rgb(0x000000),
+        });
+        text.paint.opacity = Some(0.5);
+
+        let Some(ProtoNode::Box(outer)) =
+            plan_to_proto_in(&NodePlan::Node(text), &col_parent(), 1.0)
+        else {
+            panic!("painted text must convert instead of disappearing");
+        };
+        assert_eq!(outer.path, "root/text");
+        assert_eq!(
+            outer.background,
+            Some(Background::from(
+                Hsla::from(gpui_kit::rgb(0xffffff)).opacity(0.5)
+            ))
+        );
+        assert_eq!(
+            outer.border.expect("painted text border").logical_width,
+            2.0
+        );
+        assert_eq!(outer.radius, 4.0);
+        assert_eq!(outer.shadows.len(), 1);
+        assert_eq!(outer.shadows[0].offset, point(px(1.0), px(3.0)));
+        assert!(
+            !outer.clip_children,
+            "the production text div has no layout-driven overflow clip"
+        );
+
+        let ProtoNode::Group(column) = &outer.children[0] else {
+            panic!("painted text must retain an inner flex column");
+        };
+        assert_eq!(column.style.display, Display::Flex);
+        assert_eq!(column.style.flex_direction, FlexDirection::Column);
+        let ProtoNode::Text(inner) = &column.children[0] else {
+            panic!("the inner column must retain the text leaf");
+        };
+        assert_eq!(inner.content, SharedString::from("painted"));
+        assert_eq!(inner.font_size, px(16.0));
+        assert_eq!(inner.color.a, 0.5, "opacity must not be applied twice");
+        assert_eq!(
+            inner.path, "root/text",
+            "the inner label keeps the raw node_path for probes"
+        );
+        assert_eq!(
+            inner.a11y_key,
+            namespaced_element_id("root/text", "text"),
+            "painted text uses the same namespaced a11y key as plain text"
+        );
+    }
+
+    #[test]
+    fn plain_text_with_children_stays_total_like_production() {
+        // Invalid IR can attach children to a text node (rejected at
+        // load). Production rendered the label inside a plain flex column
+        // with the children below it (legacy Div emitter, removed); the
+        // custom engine must not silently drop them.
+        let mut text = text_plan("root/text", "plain", Some(16.0), None, None, SizeSpec::Hug);
+        text.children = vec![NodePlan::Node(box_plan(
+            "root/text/child",
+            10.0,
+            10.0,
+            Layout::Column,
+            None,
+            vec![],
+        ))];
+        let Some(ProtoNode::Group(column)) =
+            plan_to_proto_in(&NodePlan::Node(text), &col_parent(), 1.0)
+        else {
+            panic!("text with children must convert to a flex column group");
+        };
+        assert_eq!(column.style.display, Display::Flex);
+        assert_eq!(column.style.flex_direction, FlexDirection::Column);
+        assert_eq!(column.style.flex_shrink, 0.0);
+        assert_eq!(column.children.len(), 2, "label plus the child");
+        let ProtoNode::Text(leaf) = &column.children[0] else {
+            panic!("first column child must be the text leaf");
+        };
+        assert_eq!(leaf.content, SharedString::from("plain"));
+        assert_eq!(leaf.path, "root/text");
+        assert_eq!(
+            leaf.a11y_key,
+            namespaced_element_id("root/text", "text"),
+            "the leaf keeps its exact a11y key inside the wrapper"
+        );
+        let ProtoNode::Box(child) = &column.children[1] else {
+            panic!("second column child must be the converted child box");
+        };
+        assert_eq!(child.path, "root/text/child");
+
+        // Preservation case: childless text still converts to a bare
+        // leaf, so every existing text path is structurally unchanged.
+        let plain = text_plan("root/leaf", "leaf", Some(16.0), None, None, SizeSpec::Hug);
+        let Some(ProtoNode::Text(_)) = plan_to_proto_in(&NodePlan::Node(plain), &col_parent(), 1.0)
+        else {
+            panic!("childless text must stay a bare leaf");
+        };
+    }
+
+    #[test]
+    fn supported_paint_is_converted_without_dropping_content() {
+        // Gradients, drop shadows, opacity, inner scrolling and painted
+        // text all convert. Accumulated group opacity is composed
+        // multiplicatively into every painted color's alpha (GPUI
+        // `element_opacity` semantics).
+        use super::super::frame_plan::{ScrollbarPaint, ShadowPaint};
         use super::super::presentation::{
             Background as PaintBackground, GradientStop, ResolvedGradient, ScrollbarVisibility,
         };
@@ -4809,22 +4777,6 @@ mod tests {
             panic!("scrollbar paint alone must not reject the node")
         };
         assert!(b.scroll.is_none(), "scroll:none ignores scrollbar paint");
-
-        // Still rejected: box paint on a text leaf — border, background
-        // and non-zero radius each reject the leaf.
-        let mut t = text_plan("root", "hi", Some(16.0), None, None, SizeSpec::Hug);
-        t.paint.border = Some(BorderPaint {
-            color: gpui_kit::rgb(0x000000),
-            width: 1.0,
-            style: BorderLineStyle::Solid,
-        });
-        assert!(plan_to_proto_in(&NodePlan::Node(t), &col_parent(), 1.0).is_none());
-        let mut t = text_plan("root", "hi", Some(16.0), None, None, SizeSpec::Hug);
-        t.paint.background = Some(PaintBackground::Color(gpui_kit::rgb(0xffffff)));
-        assert!(plan_to_proto_in(&NodePlan::Node(t), &col_parent(), 1.0).is_none());
-        let mut t = text_plan("root", "hi", Some(16.0), None, None, SizeSpec::Hug);
-        t.paint.radius = Some(4.0);
-        assert!(plan_to_proto_in(&NodePlan::Node(t), &col_parent(), 1.0).is_none());
 
         // Now converted: a paintable gradient (two in-range stops)
         // becomes a GPUI linear gradient; the angle is normalized into
@@ -4927,26 +4879,19 @@ mod tests {
         p.paint.opacity = Some(1.0);
         assert!(plan_to_proto_in(&NodePlan::Node(p), &col_parent(), 1.0).is_some());
 
-        // An unsupported CHILD (a text leaf carrying box paint — the
-        // remaining envelope skip since item 5) is still skipped while
-        // the parent is kept.
-        let mut bad_child = text_plan("root/bad", "bad", Some(16.0), None, None, SizeSpec::Hug);
-        bad_child.paint.background = Some(PaintBackground::Color(gpui_kit::rgb(0xffffff)));
+        // A hidden child is skipped while the parent is kept.
         let parent = NodePlan::Node(box_plan(
             "root",
             100.0,
             50.0,
             Layout::Column,
             None,
-            vec![NodePlan::Node(bad_child)],
+            vec![NodePlan::Hidden],
         ));
         let Some(ProtoNode::Box(b)) = plan_to_proto_in(&parent, &col_parent(), 1.0) else {
             panic!("expected box")
         };
-        assert!(
-            b.children.is_empty(),
-            "unsupported child skipped, parent kept"
-        );
+        assert!(b.children.is_empty(), "hidden child skipped, parent kept");
     }
 
     #[test]
@@ -4965,34 +4910,6 @@ mod tests {
         assert_eq!(radii.top_left, px(12.0));
     }
 
-    #[gpui_kit::test]
-    async fn excessive_radius_renders_without_panic(cx: &mut gpui_kit::TestAppContext) {
-        use gpui_kit::test::TestWindowExt as _;
-        let mut style = base_style();
-        style.size = size(Length::from(px(100.0)), Length::from(px(50.0)));
-        let tree = ProtoNode::Box(ProtoBox {
-            path: "root".into(),
-            style,
-            background: Some(Background::from(Hsla::from(gpui_kit::rgb(0xff0000)))),
-            border: None,
-            radius: 1000.0,
-            shadows: Vec::new(),
-            clip_children: true,
-            scroll: None,
-            children: vec![],
-        });
-        let probe = Rc::new(Probe::default());
-        let (handle, _view) = open_host_tree(cx, 1.0, probe.clone(), tree).await;
-        cx.update_window(handle, |_view, window, cx| {
-            window.render_frame(cx);
-            assert!(
-                probe.paint_order.borrow().iter().any(|(p, _)| p == "root"),
-                "excessive-radius box must paint without panic"
-            );
-        })
-        .unwrap();
-    }
-
     #[test]
     fn wrapped_layouts_convert_with_flex_wrap() {
         // Item 8 (updated): wrapped layouts are INSIDE the
@@ -5002,8 +4919,8 @@ mod tests {
         // scrolls converts too (scrolling is inside the envelope since
         // item 5) and keeps both mappings. A wrapped GRID converts with
         // wrap IGNORED: `wrap` is invalid IR on a grid (enforced
-        // row/column only) and production's grid emit arm ignores it
-        // (frame_render.rs:1546-1577), so the port mirrors that instead
+        // row/column only) and production's grid emit arm ignored it
+        // (legacy Div emitter, removed), so the port mirrors that instead
         // of rejecting the node.
         let mut p = box_plan("root", 100.0, 50.0, Layout::Row, None, vec![]);
         p.layout.as_mut().unwrap().wrap = true;
@@ -5047,7 +4964,7 @@ mod tests {
 
     #[test]
     fn text_fallback_uses_shared_presentation_color() {
-        use super::super::frame_render::{NodeRender, PaintPlan, RenderKind, SizeSpec, TextRender};
+        use super::super::frame_plan::{NodeRender, PaintPlan, RenderKind, SizeSpec, TextRender};
 
         // No resolved `color` on the node: the prototype must use the
         // shared presentation fallback, not a raw local color.
@@ -5114,7 +5031,7 @@ mod tests {
     }
 
     fn grid_root_plan() -> NodePlan {
-        use super::super::frame_render::{BoxRender, NodeRender, PaintPlan, RenderKind, SizeSpec};
+        use super::super::frame_plan::{BoxRender, NodeRender, PaintPlan, RenderKind, SizeSpec};
         NodePlan::Node(NodeRender {
             node_path: "root".into(),
             element_id: "root".into(),
@@ -5146,7 +5063,7 @@ mod tests {
     }
 
     fn column_root_plan() -> NodePlan {
-        use super::super::frame_render::{BoxRender, NodeRender, PaintPlan, RenderKind, SizeSpec};
+        use super::super::frame_plan::{BoxRender, NodeRender, PaintPlan, RenderKind, SizeSpec};
         NodePlan::Node(NodeRender {
             node_path: "root".into(),
             element_id: "root".into(),
@@ -5217,10 +5134,10 @@ mod tests {
 
     #[test]
     fn grid_conversion_chunks_plan_children_into_row_and_cell_groups() {
-        // Port of production's grid emit arm (frame_render.rs:1546-1577):
+        // Port of production's grid emit arm of the legacy Div emitter (removed):
         // five plan children over three tracks chunk into rows (0,3) and
         // (3,2); the track list repeats per row (lookup by position
-        // WITHIN the row, frame_render.rs:1561-1566).
+        // WITHIN the row, as the legacy Div emitter did).
         let children = (1..=5)
             .map(|i| {
                 NodePlan::Node(box_plan(
@@ -5304,26 +5221,12 @@ mod tests {
     }
 
     #[test]
-    fn grid_conversion_keeps_empty_cells_for_unconvertible_children() {
-        // Chunking runs over the PLAN child list: a child that fails
-        // conversion keeps its cell as an empty Group, so following
-        // children keep their production positions (production creates a
-        // cell div per plan child, frame_render.rs:1559-1575). The
-        // unconvertible child here is a text leaf carrying box paint
-        // (the remaining envelope skip since item 5 brought scrolling
-        // inside) — placeholders CONVERT and fill their cell (see the
-        // next test).
-        let mut gone = text_plan(
-            "root/grid/gone",
-            "gone",
-            Some(16.0),
-            None,
-            None,
-            SizeSpec::Hug,
-        );
-        gone.paint.background = Some(super::super::presentation::Background::Color(
-            gpui_kit::rgb(0xffffff),
-        ));
+    fn grid_conversion_keeps_empty_cells_for_hidden_children() {
+        // Chunking runs over the PLAN child list: a hidden child keeps
+        // its cell as an empty Group, so following children keep their
+        // production positions (production created a cell div per plan
+        // child, legacy Div emitter, removed). Placeholders and painted
+        // text CONVERT and fill their cells.
         let children = vec![
             NodePlan::Node(box_plan(
                 "root/grid/a",
@@ -5333,7 +5236,7 @@ mod tests {
                 None,
                 vec![],
             )),
-            NodePlan::Node(gone),
+            NodePlan::Hidden,
             NodePlan::Node(box_plan(
                 "root/grid/b",
                 10.0,
@@ -5355,7 +5258,7 @@ mod tests {
             panic!("row wrapper must be a Group")
         };
         assert_eq!(row0.children.len(), 2);
-        // The unconvertible child's cell exists but is EMPTY.
+        // The hidden child's cell exists but is EMPTY.
         let ProtoNode::Group(cell1) = &row0.children[1] else {
             panic!("cell wrapper must be a Group")
         };
@@ -5381,7 +5284,7 @@ mod tests {
     #[test]
     fn grid_conversion_placeholder_occupies_its_cell() {
         // Item 4: a placeholder CONVERTS and fills its grid cell like
-        // production's placeholder div (frame_render.rs:1559-1575) — it
+        // production's placeholder div (legacy Div emitter, removed) — it
         // is not an empty cell and does not shift the following child.
         let children = vec![
             NodePlan::Node(box_plan(
@@ -5439,10 +5342,10 @@ mod tests {
 
     #[test]
     fn grid_conversion_ignores_gap_shorthand_align_justify_and_wrap() {
-        // Production's grid arm applies only row_gap/col_gap: the `gap`
+        // Production's grid arm applied only row_gap/col_gap: the `gap`
         // shorthand was folded into them at plan time, and
         // align/justify/wrap have no grid meaning
-        // (frame_render.rs:1546-1577) — the port mirrors that.
+        // (legacy Div emitter, removed) — the port mirrors that.
         let child = NodePlan::Node(box_plan(
             "root/grid/a",
             10.0,
@@ -5484,7 +5387,7 @@ mod tests {
 
     #[test]
     fn row_and_column_gap_set_both_axes_like_production_gap_shorthand() {
-        // Production `.gap(px(gap))` (frame_render.rs:1549-1551) sets
+        // Production's `.gap(px(gap))` call (legacy Div emitter, removed) sets
         // BOTH axes; the converter must mirror that for Row AND Column,
         // wrapped or not, without touching any other layout property.
         for (layout, direction) in [
@@ -5541,8 +5444,8 @@ mod tests {
 
     #[test]
     fn apply_size_maps_fill_per_parent_context() {
-        // Mirror of production's apply_one_size
-        // (frame_render.rs:1428-1474) across every parent context.
+        // Mirror of the legacy Div emitter's per-parent-context sizing
+        // application (removed with it), across every parent context.
         let fraction = || Length::Definite(DefiniteLength::Fraction(1.0));
         let zero_basis = || Length::Definite(DefiniteLength::Fraction(0.0));
 
@@ -5614,8 +5517,8 @@ mod tests {
 
     #[test]
     fn stack_conversion_wraps_children_per_placement() {
-        // Port of production's stack arm + wrap_stack_child
-        // (frame_render.rs:1579-1611, 1653-1692).
+        // Port of production's stack arm and stack-child wrapper in the
+        // legacy Div emitter (removed).
         let mut a = box_plan("root/stack/a", 20.0, 10.0, Layout::Column, None, vec![]);
         a.stack = Some(StackPlacement::Center { offset: (0.0, 0.0) });
         a.width = SizeSpec::Fill;
@@ -5707,33 +5610,20 @@ mod tests {
     }
 
     #[test]
-    fn stack_conversion_skips_unconvertible_children_without_shifting_siblings() {
-        // A skipped stack child shifts no sibling: every child is
-        // positioned independently (unlike a grid cell). The skipped
-        // child here is a text leaf carrying box paint (the remaining
-        // envelope skip since item 5 brought scrolling inside).
+    fn stack_conversion_skips_hidden_children_without_shifting_siblings() {
+        // A hidden stack child shifts no sibling: every child is
+        // positioned independently (unlike a grid cell).
         let mut a = box_plan("root/stack/a", 20.0, 10.0, Layout::Column, None, vec![]);
         a.stack = Some(StackPlacement::Center { offset: (0.0, 0.0) });
         let mut b = box_plan("root/stack/b", 20.0, 10.0, Layout::Column, None, vec![]);
         b.stack = Some(StackPlacement::Parent { offset: (1.0, 2.0) });
-        let mut gone = text_plan(
-            "root/stack/gone",
-            "gone",
-            Some(16.0),
-            None,
-            None,
-            SizeSpec::Hug,
-        );
-        gone.paint.background = Some(super::super::presentation::Background::Color(
-            gpui_kit::rgb(0xffffff),
-        ));
         let stack = box_plan(
             "root/stack",
             200.0,
             100.0,
             Layout::Stack,
             None,
-            vec![NodePlan::Node(a), NodePlan::Node(gone), NodePlan::Node(b)],
+            vec![NodePlan::Node(a), NodePlan::Hidden, NodePlan::Node(b)],
         );
         let Some(ProtoNode::Box(b)) = plan_to_proto_in(&NodePlan::Node(stack), &col_parent(), 1.0)
         else {
@@ -5753,8 +5643,8 @@ mod tests {
     #[test]
     fn stack_conversion_placeholder_renders_in_flow_without_wrapper() {
         // Item 4: a placeholder in a stack renders IN FLOW with no stack
-        // wrapper, exactly like production's stack emit arm
-        // (frame_render.rs:1598-1602) — between the wrapped Node
+        // wrapper, exactly like production's stack emit arm did
+        // before the legacy Div emitter was removed — between the wrapped Node
         // children, shifting none of them.
         let mut a = box_plan("root/stack/a", 20.0, 10.0, Layout::Column, None, vec![]);
         a.stack = Some(StackPlacement::Center { offset: (0.0, 0.0) });
@@ -5845,11 +5735,69 @@ mod tests {
     }
 
     #[test]
+    fn prototype_content_placeholder_labels_use_the_app_foreground() {
+        fn collect_placeholder_text<'a>(node: &'a ProtoNode, out: &mut Vec<&'a ProtoText>) {
+            match node {
+                ProtoNode::Box(b) => {
+                    let placeholder = b.border.as_ref().is_some_and(|border| {
+                        border.color.is_transparent()
+                            && border.style == gpui_kit::BorderStyle::Dashed
+                    });
+                    if placeholder {
+                        for child in &b.children {
+                            if let ProtoNode::Text(text) = child {
+                                out.push(text);
+                            }
+                        }
+                    }
+                    for child in &b.children {
+                        collect_placeholder_text(child, out);
+                    }
+                }
+                ProtoNode::Group(group) => {
+                    for child in &group.children {
+                        collect_placeholder_text(child, out);
+                    }
+                }
+                ProtoNode::Text(_) | ProtoNode::Chrome(_) => {}
+            }
+        }
+
+        let project = example_project("component_catalog_proto");
+        let board = board_of(&project, "catalog.board.json");
+        let rects = super::super::board_canvas::placement_rects(&project.workspace, board);
+        for colors in [ColorTokens::light(), ColorTokens::dark()] {
+            let canvas = with_test_registry("catalog.board.json", |scrolls| {
+                prototype_content(
+                    &project,
+                    board,
+                    "catalog.board.json",
+                    &rects,
+                    1.0,
+                    4000.0,
+                    4000.0,
+                    1,
+                    &colors,
+                    scrolls,
+                )
+            });
+            let mut texts = Vec::new();
+            collect_placeholder_text(&canvas.root, &mut texts);
+            assert!(
+                !texts.is_empty(),
+                "fixture must contain unsupported-node placeholders"
+            );
+            for text in texts {
+                assert_eq!(text.color, colors.foreground, "path: {}", text.path);
+            }
+        }
+    }
+
+    #[test]
     fn prototype_content_renders_all_placements_in_board_order_without_chips() {
         // Item 4: every placement becomes one root child, in board
-        // order; resolved placements render content with NO label chip
-        // (production's `placement_frame_element` has no label). The
-        // root path and element id are board-level.
+        // order; resolved placements render content with NO label chip.
+        // The root path and element id are board-level.
         let project = example_project("hello_tabs_proto");
         let board = board_of(&project, "hello.board.json");
         let rects = super::super::board_canvas::placement_rects(&project.workspace, board);
@@ -5867,8 +5815,7 @@ mod tests {
                 &colors,
                 scrolls,
             )
-        })
-        .expect("hello placements are renderable");
+        });
         let root = canvas_root(&canvas);
         assert_eq!(
             root.path,
@@ -5903,9 +5850,8 @@ mod tests {
 
     #[test]
     fn prototype_content_rect_only_placement_gets_screen_space_chip() {
-        // Item 4: a dangling frame reference follows production's
-        // `placement_rect_element` — rect + hairline outline + fill +
-        // label chip — and counts as renderable.
+        // Item 4: a dangling frame reference follows the rect-only
+        // treatment — rect + hairline outline + fill + label chip.
         use crate::{BoardMeta, ParentRef, Position};
         let workspace = Workspace {
             boards: vec![(
@@ -5954,15 +5900,13 @@ mod tests {
                 &colors,
                 scrolls,
             )
-        })
-        .expect("rect-only placement is renderable");
+        });
         let root = canvas_root(&canvas);
         assert_eq!(root.children.len(), 1);
         let ProtoNode::Box(b) = &root.children[0] else {
             panic!("placement child must be a box")
         };
-        // Rect-only placements do NOT clip (production's
-        // `placement_rect_element` has no overflow clip) and keep
+        // Rect-only placements do NOT clip (no overflow clip) and keep
         // `Style.overflow` Visible on the layout side.
         assert!(!b.clip_children);
         assert_eq!(
@@ -5981,8 +5925,8 @@ mod tests {
         let ChromeKind::LabelChip(plan) = &chip.kind;
         assert_eq!(plan.text, SharedString::from(rects[0].label.clone()));
         assert_eq!(plan.padding_rem, CHIP_PADDING_REM);
-        assert_eq!(plan.font_size_rem, CHIP_FONT_SIZE_REM);
-        assert_eq!(plan.line_height_rem, CHIP_LINE_HEIGHT_REM);
+        assert_eq!(plan.font_size_rem, LABEL_FONT_SIZE_REM);
+        assert_eq!(plan.line_height_rem, LABEL_LINE_HEIGHT_REM);
         // Chip colors come from the same contrast-aware chrome as the
         // outline (rect.resolved = false → destructive preference).
         let fill = super::super::board_canvas::SURFACE_FILL_FALLBACK;
@@ -5992,1112 +5936,213 @@ mod tests {
         assert_eq!(b.border.as_ref().map(|b| b.color), Some(chrome.border));
     }
 
-    // -- Production GPUI tests (module is compiled only with `driver`) --
-
-    /// A minimal host view that renders one [`CustomCanvas`].
-    struct HostView {
-        canvas: CustomCanvas,
-    }
-
-    impl gpui_kit::Render for HostView {
-        fn render(
-            &mut self,
-            _window: &mut Window,
-            _cx: &mut gpui_kit::Context<Self>,
-        ) -> impl IntoElement {
-            self.canvas.clone()
+    /// Write a minimal temp project whose only frame root is HIDDEN
+    /// (`visible` resolves to a declared `false` state default), covering
+    /// the content-empty arm through project loading and placement
+    /// conversion.
+    fn write_hidden_root_project(dir: &std::path::Path) {
+        fn write(dir: &std::path::Path, name: &str, content: &str) {
+            std::fs::write(dir.join(name), content).unwrap();
         }
-    }
-
-    /// Production-side fill tree for the production-vs-prototype
-    /// comparison, mirroring emit_box's mappings for this structure
-    /// (flex row parent with `overflow_hidden` for scroll:none —
-    /// frame_render.rs:1506-1527/1623-1625; Fill children get flex_1 +
-    /// flex_shrink(0) — frame_render.rs:1451-1457/1303-1328), with
-    /// test-support observation on each sibling so bounds are readable.
-    /// A full emit_node-based comparison is blocked: `AnyElement::id()`
-    /// returns None and the observation API requires typed interactive
-    /// elements (gpui element.rs:748-754).
-    fn build_prod_fill_tree() -> impl IntoElement {
-        use gpui_kit::{
-            InteractiveElement as _, ParentElement as _, Styled as _, TestSupportExt as _,
-        };
-        let child = |id: &str, inner_w: f32| {
-            gpui_kit::div()
-                .id(ElementId::Name(SharedString::from(id)))
-                .flex_1()
-                .flex_shrink(0.0)
-                .overflow_hidden()
-                .child(gpui_kit::div().w(px(inner_w)).h(px(40.0)))
-                .test_support()
-        };
-        gpui_kit::div()
-            .id(ElementId::Name(SharedString::from("root")))
-            .flex()
-            .flex_row()
-            .overflow_hidden()
-            .flex_shrink(0.0)
-            .w(px(400.0))
-            .h(px(60.0))
-            .child(child("root/a", 300.0))
-            .child(child("root/b", 10.0))
-    }
-
-    /// Host view rendering the production-mirrored fill tree.
-    struct ProdHost;
-
-    impl gpui_kit::Render for ProdHost {
-        fn render(
-            &mut self,
-            _window: &mut Window,
-            _cx: &mut gpui_kit::Context<Self>,
-        ) -> impl IntoElement {
-            build_prod_fill_tree()
-        }
-    }
-
-    /// A simple logical tree: one fixed-size box with a text child.
-    fn simple_tree() -> ProtoNode {
-        let mut box_style = base_style();
-        box_style.display = Display::Flex;
-        box_style.flex_direction = FlexDirection::Column;
-        box_style.size = size(Length::from(px(200.0)), Length::from(px(100.0)));
-        // Mirror the F1 layout inset of a converted IR box with border.
-        box_style.border_widths = Edges::all(gpui_kit::AbsoluteLength::from(px(2.0)));
-        let mut text_style = base_style();
-        text_style.align_self = Some(AlignItems::Start);
-        ProtoNode::Box(ProtoBox {
-            path: "root/box".into(),
-            style: box_style,
-            background: Some(Background::from(Hsla::from(gpui_kit::rgb(0xdddddd)))),
-            border: Some(ProtoBorder {
-                color: Hsla::from(gpui_kit::rgb(0x000000)),
-                logical_width: 2.0,
-                style: gpui_kit::BorderStyle::Solid,
-                space: BorderSpace::Logical,
-            }),
-            radius: 6.0,
-            shadows: Vec::new(),
-            clip_children: true,
-            scroll: None,
-            children: vec![ProtoNode::Text(ProtoText {
-                path: "root/box/text".into(),
-                style: text_style,
-                content: SharedString::from("Hello"),
-                font_size: px(16.0),
-                line_height: px(24.0),
-                color: Hsla::from(gpui_kit::rgb(0x111111)),
-                font: Font::default(),
-            })],
-        })
-    }
-
-    fn make_canvas_tree(scale: f32, probe: Rc<Probe>, tree: ProtoNode) -> CustomCanvas {
-        CustomCanvas::new(
-            ElementId::Name(SharedString::from("test-custom-canvas")),
-            scale,
-            size(px(400.0), px(300.0)),
-            tree,
-        )
-        .with_probe(probe)
-    }
-
-    async fn open_host(
-        cx: &mut gpui_kit::TestAppContext,
-        scale: f32,
-        probe: Rc<Probe>,
-    ) -> (gpui_kit::AnyWindowHandle, gpui_kit::Entity<HostView>) {
-        open_host_tree(cx, scale, probe, simple_tree()).await
-    }
-
-    async fn open_host_tree(
-        cx: &mut gpui_kit::TestAppContext,
-        scale: f32,
-        probe: Rc<Probe>,
-        tree: ProtoNode,
-    ) -> (gpui_kit::AnyWindowHandle, gpui_kit::Entity<HostView>) {
-        let canvas = make_canvas_tree(scale, probe, tree);
-        open_host_canvas(cx, canvas).await
-    }
-
-    /// Open a test window hosting exactly one pre-built canvas.
-    async fn open_host_canvas(
-        cx: &mut gpui_kit::TestAppContext,
-        canvas: CustomCanvas,
-    ) -> (gpui_kit::AnyWindowHandle, gpui_kit::Entity<HostView>) {
-        cx.update(gpui_kit::init);
-        let (handle, view) = cx
-            .update(move |cx| {
-                gpui_kit::open_window(
-                    gpui_kit::WindowOptions {
-                        window_bounds: Some(gpui_kit::WindowBounds::Windowed(Bounds::new(
-                            Default::default(),
-                            size(px(800.0), px(600.0)),
-                        ))),
-                        ..Default::default()
-                    },
-                    cx,
-                    move |_window, cx| {
-                        cx.new(|_cx| HostView {
-                            canvas: canvas.clone(),
-                        })
-                    },
-                )
-            })
-            .await
-            .expect("open test window");
-        (handle.into(), view)
-    }
-
-    /// Host view that wraps the canvas in a native [`OwnerHitbox`] (the
-    /// "board" scroll area) sharing the canvas's owner counter — item 5
-    /// sequence-order tests (board < parent < child).
-    struct BoardHostView {
-        canvas: CustomCanvas,
-        board_state: Rc<RefCell<OwnerHitState>>,
-        counter: Rc<Cell<u64>>,
-    }
-
-    impl gpui_kit::Render for BoardHostView {
-        fn render(
-            &mut self,
-            _window: &mut Window,
-            _cx: &mut gpui_kit::Context<Self>,
-        ) -> impl IntoElement {
-            super::super::OwnerHitbox::new(
-                self.canvas.clone(),
-                self.board_state.clone(),
-                self.counter.clone(),
-                None,
-            )
-        }
-    }
-
-    async fn open_board_host(
-        cx: &mut gpui_kit::TestAppContext,
-        canvas: CustomCanvas,
-        board_state: Rc<RefCell<OwnerHitState>>,
-        counter: Rc<Cell<u64>>,
-    ) -> (gpui_kit::AnyWindowHandle, gpui_kit::Entity<BoardHostView>) {
-        cx.update(gpui_kit::init);
-        let (handle, view) = cx
-            .update(move |cx| {
-                gpui_kit::open_window(
-                    gpui_kit::WindowOptions {
-                        window_bounds: Some(gpui_kit::WindowBounds::Windowed(Bounds::new(
-                            Default::default(),
-                            size(px(800.0), px(600.0)),
-                        ))),
-                        ..Default::default()
-                    },
-                    cx,
-                    move |_window, cx| {
-                        cx.new(|_cx| BoardHostView {
-                            canvas: canvas.clone(),
-                            board_state: board_state.clone(),
-                            counter: counter.clone(),
-                        })
-                    },
-                )
-            })
-            .await
-            .expect("open test window");
-        (handle.into(), view)
-    }
-
-    /// Zoom-only change: logical bounds identical, keyed measure closure
-    /// not re-run. Does NOT claim zero relayout/shaping — `compute_layout`
-    /// and `shape_text` still run per frame/prepaint and glyphs are
-    /// re-rasterized per zoom.
-    #[gpui_kit::test]
-    async fn logical_layout_is_zoom_independent_and_measurement_is_reused(
-        cx: &mut gpui_kit::TestAppContext,
-    ) {
-        use gpui_kit::test::TestWindowExt as _;
-
-        let probe = Rc::new(Probe::default());
-        let (handle, view) = open_host(cx, 1.0, probe.clone()).await;
-
-        cx.update_window(handle, |_view, window, cx| {
-            window.render_frame(cx);
-            let measures_at_1 = probe.measure_count.get();
-            assert!(measures_at_1 > 0, "first layout must measure text");
-            let logical_at_1 = probe.logical_rects.borrow().clone();
-            let screen_at_1 = probe.screen_rects.borrow().clone();
-            assert_eq!(logical_at_1.len(), 2, "box + text nodes");
-
-            // Change ONLY the zoom scale; the logical tree and its keys are
-            // unchanged.
-            view.update(cx, |v, cx| {
-                v.canvas.set_scale(2.0);
-                cx.notify();
-            });
-            window.render_frame(cx);
-
-            let measures_at_2 = probe.measure_count.get();
-            let logical_at_2 = probe.logical_rects.borrow().clone();
-            let screen_at_2 = probe.screen_rects.borrow().clone();
-
-            // Logical layout is identical at both scales (LayoutIds are
-            // per-frame; the compared values are the resolved logical
-            // bounds, which must not depend on zoom).
-            assert_eq!(
-                logical_at_1, logical_at_2,
-                "logical bounds must not change with zoom alone"
-            );
-            // Screen rects scale exactly by the zoom factor: each node's
-            // screen size at scale 2.0 is twice its size at scale 1.0.
-            for ((p1, r1), (p2, r2)) in screen_at_1.iter().zip(screen_at_2.iter()) {
-                assert_eq!(p1, p2);
-                assert!(
-                    (r2.size.width.as_f32() - r1.size.width.as_f32() * 2.0).abs() < 0.01,
-                    "width must scale: {r1:?} -> {r2:?}"
-                );
-                assert!(
-                    (r2.size.height.as_f32() - r1.size.height.as_f32() * 2.0).abs() < 0.01,
-                    "height must scale: {r1:?} -> {r2:?}"
-                );
-            }
-            // Measured evidence, precisely scoped: between the zoom-only
-            // change the keyed MEASURE CLOSURE was not re-run and the
-            // logical bounds were identical. This does NOT prove zero
-            // layout/shaping work: `compute_layout` and `shape_text` still
-            // run every frame/prepaint, and glyphs are re-rasterized at
-            // the scaled font size at each zoom.
-            assert_eq!(
-                measures_at_1, measures_at_2,
-                "zoom-only change re-ran the keyed measure closure (count {measures_at_1} -> {measures_at_2})"
-            );
-        })
-        .unwrap();
-    }
-
-    /// A minimal tree for the text shaping tests: one fixed column box
-    /// containing one hugging text leaf with the given content, metrics
-    /// and run font.
-    fn text_tree(
-        path: &str,
-        content: &str,
-        font_size: f32,
-        line_height: f32,
-        font: Font,
-    ) -> ProtoNode {
-        let mut box_style = base_style();
-        box_style.display = Display::Flex;
-        box_style.flex_direction = FlexDirection::Column;
-        box_style.size = size(Length::from(px(400.0)), Length::from(px(300.0)));
-        ProtoNode::Box(ProtoBox {
-            path: "root".into(),
-            style: box_style,
-            background: None,
-            border: None,
-            radius: 0.0,
-            shadows: Vec::new(),
-            clip_children: true,
-            scroll: None,
-            children: vec![ProtoNode::Text(ProtoText {
-                path: path.into(),
-                style: base_style(),
-                content: SharedString::from(content),
-                font_size: px(font_size),
-                line_height: px(line_height),
-                color: Hsla::from(gpui_kit::rgb(0x111111)),
-                font,
-            })],
-        })
-    }
-
-    #[gpui_kit::test]
-    async fn multiline_text_measures_each_line_and_paints_each_line(
-        cx: &mut gpui_kit::TestAppContext,
-    ) {
-        use gpui_kit::test::TestWindowExt as _;
-        // Measurement mirrors production's per-line sum (gpui
-        // elements/text.rs:768-773): height = N * line_height, width =
-        // max line width. Two IDENTICAL lines must measure exactly twice
-        // the height at the same width, and paint exactly twice the
-        // glyphs — both facts are independent of font metrics.
-        let probe = Rc::new(Probe::default());
-        let (handle, view) = open_host_tree(
-            cx,
-            1.0,
-            probe.clone(),
-            text_tree("root/text", "Hello", 16.0, 24.0, Font::default()),
-        )
-        .await;
-
-        cx.update_window(handle, |_view, window, cx| {
-            window.render_frame(cx);
-            let logical = probe.logical_rects.borrow().clone();
-            let (_, single) = logical
-                .iter()
-                .find(|(p, _)| p == "root/text")
-                .expect("text rect");
-            assert!(
-                (single.size.height.as_f32() - 24.0).abs() < 0.01,
-                "one line must measure one line_height: {single:?}"
-            );
-            let single_width = single.size.width.as_f32();
-            assert!(single_width > 0.0, "text must measure a positive width");
-            let glyphs_single = probe.glyph_count.get();
-            assert!(glyphs_single > 0, "one line must paint glyphs");
-
-            view.update(cx, |v, cx| {
-                v.canvas.set_root(text_tree(
-                    "root/text",
-                    "Hello\nHello",
-                    16.0,
-                    24.0,
-                    Font::default(),
-                ));
-                cx.notify();
-            });
-            window.render_frame(cx);
-
-            let logical2 = probe.logical_rects.borrow().clone();
-            let (_, multi) = logical2
-                .iter()
-                .find(|(p, _)| p == "root/text")
-                .expect("text rect");
-            assert!(
-                (multi.size.height.as_f32() - 48.0).abs() < 0.01,
-                "two lines must measure 2 * line_height: {multi:?}"
-            );
-            assert!(
-                (multi.size.width.as_f32() - single_width).abs() < 0.01,
-                "identical lines must keep the same width: {single:?} -> {multi:?}"
-            );
-            assert_eq!(
-                probe.glyph_count.get(),
-                2 * glyphs_single,
-                "each shaped line must paint its own glyphs"
-            );
-        })
-        .unwrap();
-    }
-
-    #[gpui_kit::test]
-    async fn multiline_text_logical_layout_is_zoom_independent(cx: &mut gpui_kit::TestAppContext) {
-        use gpui_kit::test::TestWindowExt as _;
-        // The multiline envelope keeps the prototype's core guarantee:
-        // the measure key excludes the zoom scale, so a zoom-only change
-        // neither re-runs the keyed measure closure nor moves the logical
-        // bounds, while screen rects scale exactly.
-        let probe = Rc::new(Probe::default());
-        let (handle, view) = open_host_tree(
-            cx,
-            1.0,
-            probe.clone(),
-            text_tree("root/text", "Hello\nWorld", 16.0, 24.0, Font::default()),
-        )
-        .await;
-
-        cx.update_window(handle, |_view, window, cx| {
-            window.render_frame(cx);
-            let measures_at_1 = probe.measure_count.get();
-            assert!(measures_at_1 > 0, "first layout must measure text");
-            let logical_at_1 = probe.logical_rects.borrow().clone();
-            let screen_at_1 = probe.screen_rects.borrow().clone();
-
-            view.update(cx, |v, cx| {
-                v.canvas.set_scale(2.0);
-                cx.notify();
-            });
-            window.render_frame(cx);
-
-            assert_eq!(
-                probe.measure_count.get(),
-                measures_at_1,
-                "zoom-only change must not re-run the keyed measure closure"
-            );
-            assert_eq!(
-                probe.logical_rects.borrow().clone(),
-                logical_at_1,
-                "logical bounds must not change with zoom alone"
-            );
-            for ((p1, r1), (p2, r2)) in screen_at_1.iter().zip(probe.screen_rects.borrow().iter()) {
-                assert_eq!(p1, p2);
-                assert!(
-                    (r2.size.width.as_f32() - r1.size.width.as_f32() * 2.0).abs() < 0.01,
-                    "width must scale: {r1:?} -> {r2:?}"
-                );
-                assert!(
-                    (r2.size.height.as_f32() - r1.size.height.as_f32() * 2.0).abs() < 0.01,
-                    "height must scale: {r1:?} -> {r2:?}"
-                );
-            }
-        })
-        .unwrap();
-    }
-
-    #[gpui_kit::test]
-    async fn font_weight_change_invalidates_the_measure_key(cx: &mut gpui_kit::TestAppContext) {
-        use gpui_kit::test::TestWindowExt as _;
-        // The TextKey carries the whole Font: changing ONLY the weight
-        // must re-run the keyed measure closure (like production's
-        // TextMeasure, which compares runs/text_style — gpui
-        // elements/text.rs:616-645), while a zoom-only change must not.
-        let probe = Rc::new(Probe::default());
-        let (handle, view) = open_host_tree(
-            cx,
-            1.0,
-            probe.clone(),
-            text_tree("root/text", "Hello", 16.0, 24.0, Font::default()),
-        )
-        .await;
-
-        cx.update_window(handle, |_view, window, cx| {
-            window.render_frame(cx);
-            let measures_at_1 = probe.measure_count.get();
-            assert!(measures_at_1 > 0, "first layout must measure text");
-
-            view.update(cx, |v, cx| {
-                v.canvas.set_scale(2.0);
-                cx.notify();
-            });
-            window.render_frame(cx);
-            assert_eq!(
-                probe.measure_count.get(),
-                measures_at_1,
-                "zoom-only change must not re-measure"
-            );
-
-            let bold = Font {
-                weight: FontWeight::from(700.0),
-                ..Font::default()
-            };
-            view.update(cx, |v, cx| {
-                v.canvas
-                    .set_root(text_tree("root/text", "Hello", 16.0, 24.0, bold));
-                cx.notify();
-            });
-            window.render_frame(cx);
-            assert!(
-                probe.measure_count.get() > measures_at_1,
-                "a font weight change must re-run the keyed measure closure"
-            );
-            let logical = probe.logical_rects.borrow().clone();
-            let (_, rect) = logical
-                .iter()
-                .find(|(p, _)| p == "root/text")
-                .expect("text rect");
-            assert!(
-                (rect.size.height.as_f32() - 24.0).abs() < 0.01,
-                "weight change must not alter the line count: {rect:?}"
-            );
-        })
-        .unwrap();
-    }
-
-    #[gpui_kit::test]
-    async fn multiline_text_hitbox_covers_every_line(cx: &mut gpui_kit::TestAppContext) {
-        use gpui_kit::test::TestWindowExt as _;
-        // The text node's scaled hitbox spans ALL shaped lines: at scale
-        // 2.0 two 24px lines give a 96px screen rect, and a point inside
-        // the second line's band must hit the text hitbox (ancestor masks
-        // still apply — the hitbox captures them at insertion).
-        let probe = Rc::new(Probe::default());
-        let (handle, _view) = open_host_tree(
-            cx,
-            2.0,
-            probe.clone(),
-            text_tree("root/text", "Hello\nHello", 16.0, 24.0, Font::default()),
-        )
-        .await;
-
-        cx.update_window(handle, |_view, window, cx| {
-            window.render_frame(cx);
-            let screen = probe.screen_rects.borrow().clone();
-            let (_, text_rect) = screen
-                .iter()
-                .find(|(p, _)| p == "root/text")
-                .expect("text rect");
-            assert!(
-                (text_rect.size.height.as_f32() - 96.0).abs() < 0.01,
-                "two lines at scale 2.0 must give 96 screen px: {text_rect:?}"
-            );
-            let hitboxes = probe.hitboxes.borrow().clone();
-            let text_hitbox = hitboxes
-                .iter()
-                .zip(screen.iter())
-                .find(|(_, (p, _))| p == "root/text")
-                .map(|(h, _)| h.clone())
-                .expect("text hitbox");
-            assert_eq!(
-                text_hitbox.bounds, *text_rect,
-                "hitbox must equal the scaled rect"
-            );
-            // First line occupies the top 48 screen px (24 logical * 2);
-            // probe the second line's band.
-            let second_line = point(
-                px(text_rect.origin.x.as_f32() + 2.0),
-                px(text_rect.origin.y.as_f32() + 48.0 + 2.0),
-            );
-            assert!(text_rect.contains(&second_line));
-            assert!(
-                text_hitbox.is_hovered_at(second_line, window),
-                "a point in the second line must hit the text hitbox"
-            );
-        })
-        .unwrap();
-    }
-
-    #[gpui_kit::test]
-    async fn grid_wrappers_do_not_paint_hit_or_clip(cx: &mut gpui_kit::TestAppContext) {
-        use gpui_kit::test::TestWindowExt as _;
-        // Grid row/cell wrappers are pure layout scaffolding: they paint
-        // no quad, insert no hitbox and add no clip mask — production's
-        // wrapper Divs behave the same (plain divs, overflow visible).
-        // A child overflowing its fixed track still paints, clipped only
-        // by the grid box itself (production's scroll:none
-        // `overflow_hidden`, frame_render.rs:1623-1625).
-        let children = vec![
-            NodePlan::Node(box_plan(
-                "root/grid/a",
-                120.0,
-                20.0,
-                Layout::Column,
-                None,
-                vec![],
-            )),
-            NodePlan::Node(box_plan(
-                "root/grid/b",
-                10.0,
-                10.0,
-                Layout::Column,
-                None,
-                vec![],
-            )),
-            NodePlan::Node(box_plan(
-                "root/grid/c",
-                10.0,
-                10.0,
-                Layout::Column,
-                None,
-                vec![],
-            )),
-        ];
-        let mut grid = box_plan("root/grid", 200.0, 100.0, Layout::Grid, None, children);
-        grid.layout.as_mut().unwrap().columns = vec![TrackSpec::Fixed(50.0), TrackSpec::Fill];
-        let Some(tree) = plan_to_proto_in(&NodePlan::Node(grid), &col_parent(), 1.0) else {
-            panic!("grid must convert")
-        };
-        let probe = Rc::new(Probe::default());
-        let (handle, _view) = open_host_tree(cx, 1.0, probe.clone(), tree).await;
-        cx.update_window(handle, |_view, window, cx| {
-            window.render_frame(cx);
-            // Wrappers paint nothing: no paint_order entry mentions a
-            // row/cell wrapper path.
-            let order = probe.paint_order.borrow().clone();
-            assert!(
-                order
-                    .iter()
-                    .all(|(p, _)| !p.contains("/row:") && !p.contains("/cell:")),
-                "wrappers must not paint: {order:?}"
-            );
-            // Hitboxes only for content nodes: root + 3 children = 4.
-            assert_eq!(
-                probe.hitboxes.borrow().len(),
-                4,
-                "wrappers must not insert hitboxes"
-            );
-            // Layout: the fixed track cell is 50 wide; the 120-wide child
-            // overflows it (wrappers do not clip layout either).
-            let logical = probe.logical_rects.borrow().clone();
-            let rect = |p: &str| {
-                logical
-                    .iter()
-                    .find(|(path, _)| path == p)
-                    .map(|(_, r)| *r)
-                    .unwrap_or_else(|| panic!("missing logical rect for {p}"))
-            };
-            assert_eq!(rect("root/grid/cell:0").size.width.as_f32(), 50.0);
-            assert_eq!(rect("root/grid/a").size.width.as_f32(), 120.0);
-            // Paint clipping: the content mask active when child a's quad
-            // is emitted keeps its FULL 120px width — if the 50px cell
-            // wrapper added a clip mask, the intersected mask would be
-            // clamped to the cell width. The grid box's own mask (200px)
-            // is present and does not bind here.
-            let clips = probe.paint_clips.borrow().clone();
-            let (_, clip_root) = clips
-                .iter()
-                .find(|(p, _)| p == "root/grid")
-                .expect("root paint clip");
-            assert!(
-                (clip_root.size.width.as_f32() - 200.0).abs() < 0.01,
-                "the grid box itself must clip at its own bounds: {clip_root:?}"
-            );
-            let (_, clip_a) = clips
-                .iter()
-                .find(|(p, _)| p == "root/grid/a")
-                .expect("child a paint clip");
-            assert!(
-                (clip_a.size.width.as_f32() - 120.0).abs() < 0.01,
-                "overflowing child must not be clipped by its cell wrapper: {clip_a:?}"
-            );
-        })
-        .unwrap();
-    }
-
-    #[gpui_kit::test]
-    async fn stack_wrappers_position_children_and_zoom_scales_only_at_paint(
-        cx: &mut gpui_kit::TestAppContext,
-    ) {
-        use gpui_kit::test::TestWindowExt as _;
-        // Stack wrappers position children like production's
-        // wrap_stack_child: the center anchor centers in the stack box,
-        // the parent anchor sits at the corner offset, and a center
-        // offset shifts through the inner relative wrapper. Zoom changes
-        // ONLY the paint mapping: logical bounds stay identical.
-        let mut a = box_plan("root/stack/a", 20.0, 10.0, Layout::Column, None, vec![]);
-        a.stack = Some(StackPlacement::Center { offset: (0.0, 0.0) });
-        let mut b = box_plan("root/stack/b", 30.0, 10.0, Layout::Column, None, vec![]);
-        b.stack = Some(StackPlacement::Parent {
-            offset: (10.0, 20.0),
-        });
-        let mut c = box_plan("root/stack/c", 10.0, 10.0, Layout::Column, None, vec![]);
-        c.stack = Some(StackPlacement::Center { offset: (5.0, 5.0) });
-        let stack = box_plan(
-            "root/stack",
-            200.0,
-            100.0,
-            Layout::Stack,
-            None,
-            vec![NodePlan::Node(a), NodePlan::Node(b), NodePlan::Node(c)],
+        std::fs::create_dir_all(dir).unwrap();
+        write(
+            dir,
+            "project.json",
+            r##"{
+  "Project": {
+    "schema_version": "1.0.0",
+    "meta": {
+      "id": "cc-hidden",
+      "name": "CC Hidden Root",
+      "author": "test",
+      "created": "2026-01-01",
+      "updated": "2026-01-01"
+    },
+    "defaults": { "theme": "brand", "mode": "light" },
+    "boards": ["board.json"],
+    "frames": ["frame.json"],
+    "themes": ["brand.theme.json"]
+  }
+}"##,
         );
-        let Some(tree) = plan_to_proto_in(&NodePlan::Node(stack), &col_parent(), 1.0) else {
-            panic!("stack must convert")
+        write(
+            dir,
+            "brand.theme.json",
+            r##"{
+  "Theme": {
+    "name": "brand",
+    "mode": "light",
+    "groups": {
+      "color": {
+        "$type": "color",
+        "tokens": {
+          "surface": { "$value": "#ffffff" },
+          "canvas": { "$value": "#f0f0f2" },
+          "on-surface": { "$value": "#1a1a1a" }
+        }
+      },
+      "text": {
+        "$type": "dimension",
+        "tokens": { "md": { "$value": "15px" } }
+      }
+    }
+  }
+}"##,
+        );
+        write(
+            dir,
+            "board.json",
+            r##"{
+  "Board": {
+    "meta": { "id": "cc", "title": "CC Hidden" },
+    "parent": { "project": "cc-hidden" },
+    "layout": "absolute",
+    "frames": [
+      {
+        "id": "demo",
+        "frame": "frame.json",
+        "position": { "x": 0, "y": 0 }
+      }
+    ]
+  }
+}"##,
+        );
+        write(
+            dir,
+            "frame.json",
+            r##"{
+  "Frame": {
+    "id": "demo",
+    "title": "Demo",
+    "theme": { "name": "brand", "mode": "light" },
+    "viewport": { "width": 320, "height": 200 },
+    "state": {
+      "ui.closed": { "type": "bool", "default": false }
+    },
+    "root": {
+      "id": "root",
+      "type": "container",
+      "visible": "@ui.closed",
+      "props": {
+        "container": {
+          "layout": "column",
+          "width": { "mode": "fixed", "value": 320 },
+          "height": { "mode": "fixed", "value": 200 }
+        }
+      }
+    }
+  }
+}"##,
+        );
+    }
+
+    #[test]
+    fn prototype_content_empty_board_yields_a_canvas_with_zero_placement_children() {
+        // Phase 3: prototype_content is TOTAL — an empty board (zero
+        // placements) still builds a canvas whose content root has zero
+        // placement children; no fallback path exists anymore.
+        use crate::{BoardMeta, ParentRef};
+        let workspace = Workspace {
+            boards: vec![(
+                "main.board.json".into(),
+                Board {
+                    schema_version: None,
+                    meta: BoardMeta {
+                        id: "main".into(),
+                        title: None,
+                    },
+                    parent: ParentRef {
+                        project: "app".into(),
+                    },
+                    layout: None,
+                    grid: None,
+                    frames: Vec::new(),
+                },
+            )],
+            ..Workspace::default()
         };
-        let probe = Rc::new(Probe::default());
-        let (handle, view) = open_host_tree(cx, 1.0, probe.clone(), tree).await;
-        cx.update_window(handle, |_view, window, cx| {
-            window.render_frame(cx);
-            let logical_at_1 = probe.logical_rects.borrow().clone();
-            let screen_at_1 = probe.screen_rects.borrow().clone();
-            let rect = |p: &str| {
-                logical_at_1
-                    .iter()
-                    .find(|(path, _)| path == p)
-                    .map(|(_, r)| *r)
-                    .unwrap_or_else(|| panic!("missing logical rect for {p}"))
-            };
-            // Center anchor: the wrapper fills the stack box (200x100)
-            // and the 20x10 child is centered at (90, 45).
-            let wrapper_a = rect("root/stack/a/stack-wrap");
-            assert_eq!(wrapper_a.size.width.as_f32(), 200.0);
-            assert_eq!(wrapper_a.size.height.as_f32(), 100.0);
-            let child_a = rect("root/stack/a");
-            assert!(
-                (child_a.origin.x.as_f32() - 90.0).abs() < 0.01
-                    && (child_a.origin.y.as_f32() - 45.0).abs() < 0.01,
-                "center anchor must center the child: {:?}",
-                child_a.origin
-            );
-            // Parent anchor: the 30x10 child sits at the corner offset
-            // (10, 20).
-            let child_b = rect("root/stack/b");
-            assert!(
-                (child_b.origin.x.as_f32() - 10.0).abs() < 0.01
-                    && (child_b.origin.y.as_f32() - 20.0).abs() < 0.01,
-                "parent anchor must sit at the corner offset: {:?}",
-                child_b.origin
-            );
-            // Center + offset: pure center would be (95, 45); the inner
-            // relative wrapper shifts the 10x10 child by exactly (5, 5).
-            let child_c = rect("root/stack/c");
-            assert!(
-                (child_c.origin.x.as_f32() - 100.0).abs() < 0.01
-                    && (child_c.origin.y.as_f32() - 50.0).abs() < 0.01,
-                "center offset must shift through the relative wrapper: {:?}",
-                child_c.origin
-            );
-
-            // Zoom-only change: logical bounds identical, screen rects
-            // scale by the factor (the paint-only zoom invariant).
-            view.update(cx, |v, cx| {
-                v.canvas.set_scale(2.0);
-                cx.notify();
-            });
-            window.render_frame(cx);
-            assert_eq!(
-                probe.logical_rects.borrow().clone(),
-                logical_at_1,
-                "logical bounds must not change with zoom alone"
-            );
-            for ((p1, r1), (p2, r2)) in screen_at_1.iter().zip(probe.screen_rects.borrow().iter()) {
-                assert_eq!(p1, p2);
-                assert!(
-                    (r2.size.width.as_f32() - r1.size.width.as_f32() * 2.0).abs() < 0.01,
-                    "width must scale: {r1:?} -> {r2:?}"
-                );
-                assert!(
-                    (r2.size.height.as_f32() - r1.size.height.as_f32() * 2.0).abs() < 0.01,
-                    "height must scale: {r1:?} -> {r2:?}"
-                );
-            }
-        })
-        .unwrap();
-    }
-
-    #[gpui_kit::test]
-    async fn scaled_hitboxes_align_with_scaled_geometry(cx: &mut gpui_kit::TestAppContext) {
-        use gpui_kit::test::TestWindowExt as _;
-
-        let probe = Rc::new(Probe::default());
-        let (handle, _view) = open_host(cx, 2.0, probe.clone()).await;
-
-        cx.update_window(handle, |_view, window, cx| {
-            window.render_frame(cx);
-            let hitboxes = probe.hitboxes.borrow().clone();
-            assert_eq!(hitboxes.len(), 2, "one hitbox per node");
-            let screen = probe.screen_rects.borrow().clone();
-            // Every hitbox matches its node's scaled screen rect exactly.
-            for (hitbox, (_path, rect)) in hitboxes.iter().zip(screen.iter()) {
-                assert_eq!(hitbox.bounds, *rect, "hitbox must equal the scaled rect");
-            }
-            // At scale 2.0 the box node's screen rect is twice its logical
-            // size (element origin cancels in the size ratio).
-            let logical = probe.logical_rects.borrow().clone();
-            let (_, logical_box) = logical.iter().find(|(p, _)| p == "root/box").expect("box");
-            let (_, screen_box) = screen.iter().find(|(p, _)| p == "root/box").expect("box");
-            assert!(
-                (screen_box.size.width.as_f32() - logical_box.size.width.as_f32() * 2.0).abs()
-                    < 0.01,
-                "box width must be scaled 2x: {logical_box:?} -> {screen_box:?}"
-            );
-
-            // Pointer hit-testing: a point inside the scaled box rect but
-            // outside the text must hit the box's hitbox and not the text
-            // hitbox (GPUI hit-testing against the scaled bounds).
-            let text_rect = screen
-                .iter()
-                .find(|(p, _)| p == "root/box/text")
-                .map(|(_, r)| *r)
-                .expect("text rect");
-            let box_rect = *screen_box;
-            // A point in the box but outside the text (bottom-right area).
-            let probe_point = point(
-                px(box_rect.origin.x.as_f32() + box_rect.size.width.as_f32() - 2.0),
-                px(box_rect.origin.y.as_f32() + box_rect.size.height.as_f32() - 2.0),
-            );
-            assert!(
-                !text_rect.contains(&probe_point),
-                "probe point must be outside text"
-            );
-            let hitbox_at = |path: &str| {
-                hitboxes
-                    .iter()
-                    .zip(screen.iter())
-                    .find(|(_, (p, _))| p == path)
-                    .map(|(h, _)| h.clone())
-                    .unwrap_or_else(|| panic!("hitbox for {path}"))
-            };
-            let box_hitbox = hitbox_at("root/box");
-            let text_hitbox = hitbox_at("root/box/text");
-            assert!(
-                box_hitbox.is_hovered_at(probe_point, window),
-                "scaled point must hit the scaled box hitbox"
-            );
-            assert!(
-                !text_hitbox.is_hovered_at(probe_point, window),
-                "scaled point outside the text must not hit the text hitbox"
-            );
-        })
-        .unwrap();
-    }
-
-    #[gpui_kit::test]
-    async fn pointer_input_routes_to_the_scaled_hitbox(cx: &mut gpui_kit::TestAppContext) {
-        use gpui_kit::test::TestWindowExt as _;
-        use gpui_kit::{InputEvent as _, Modifiers, MouseMoveEvent};
-
-        let probe = Rc::new(Probe::default());
-        let (handle, _view) = open_host(cx, 4.0, probe.clone()).await;
-
-        cx.update_window(handle, |_view, window, cx| {
-            window.render_frame(cx);
-            let screen = probe.screen_rects.borrow().clone();
-            let (_, box_rect) = screen.iter().find(|(p, _)| p == "root/box").expect("box");
-            let box_rect = *box_rect;
-            // Target the center of the SCALED box rect.
-            let target = point(
-                px(box_rect.origin.x.as_f32() + box_rect.size.width.as_f32() / 2.0),
-                px(box_rect.origin.y.as_f32() + box_rect.size.height.as_f32() / 2.0),
-            );
-            window.dispatch_event(
-                MouseMoveEvent {
-                    position: target,
-                    pressed_button: None,
-                    modifiers: Modifiers::default(),
-                }
-                .to_platform_input(),
-                cx,
-            );
-            window.render_frame(cx);
-            // After the move, the hitbox under the pointer is the scaled
-            // box hitbox (hit-testing used the scaled bounds).
-            let hitboxes = probe.hitboxes.borrow().clone();
-            let box_hitbox = hitboxes
-                .iter()
-                .zip(screen.iter())
-                .find(|(_, (p, _))| p == "root/box")
-                .map(|(h, _)| h.clone())
-                .expect("box hitbox");
-            assert!(
-                box_hitbox.is_hovered(window),
-                "the box hitbox under the scaled pointer must be hovered"
-            );
-        })
-        .unwrap();
-    }
-
-    #[gpui_kit::test]
-    async fn chip_stays_screen_space_and_unclipped_across_zoom(cx: &mut gpui_kit::TestAppContext) {
-        use gpui_kit::test::TestWindowExt as _;
-        // Item 4: the rect-only label chip keeps a constant SCREEN size
-        // at every zoom (the anchor scales with the placement, the size
-        // does not) and is NOT clipped by the placement rect —
-        // production's `placement_rect_element` has no overflow clip.
-        let probe = Rc::new(Probe::default());
+        let project = LoadedProject {
+            themes: crate::ThemeSet::new(&workspace.themes).expect("empty theme set"),
+            workspace,
+        };
+        let board = board_of(&project, "main.board.json");
+        let rects = super::super::board_canvas::placement_rects(&project.workspace, board);
+        assert!(rects.is_empty());
         let colors = gpui_kit::component::ColorTokens::light();
-        let rect = super::super::board_canvas::PlacementRect {
-            id: "p".into(),
-            x: 20.0,
-            y: 20.0,
-            w: 60.0,
-            h: 30.0,
-            label: "unresolved frame: missing.frame.json".into(),
-            resolved: false,
-        };
-        let fill = super::super::board_canvas::SURFACE_FILL_FALLBACK;
-        let mut root_style = base_style();
-        root_style.display = Display::Flex;
-        root_style.flex_direction = FlexDirection::Column;
-        root_style.size = size(Length::from(px(400.0)), Length::from(px(300.0)));
-        let tree = ProtoNode::Box(ProtoBox {
-            path: "content".into(),
-            style: root_style,
-            background: None,
-            border: None,
-            radius: 0.0,
-            shadows: Vec::new(),
-            clip_children: true,
-            scroll: None,
-            children: vec![ProtoNode::Box(unresolved_placement_proto_box(
-                "pre:", &rect, fill, &colors,
-            ))],
+        let built_before = PROTOTYPE_CANVAS_BUILT.with(|c| c.get());
+        let canvas = with_test_registry("main.board.json", |scrolls| {
+            prototype_content(
+                &project,
+                board,
+                "main.board.json",
+                &rects,
+                1.0,
+                1000.0,
+                1000.0,
+                7,
+                &colors,
+                scrolls,
+            )
         });
-        let (handle, view) = open_host_tree(cx, 1.0, probe.clone(), tree).await;
-        let placement_path = "pre:/placement".to_string();
-        let chip_path = namespaced_element_id("pre:", "placement-label");
-
-        cx.update_window(handle, |_view, window, cx| {
-            window.render_frame(cx);
-            let screen_at_1 = probe.screen_rects.borrow().clone();
-            let chip_at_1 = screen_at_1
-                .iter()
-                .find(|(p, _)| p == &chip_path)
-                .map(|(_, r)| *r)
-                .expect("chip screen rect at scale 1");
-            let placement_at_1 = screen_at_1
-                .iter()
-                .find(|(p, _)| p == &placement_path)
-                .map(|(_, r)| *r)
-                .expect("placement screen rect at scale 1");
-            let clips_at_1 = probe.paint_clips.borrow().clone();
-            let chip_clip_at_1 = clips_at_1
-                .iter()
-                .find(|(p, _)| p == &chip_path)
-                .map(|(_, r)| *r)
-                .expect("chip paint clip at scale 1");
-
-            // Zoom-only change.
-            view.update(cx, |v, cx| {
-                v.canvas.set_scale(2.0);
-                cx.notify();
-            });
-            window.render_frame(cx);
-
-            let screen_at_2 = probe.screen_rects.borrow().clone();
-            let chip_at_2 = screen_at_2
-                .iter()
-                .find(|(p, _)| p == &chip_path)
-                .map(|(_, r)| *r)
-                .expect("chip screen rect at scale 2");
-            let placement_at_2 = screen_at_2
-                .iter()
-                .find(|(p, _)| p == &placement_path)
-                .map(|(_, r)| *r)
-                .expect("placement screen rect at scale 2");
-
-            // SIZE is invariant across zoom (screen-space constant)…
-            assert_eq!(
-                chip_at_1.size, chip_at_2.size,
-                "chip size must not scale with zoom"
-            );
-            // …while the ANCHOR scales exactly like the placement's own
-            // screen origin (chip = placement origin + constant inset).
-            let chip_delta = (
-                chip_at_2.origin.x.as_f32() - chip_at_1.origin.x.as_f32(),
-                chip_at_2.origin.y.as_f32() - chip_at_1.origin.y.as_f32(),
-            );
-            let placement_delta = (
-                placement_at_2.origin.x.as_f32() - placement_at_1.origin.x.as_f32(),
-                placement_at_2.origin.y.as_f32() - placement_at_1.origin.y.as_f32(),
-            );
-            assert_eq!(
-                chip_delta, placement_delta,
-                "chip anchor must scale exactly like the placement origin"
-            );
-            assert!(
-                chip_delta.0 > 0.0 && chip_delta.1 > 0.0,
-                "zoom 1→2 must move the anchor outward"
-            );
-            // The chip is NOT clipped by the 60x30 placement rect: its
-            // paint clip is the content root mask (400x300 logical,
-            // scaled), which is far larger than the placement.
-            assert_eq!(
-                chip_clip_at_1.size,
-                size(px(400.0), px(300.0)),
-                "chip paints under the content root mask, not the placement rect"
-            );
-            let clips_at_2 = probe.paint_clips.borrow().clone();
-            let chip_clip_at_2 = clips_at_2
-                .iter()
-                .find(|(p, _)| p == &chip_path)
-                .map(|(_, r)| *r)
-                .expect("chip paint clip at scale 2");
-            assert_eq!(chip_clip_at_2.size, size(px(800.0), px(600.0)));
-            // The chip is wider than the placement rect (long label) and
-            // still paints — proof the overflow is not clipped away.
-            assert!(
-                chip_at_1.size.width.as_f32() > rect.w,
-                "long label chip overflows the placement rect"
-            );
-        })
-        .unwrap();
+        assert_eq!(
+            PROTOTYPE_CANVAS_BUILT.with(|c| c.get()),
+            built_before + 1,
+            "an empty board still builds a canvas"
+        );
+        let root = canvas_root(&canvas);
+        assert_eq!(
+            root.children.len(),
+            0,
+            "empty board: zero placement children"
+        );
     }
 
-    #[gpui_kit::test]
-    async fn placements_paint_and_hit_in_board_order(cx: &mut gpui_kit::TestAppContext) {
-        use gpui_kit::test::TestWindowExt as _;
-        // Item 4: paint/hit order = tree order = board order. Overlapping
-        // placements: the later one paints on top; a rect-only chip
-        // paints inside its own placement's subtree (after its
-        // background, before its outline overlay).
-        let probe = Rc::new(Probe::default());
+    #[test]
+    fn prototype_content_hidden_root_placement_converts_without_panic() {
+        // Phase 3: a hidden root converts through prototype_content via
+        // the content-empty arm (the placement renders as outline + fill
+        // only) — totality covers hidden roots, never a panic.
+        let tmp = std::env::temp_dir().join(format!("proto-cc-hidden-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        write_hidden_root_project(&tmp);
+        let project = load_project_dir(&tmp);
+        let board = board_of(&project, "board.json");
+        let rects = super::super::board_canvas::placement_rects(&project.workspace, board);
         let colors = gpui_kit::component::ColorTokens::light();
-        let fill = super::super::board_canvas::SURFACE_FILL_FALLBACK;
-        let rect_a = super::super::board_canvas::PlacementRect {
-            id: "a".into(),
-            x: 0.0,
-            y: 0.0,
-            w: 100.0,
-            h: 100.0,
-            label: "a".into(),
-            resolved: true,
-        };
-        let rect_b = super::super::board_canvas::PlacementRect {
-            id: "b".into(),
-            x: 50.0,
-            y: 50.0,
-            w: 100.0,
-            h: 100.0,
-            label: "b".into(),
-            resolved: true,
-        };
-        let rect_c = super::super::board_canvas::PlacementRect {
-            id: "c".into(),
-            x: 25.0,
-            y: 25.0,
-            w: 40.0,
-            h: 20.0,
-            label: "unresolved frame: c.frame.json".into(),
-            resolved: false,
-        };
-        let leaf = || {
-            ProtoNode::Group(ProtoGroup {
-                path: "leaf".into(),
-                style: base_style(),
-                children: vec![],
-            })
-        };
-        let mut root_style = base_style();
-        root_style.display = Display::Flex;
-        root_style.flex_direction = FlexDirection::Column;
-        root_style.size = size(Length::from(px(400.0)), Length::from(px(300.0)));
-        let tree = ProtoNode::Box(ProtoBox {
-            path: "content".into(),
-            style: root_style,
-            background: None,
-            border: None,
-            radius: 0.0,
-            shadows: Vec::new(),
-            clip_children: true,
-            scroll: None,
-            children: vec![
-                ProtoNode::Box(placement_proto_box("pa:", &rect_a, fill, &colors, leaf())),
-                ProtoNode::Box(placement_proto_box("pb:", &rect_b, fill, &colors, leaf())),
-                ProtoNode::Box(unresolved_placement_proto_box(
-                    "pc:", &rect_c, fill, &colors,
-                )),
-            ],
+        let canvas = with_test_registry("board.json", |scrolls| {
+            prototype_content(
+                &project,
+                board,
+                "board.json",
+                &rects,
+                1.0,
+                1000.0,
+                1000.0,
+                1,
+                &colors,
+                scrolls,
+            )
         });
-        let (handle, _view) = open_host_tree(cx, 1.0, probe.clone(), tree).await;
-        let chip_path = namespaced_element_id("pc:", "placement-label");
-
-        cx.update_window(handle, |_view, window, cx| {
-            window.render_frame(cx);
-            // Paint order: background quads in tree order (root content
-            // box first, then placements in board order — later siblings
-            // on top).
-            let order = probe.paint_order.borrow().clone();
-            let backgrounds: Vec<&str> = order
-                .iter()
-                .filter(|(_, phase)| *phase == PaintPhase::BoxBackground)
-                .map(|(p, _)| p.as_str())
-                .collect();
-            assert_eq!(
-                backgrounds,
-                vec!["content", "pa:/placement", "pb:/placement", "pc:/placement"],
-                "backgrounds paint in tree/board order"
-            );
-            // The chip paints inside c's subtree: after c's background
-            // and before c's screen-space outline overlay.
-            let pos = |path: &str, phase: PaintPhase| {
-                order
-                    .iter()
-                    .position(|(p, ph)| p == path && *ph == phase)
-                    .unwrap_or_else(|| panic!("missing {phase:?} for {path}"))
-            };
-            let c_bg = pos("pc:/placement", PaintPhase::BoxBackground);
-            let chip_bg = pos(&chip_path, PaintPhase::ChromeChip);
-            let c_outline = pos("pc:/placement", PaintPhase::ChromeOverlay);
-            assert!(
-                c_bg < chip_bg && chip_bg < c_outline,
-                "chip must paint after its placement background and before its outline"
-            );
-            // Hit/screen-rect insertion order = tree order (reverse
-            // hit-test gives later siblings priority).
-            let screen_rects = probe.screen_rects.borrow();
-            let screen_paths: Vec<&str> = screen_rects.iter().map(|(p, _)| p.as_str()).collect();
-            let index_of = |path: &str| {
-                screen_paths
-                    .iter()
-                    .position(|p| *p == path)
-                    .unwrap_or_else(|| panic!("missing screen rect for {path}"))
-            };
-            assert!(index_of("pa:/placement") < index_of("pb:/placement"));
-            assert!(index_of("pb:/placement") < index_of("pc:/placement"));
-            assert!(index_of("pc:/placement") < index_of(&chip_path));
-        })
-        .unwrap();
+        let root = canvas_root(&canvas);
+        assert_eq!(root.children.len(), 1);
+        let ProtoNode::Box(placement) = &root.children[0] else {
+            panic!("placement must be a box")
+        };
+        // The content-empty arm: one inert empty Group child.
+        assert_eq!(placement.children.len(), 1);
+        let ProtoNode::Group(group) = &placement.children[0] else {
+            panic!("hidden root must render the content-empty group")
+        };
+        assert!(group.path.ends_with("/content-empty"));
+        assert!(group.children.is_empty());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     /// Write a minimal temp project with TWO placements: `p-good`
-    /// (convertible column root) and `p-unsupported` (text root carrying
-    /// box paint — outside the prototype envelope since item 5 brought
-    /// scrolling inside), for the mixed-board fallback tests.
+    /// (convertible column root) and `p-unsupported` (a painted text
+    /// root — the fixture id is historical; painted text roots convert
+    /// through the painted-text path since the envelope skip was
+    /// removed), for the mixed-board conversion tests.
     fn write_mixed_project(dir: &std::path::Path) {
         fn write(dir: &std::path::Path, name: &str, content: &str) {
             std::fs::write(dir.join(name), content).unwrap();
@@ -7217,7 +6262,7 @@ mod tests {
       "id": "root",
       "type": "text",
       "props": {
-        "text": { "content": "unsupported root", "size": "$text.md" }
+        "text": { "content": "painted root", "size": "$text.md" }
       },
       "style": { "background": "$color.surface", "color": "$color.on-surface" }
     }
@@ -7227,52 +6272,53 @@ mod tests {
     }
 
     #[test]
-    fn prototype_content_returns_none_when_no_placement_is_renderable() {
-        // Item 4: whole-board fallback to production ONLY when zero
-        // placements are renderable. The unsupported-root project has a
-        // single resolved placement whose root is a text leaf carrying
-        // box paint (outside the envelope) — not renderable.
-        let tmp = std::env::temp_dir().join(format!("proto-cc-zero-{}", std::process::id()));
+    fn prototype_content_supports_a_painted_text_root() {
+        let tmp = std::env::temp_dir().join(format!("proto-cc-painted-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
-        write_unsupported_root_project(&tmp);
+        write_painted_text_root_project(&tmp);
         let project = load_project_dir(&tmp);
         let board = board_of(&project, "board.json");
         let rects = super::super::board_canvas::placement_rects(&project.workspace, board);
         let colors = gpui_kit::component::ColorTokens::light();
         let built_before = PROTOTYPE_CANVAS_BUILT.with(|c| c.get());
-        assert!(
-            with_test_registry("board.json", |scrolls| {
-                prototype_content(
-                    &project,
-                    board,
-                    "board.json",
-                    &rects,
-                    1.0,
-                    1000.0,
-                    1000.0,
-                    1,
-                    &colors,
-                    scrolls,
-                )
-            })
-            .is_none(),
-            "zero renderable placements must fall back to production"
-        );
-        assert_eq!(
-            PROTOTYPE_CANVAS_BUILT.with(|c| c.get()),
-            built_before,
-            "no CustomCanvas may be built on the whole-board fallback"
-        );
+        let canvas = with_test_registry("board.json", |scrolls| {
+            prototype_content(
+                &project,
+                board,
+                "board.json",
+                &rects,
+                1.0,
+                1000.0,
+                1000.0,
+                1,
+                &colors,
+                scrolls,
+            )
+        });
+        assert_eq!(PROTOTYPE_CANVAS_BUILT.with(|c| c.get()), built_before + 1);
+
+        let root = canvas_root(&canvas);
+        let ProtoNode::Box(placement) = &root.children[0] else {
+            panic!("placement must be a box");
+        };
+        let ProtoNode::Box(painted) = &placement.children[0] else {
+            panic!("painted root must retain its outer box");
+        };
+        assert!(painted.background.is_some());
+        let ProtoNode::Group(column) = &painted.children[0] else {
+            panic!("painted root must retain its inner column");
+        };
+        let ProtoNode::Text(text) = &column.children[0] else {
+            panic!("painted root must retain its text");
+        };
+        assert_eq!(text.content, SharedString::from("painted root"));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
-    fn prototype_content_mixed_board_renders_identified_fallback_and_diagnostic() {
-        // Item 4: with at least one renderable placement, ALL placements
-        // are included in board order; the non-convertible resolved root
-        // gets an identified fallback inside its placement plus a
-        // PrototypeUnsupported diagnostic with a stable path, pushed
-        // before the per-placement log.
+    fn prototype_content_mixed_board_preserves_painted_text_root() {
+        // Every placement remains in board order, and a painted text root
+        // renders directly instead of producing a fallback diagnostic.
         let tmp = std::env::temp_dir().join(format!("proto-cc-mixed-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         write_mixed_project(&tmp);
@@ -7281,43 +6327,40 @@ mod tests {
         let rects = super::super::board_canvas::placement_rects(&project.workspace, board);
         let colors = gpui_kit::component::ColorTokens::light();
 
-        // build_placement level: the unsupported root is not renderable
-        // and carries the PrototypeUnsupported diagnostic with the
-        // stable root path.
         let id_prefix = placement_id_prefix(5, "board.json", "p-unsupported");
         let build = build_placement(&project, &id_prefix, &board.frames[1], &rects[1], &colors);
-        assert!(!build.renderable, "unsupported root is not renderable");
-        let unsupported = build
-            .diags
-            .of_kind(super::super::diagnostics::DiagnosticKind::PrototypeUnsupported);
-        assert_eq!(unsupported.len(), 1, "exactly one fallback diagnostic");
-        assert_eq!(unsupported[0].node_path(), "root", "stable root path");
-        // The fallback node is an identified placeholder inside the
-        // placement box.
+        assert!(
+            build
+                .diags
+                .of_kind(super::super::diagnostics::DiagnosticKind::PrototypeUnsupported)
+                .is_empty()
+        );
         let ProtoNode::Box(placement_box) = &build.node else {
             panic!("placement node must be a box")
         };
-        let ProtoNode::Box(fallback) = &placement_box.children[0] else {
-            panic!("fallback must be a placeholder box")
+        let ProtoNode::Box(painted) = &placement_box.children[0] else {
+            panic!("painted root must retain its outer box")
         };
-        assert!(
-            fallback.path.ends_with("unsupported-root"),
-            "fallback carries the identified placeholder path: {}",
-            fallback.path
-        );
+        assert!(painted.background.is_some());
+        let ProtoNode::Group(column) = &painted.children[0] else {
+            panic!("painted root must retain its inner column")
+        };
+        let ProtoNode::Text(text) = &column.children[0] else {
+            panic!("painted root must retain its text")
+        };
+        assert_eq!(text.content, SharedString::from("painted root"));
 
-        // The good placement is renderable with no fallback diagnostic.
+        // The good placement converts with no fallback diagnostic.
         let good_prefix = placement_id_prefix(5, "board.json", "p-good");
         let good = build_placement(&project, &good_prefix, &board.frames[0], &rects[0], &colors);
-        assert!(good.renderable);
         assert!(
             good.diags
                 .of_kind(super::super::diagnostics::DiagnosticKind::PrototypeUnsupported)
                 .is_empty()
         );
 
-        // prototype_content level: the mixed board still builds a canvas
-        // with BOTH placements in board order.
+        // prototype_content level: the mixed board builds a canvas with
+        // BOTH placements in board order.
         let canvas = with_test_registry("board.json", |scrolls| {
             prototype_content(
                 &project,
@@ -7331,8 +6374,7 @@ mod tests {
                 &colors,
                 scrolls,
             )
-        })
-        .expect("mixed board has one renderable placement");
+        });
         let root = canvas_root(&canvas);
         assert_eq!(root.children.len(), 2);
         let ProtoNode::Box(first) = &root.children[0] else {
@@ -7350,12 +6392,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
-    /// Write a minimal temp project whose ONLY frame root is an
-    /// unsupported prototype root (a text leaf carrying box paint —
-    /// outside the envelope since item 5 brought scrolling inside), so
-    /// `prototype_content` must return `None` and the production
-    /// renderer must keep the board content.
-    fn write_unsupported_root_project(dir: &std::path::Path) {
+    /// Write a minimal temp project whose only frame root is a text leaf
+    /// carrying box paint, covering the production-compatible painted
+    /// text path through project loading and placement conversion.
+    fn write_painted_text_root_project(dir: &std::path::Path) {
         fn write(dir: &std::path::Path, name: &str, content: &str) {
             std::fs::write(dir.join(name), content).unwrap();
         }
@@ -7435,7 +6475,7 @@ mod tests {
       "id": "root",
       "type": "text",
       "props": {
-        "text": { "content": "unsupported root", "size": "$text.md" }
+        "text": { "content": "painted root", "size": "$text.md" }
       },
       "style": { "background": "$color.surface", "color": "$color.on-surface" }
     }
@@ -7444,105 +6484,8 @@ mod tests {
         );
     }
 
-    #[gpui_kit::test]
-    async fn gated_full_path_selects_custom_canvas_only_for_supported_roots(
-        cx: &mut gpui_kit::TestAppContext,
-    ) {
-        use gpui_kit::test::TestWindowExt as _;
-
-        // Race-free gate: only READS the process-global environment. When
-        // the prototype is disabled this test is a no-op; the
-        // prototype-enabled test run (env var set) exercises the full
-        // gated path through the production CanvasView. Observation is
-        // thread-local, so parallel tests cannot leak into it.
-        if !prototype_enabled() {
-            return;
-        }
-        cx.update(gpui_kit::init);
-        let calls = || PROTOTYPE_CONTENT_CALLS.with(|c| c.get());
-        let built = || PROTOTYPE_CANVAS_BUILT.with(|c| c.get());
-
-        // ONE CanvasView window for both scenarios: scenario 2 re-opens
-        // the same view with the unsupported project, so no second
-        // window can re-render and contaminate the counters.
-        let dir =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/hello_tabs_proto");
-        let (handle, view) = cx
-            .update(move |cx| {
-                gpui_kit::open_window(
-                    gpui_kit::WindowOptions {
-                        window_bounds: Some(gpui_kit::WindowBounds::Windowed(Bounds::new(
-                            Default::default(),
-                            size(px(1400.0), px(900.0)),
-                        ))),
-                        ..Default::default()
-                    },
-                    cx,
-                    move |window, cx| {
-                        let view = cx.new(|cx| crate::canvas::CanvasView::new(window, cx));
-                        let result = crate::canvas::try_open_project(&dir);
-                        view.update(cx, |v, cx| {
-                            v.apply_open_result(&dir, window, cx, result);
-                        });
-                        view
-                    },
-                )
-            })
-            .await
-            .expect("open test window");
-        let handle = handle.into();
-
-        // Scenario 1: a project whose placement root IS supported must
-        // select the custom path — the counters prove the production
-        // hook actually invoked `prototype_content` and built a
-        // CustomCanvas (not merely a render without panic).
-        let (calls_before, built_before) = (calls(), built());
-        cx.update_window(handle, |_any, window, cx| {
-            window.render_frame(cx);
-        })
-        .unwrap();
-        assert!(calls() > calls_before, "hook must invoke prototype_content");
-        assert!(
-            built() > built_before,
-            "supported root must build a CustomCanvas through the hook"
-        );
-
-        // Scenario 2: re-open the SAME view with a project whose ONLY
-        // placement root is unsupported (text leaf with box paint): the hook
-        // still runs (calls increase) but must fall back to the
-        // production renderer (no CustomCanvas built). The project must
-        // actually open first, so the assertion is not vacuous.
-        let tmp = std::env::temp_dir().join(format!("proto-cc-unsupported-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        write_unsupported_root_project(&tmp);
-        cx.update_window(handle, |_any, window, cx| {
-            let result = crate::canvas::try_open_project(&tmp);
-            view.update(cx, |v, cx| {
-                v.apply_open_result(&tmp, window, cx, result);
-            });
-        })
-        .unwrap();
-        let (calls_before, built_before) = (calls(), built());
-        cx.update_window(handle, |_any, window, cx| {
-            assert!(
-                view.read(cx).active_project.is_some(),
-                "unsupported-root project must actually open"
-            );
-            window.render_frame(cx);
-        })
-        .unwrap();
-        assert!(calls() > calls_before, "hook must invoke prototype_content");
-        assert_eq!(
-            built(),
-            built_before,
-            "unsupported root must fall back to the production renderer"
-        );
-        let _ = std::fs::remove_dir_all(&tmp);
-    }
-
     // -- Item 5: inner scrolling + scrollbars + Wave A2 routing --
-
-    use super::super::frame_render::ScrollbarPaint;
+    use super::super::frame_plan::ScrollbarPaint;
     use super::super::presentation::ScrollbarVisibility;
 
     /// Item 5: convert a scrolling column plan (fixed w×h viewport with
@@ -7691,7 +6634,7 @@ mod tests {
         // composite defaults to Hover, auto → Hover, always → Always;
         // colors carry the accumulated opacity and width/radius stay
         // LOGICAL px (scaled only at native scrollbar creation).
-        use super::super::frame_render::ScrollbarPaint;
+        use super::super::frame_plan::ScrollbarPaint;
         let bar = |visibility| {
             Some(ScrollbarPaint {
                 thumb: Some(gpui_kit::rgb(0x888888)),
@@ -7773,391 +6716,6 @@ mod tests {
             custom_canvas_element_id(1, "board.json")
         );
         assert_eq!(a, namespaced_element_id("prefix/root/a", "scrollbar"));
-    }
-
-    #[gpui_kit::test]
-    async fn scroller_publishes_metrics_clamps_and_maps_children_with_offset(
-        cx: &mut gpui_kit::TestAppContext,
-    ) {
-        use gpui_kit::test::TestWindowExt as _;
-        // Item 5: a custom scroller publishes viewport/max (SCREEN px),
-        // re-clamps its retained handle into [-max, 0] BEFORE mapping
-        // children, and shifts descendants by the handle offset while
-        // the scroller itself stays put.
-        let (tree, scroll) = scroller_tree(
-            "root",
-            100.0,
-            100.0,
-            &[100.0, 100.0, 100.0],
-            Scroll::Vertical,
-            None,
-        );
-        let handle = scroll.handle.clone();
-        let metrics = scroll.metrics.clone();
-        let probe = Rc::new(Probe::default());
-        let (win, _view) = open_host_tree(cx, 1.0, probe.clone(), tree).await;
-        cx.update_window(win, |_view, window, cx| {
-            window.render_frame(cx);
-            // Content union 300 logical px in a 100px viewport -> max 200.
-            assert_eq!(metrics.max_offset.borrow().y, px(200.0));
-            assert_eq!(metrics.max_offset.borrow().x, px(0.0));
-            let screen = probe.screen_rects.borrow().clone();
-            let (_, root_rect) = screen.iter().find(|(p, _)| p == "root").expect("root");
-            assert_eq!(*metrics.viewport.borrow(), *root_rect);
-            let (_, c2) = screen.iter().find(|(p, _)| p == "root/c2").expect("c2");
-            assert_eq!(c2.origin.y, root_rect.origin.y + px(200.0));
-            // Scroll down 50 SCREEN px: descendants shift, root stays.
-            handle.set_offset(point(px(0.0), px(-50.0)));
-            window.render_frame(cx);
-            let screen = probe.screen_rects.borrow().clone();
-            let (_, root_rect2) = screen.iter().find(|(p, _)| p == "root").expect("root");
-            let (_, c0) = screen.iter().find(|(p, _)| p == "root/c0").expect("c0");
-            let (_, c2b) = screen.iter().find(|(p, _)| p == "root/c2").expect("c2");
-            assert_eq!(*root_rect2, *root_rect, "the scroller itself never moves");
-            assert_eq!(c0.origin.y, root_rect.origin.y - px(50.0));
-            assert_eq!(c2b.origin.y, root_rect.origin.y + px(150.0));
-            // Re-clamp: an offset beyond the max is pulled back to -max
-            // BEFORE the children are mapped.
-            handle.set_offset(point(px(0.0), px(-500.0)));
-            window.render_frame(cx);
-            assert_eq!(handle.offset().y, px(-200.0));
-            let screen = probe.screen_rects.borrow().clone();
-            let (_, c0c) = screen.iter().find(|(p, _)| p == "root/c0").expect("c0");
-            assert_eq!(c0c.origin.y, root_rect.origin.y - px(200.0));
-        })
-        .unwrap();
-    }
-
-    #[gpui_kit::test]
-    async fn scroller_max_and_reclamp_follow_zoom_and_content_changes(
-        cx: &mut gpui_kit::TestAppContext,
-    ) {
-        use gpui_kit::test::TestWindowExt as _;
-        // Item 5: the published max scales with the zoom (logical max ×
-        // scale) and the handle is re-clamped every prepaint when the max
-        // shrinks — zoom-out and content changes included (the native
-        // div prepaint never runs for a custom scroller).
-        let (tree, scroll) = scroller_tree(
-            "root",
-            100.0,
-            100.0,
-            &[100.0, 100.0, 100.0],
-            Scroll::Vertical,
-            None,
-        );
-        let handle = scroll.handle.clone();
-        let metrics = scroll.metrics.clone();
-        let probe = Rc::new(Probe::default());
-        let canvas = make_canvas_tree(2.0, probe.clone(), tree);
-        let (win, view) = open_host_canvas(cx, canvas).await;
-        cx.update_window(win, |_view, window, cx| {
-            window.render_frame(cx);
-            // Scale 2: logical max 200 -> SCREEN max 400.
-            assert_eq!(metrics.max_offset.borrow().y, px(400.0));
-            handle.set_offset(point(px(0.0), px(-300.0)));
-            window.render_frame(cx);
-            assert_eq!(handle.offset().y, px(-300.0), "within the scale-2 max");
-            // Zoom out to 1: max halves to 200 -> re-clamp.
-            view.update(cx, |v, cx| {
-                v.canvas.set_scale(1.0);
-                cx.notify();
-            });
-            window.render_frame(cx);
-            assert_eq!(metrics.max_offset.borrow().y, px(200.0));
-            assert_eq!(handle.offset().y, px(-200.0), "re-clamped on zoom-out");
-            // Content shrink (2 children instead of 3): max 100. The new
-            // tree carries FRESH standalone state (this host has no
-            // registry — production wires the retained state back in via
-            // patch_scroll_handles), so drive the NEW scroller's shared
-            // Rc state, exactly like the production registry would.
-            let (tree2, scroll2) = scroller_tree(
-                "root",
-                100.0,
-                100.0,
-                &[100.0, 100.0],
-                Scroll::Vertical,
-                None,
-            );
-            let handle2 = scroll2.handle.clone();
-            let metrics2 = scroll2.metrics.clone();
-            view.update(cx, |v, cx| {
-                v.canvas.set_root(tree2);
-                cx.notify();
-            });
-            handle2.set_offset(point(px(0.0), px(-500.0)));
-            window.render_frame(cx);
-            assert_eq!(metrics2.max_offset.borrow().y, px(100.0));
-            assert_eq!(
-                handle2.offset().y,
-                px(-100.0),
-                "re-clamped on content shrink"
-            );
-        })
-        .unwrap();
-    }
-
-    #[gpui_kit::test]
-    async fn nested_scrollers_sum_offsets_and_sequences_order_board_parent_child(
-        cx: &mut gpui_kit::TestAppContext,
-    ) {
-        use gpui_kit::test::TestWindowExt as _;
-        // Item 5: nested scrollers sum their SCREEN offsets (the inner
-        // scroller itself moves only with the OUTER offset; its children
-        // with outer + inner), and owner-hitbox sequences allocate in
-        // tree order against the shared counter: board < parent < child.
-        let inner_children: Vec<NodePlan> = (0..3)
-            .map(|i| {
-                NodePlan::Node(box_plan(
-                    &format!("root/inner/c{i}"),
-                    100.0,
-                    100.0,
-                    Layout::Column,
-                    None,
-                    vec![],
-                ))
-            })
-            .collect();
-        let mut inner_plan = box_plan(
-            "root/inner",
-            100.0,
-            100.0,
-            Layout::Column,
-            None,
-            inner_children,
-        );
-        inner_plan.layout.as_mut().unwrap().scroll = Scroll::Vertical;
-        let mut outer_plan = box_plan(
-            "root",
-            100.0,
-            100.0,
-            Layout::Column,
-            None,
-            vec![
-                NodePlan::Node(inner_plan),
-                NodePlan::Node(box_plan(
-                    "root/s1",
-                    100.0,
-                    100.0,
-                    Layout::Column,
-                    None,
-                    vec![],
-                )),
-                NodePlan::Node(box_plan(
-                    "root/s2",
-                    100.0,
-                    100.0,
-                    Layout::Column,
-                    None,
-                    vec![],
-                )),
-            ],
-        );
-        outer_plan.layout.as_mut().unwrap().scroll = Scroll::Vertical;
-        let Some(tree) = plan_to_proto_in(&NodePlan::Node(outer_plan), &ParentCtx::Viewport, 1.0)
-        else {
-            panic!("outer scroller must convert")
-        };
-        let outer_scroll = find_scroll_by_path(&tree, "root").expect("outer scroll plan");
-        let inner_scroll = find_scroll_by_path(&tree, "root/inner").expect("inner scroll plan");
-        let counter = Rc::new(Cell::new(0));
-        let board_state = Rc::new(RefCell::new(OwnerHitState::default()));
-        let probe = Rc::new(Probe::default());
-        let canvas = make_canvas_tree(1.0, probe.clone(), tree).with_owner_counter(counter.clone());
-        let (win, _view) = open_board_host(cx, canvas, board_state.clone(), counter.clone()).await;
-        cx.update_window(win, |_view, window, cx| {
-            window.render_frame(cx);
-            let board_seq = board_state.borrow().sequence();
-            let outer_seq = outer_scroll.owner.borrow().sequence();
-            let inner_seq = inner_scroll.owner.borrow().sequence();
-            assert!(
-                board_seq < outer_seq && outer_seq < inner_seq,
-                "sequences must order board < parent < child: {board_seq} {outer_seq} {inner_seq}"
-            );
-            // Nested offsets sum in screen px.
-            outer_scroll.handle.set_offset(point(px(0.0), px(-30.0)));
-            inner_scroll.handle.set_offset(point(px(0.0), px(-20.0)));
-            window.render_frame(cx);
-            let screen = probe.screen_rects.borrow().clone();
-            let (_, root) = screen.iter().find(|(p, _)| p == "root").expect("root");
-            let (_, inner) = screen
-                .iter()
-                .find(|(p, _)| p == "root/inner")
-                .expect("inner");
-            let (_, c0) = screen
-                .iter()
-                .find(|(p, _)| p == "root/inner/c0")
-                .expect("c0");
-            assert_eq!(
-                inner.origin.y,
-                root.origin.y - px(30.0),
-                "the inner scroller moves only with the outer offset"
-            );
-            assert_eq!(
-                c0.origin.y,
-                root.origin.y - px(30.0) - px(20.0),
-                "inner children receive outer + inner offsets"
-            );
-        })
-        .unwrap();
-    }
-
-    #[gpui_kit::test]
-    async fn owner_hitbox_visible_region_is_clipped_by_ancestor_masks(
-        cx: &mut gpui_kit::TestAppContext,
-    ) {
-        use gpui_kit::test::TestWindowExt as _;
-        // Item 5: the router hitbox of a scroller captures the ancestor
-        // content mask at insertion — a scroller placed outside its
-        // ancestor's clip has an empty visible region and cannot capture
-        // pointer points there (the production router invariant).
-        let mut inner_plan = box_plan(
-            "root/inner",
-            100.0,
-            100.0,
-            Layout::Column,
-            None,
-            vec![NodePlan::Node(box_plan(
-                "root/inner/c0",
-                100.0,
-                100.0,
-                Layout::Column,
-                None,
-                vec![],
-            ))],
-        );
-        inner_plan.layout.as_mut().unwrap().scroll = Scroll::Vertical;
-        inner_plan.layout.as_mut().unwrap().margin = [150.0, 0.0, 0.0, 0.0];
-        let mut outer_plan = box_plan(
-            "root",
-            100.0,
-            100.0,
-            Layout::Column,
-            None,
-            vec![NodePlan::Node(inner_plan)],
-        );
-        outer_plan.layout.as_mut().unwrap().scroll = Scroll::Vertical;
-        let Some(tree) = plan_to_proto_in(&NodePlan::Node(outer_plan), &ParentCtx::Viewport, 1.0)
-        else {
-            panic!("outer scroller must convert")
-        };
-        let outer_scroll = find_scroll_by_path(&tree, "root").expect("outer scroll plan");
-        let inner_scroll = find_scroll_by_path(&tree, "root/inner").expect("inner scroll plan");
-        let probe = Rc::new(Probe::default());
-        let (win, _view) = open_host_tree(cx, 1.0, probe.clone(), tree).await;
-        cx.update_window(win, |_view, window, cx| {
-            window.render_frame(cx);
-            let screen = probe.screen_rects.borrow().clone();
-            let (_, root_rect) = screen.iter().find(|(p, _)| p == "root").expect("root");
-            let (_, inner_rect) = screen
-                .iter()
-                .find(|(p, _)| p == "root/inner")
-                .expect("inner");
-            assert!(
-                inner_rect.origin.y >= root_rect.origin.y + root_rect.size.height,
-                "sanity: the inner scroller sits outside the outer clip"
-            );
-            // The inner owner hitbox captured the OUTER clip as its mask.
-            let inner_hitbox = inner_scroll.owner.borrow().hitbox().expect("inner hitbox");
-            assert_eq!(inner_hitbox.bounds, *inner_rect);
-            assert_eq!(
-                inner_hitbox.content_mask.bounds, *root_rect,
-                "inner owner hitbox must capture the ancestor clip"
-            );
-            // A point inside the inner bounds but outside the clip is not
-            // hovered for the inner owner; an interior outer point is.
-            let outside = point(
-                inner_rect.origin.x + px(50.0),
-                inner_rect.origin.y + px(50.0),
-            );
-            assert!(
-                !inner_hitbox.is_hovered_at(outside, window),
-                "clipped-away region must not be hovered"
-            );
-            let outer_hitbox = outer_scroll.owner.borrow().hitbox().expect("outer hitbox");
-            let inside = point(root_rect.origin.x + px(50.0), root_rect.origin.y + px(50.0));
-            assert!(outer_hitbox.is_hovered_at(inside, window));
-        })
-        .unwrap();
-    }
-
-    #[gpui_kit::test]
-    async fn two_scrollers_keep_independent_offsets_and_native_scrollbars(
-        cx: &mut gpui_kit::TestAppContext,
-    ) {
-        use gpui_kit::test::TestWindowExt as _;
-        // Item 5: two sibling scrollers with native scrollbars keep
-        // independent offsets and independent ScrollbarState (stable
-        // namespaced ids); the fresh AnyElement scrollbars are driven
-        // once per frame across repeated frames without panics.
-        let bar = || {
-            Some(ScrollbarPaint {
-                thumb: Some(gpui_kit::rgb(0x888888)),
-                track: Some(gpui_kit::rgb(0x333333)),
-                width: Some(8.0),
-                radius: Some(4.0),
-                visibility: ScrollbarVisibility::Always,
-            })
-        };
-        let mk = |path: &str| {
-            let children: Vec<NodePlan> = (0..3)
-                .map(|i| {
-                    NodePlan::Node(box_plan(
-                        &format!("{path}/c{i}"),
-                        100.0,
-                        100.0,
-                        Layout::Column,
-                        None,
-                        vec![],
-                    ))
-                })
-                .collect();
-            let mut p = box_plan(path, 100.0, 100.0, Layout::Column, None, children);
-            p.layout.as_mut().unwrap().scroll = Scroll::Vertical;
-            p.paint.scrollbar = bar();
-            p
-        };
-        let root_plan = box_plan(
-            "root",
-            200.0,
-            100.0,
-            Layout::Row,
-            None,
-            vec![NodePlan::Node(mk("root/a")), NodePlan::Node(mk("root/b"))],
-        );
-        let Some(tree) = plan_to_proto_in(&NodePlan::Node(root_plan), &ParentCtx::Viewport, 1.0)
-        else {
-            panic!("root must convert")
-        };
-        let a = find_scroll_by_path(&tree, "root/a").expect("a scroll plan");
-        let b = find_scroll_by_path(&tree, "root/b").expect("b scroll plan");
-        assert_ne!(
-            namespaced_element_id(&a.element_id, "scrollbar"),
-            namespaced_element_id(&b.element_id, "scrollbar"),
-            "scrollbar ids must be independent"
-        );
-        let probe = Rc::new(Probe::default());
-        let (win, _view) = open_host_tree(cx, 1.0, probe.clone(), tree).await;
-        cx.update_window(win, |_view, window, cx| {
-            // Two frames: fresh scrollbar AnyElements per frame, state
-            // retained per global id.
-            window.render_frame(cx);
-            window.render_frame(cx);
-            a.handle.set_offset(point(px(0.0), px(-40.0)));
-            b.handle.set_offset(point(px(0.0), px(-10.0)));
-            window.render_frame(cx);
-            assert_eq!(a.handle.offset().y, px(-40.0));
-            assert_eq!(b.handle.offset().y, px(-10.0));
-            assert_eq!(a.metrics.max_offset.borrow().y, px(200.0));
-            assert_eq!(b.metrics.max_offset.borrow().y, px(200.0));
-            let screen = probe.screen_rects.borrow().clone();
-            let (_, ra) = screen.iter().find(|(p, _)| p == "root/a").expect("a");
-            let (_, rb) = screen.iter().find(|(p, _)| p == "root/b").expect("b");
-            let (_, ca) = screen.iter().find(|(p, _)| p == "root/a/c0").expect("a/c0");
-            let (_, cb) = screen.iter().find(|(p, _)| p == "root/b/c0").expect("b/c0");
-            assert_eq!(ca.origin.y, ra.origin.y - px(40.0));
-            assert_eq!(cb.origin.y, rb.origin.y - px(10.0));
-        })
-        .unwrap();
     }
 
     /// Find a scroller's plan inside a built canvas root box.
@@ -8301,11 +6859,11 @@ mod tests {
 
     #[test]
     fn prototype_content_registers_scrollers_with_shared_retained_state() {
-        // Item 5 phase 2: building the canvas registers every scroller in
-        // the shared registry with the custom metrics override and wires
+        // Item 5: building the canvas registers every scroller in the
+        // shared registry with the custom metrics override and wires
         // the RETAINED handle/owner into the tree (Rc-shared with the
-        // entry), while the whole-board fallback performs NO registry
-        // writes (entries stay native-owned).
+        // entry). patch_scroll_handles is the registry's only writer
+        // since the native emitter was deleted.
         let tmp = std::env::temp_dir().join(format!("proto-cc-scroll-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         write_scroll_project(&tmp);
@@ -8332,7 +6890,6 @@ mod tests {
                 &colors,
                 &mut registry,
             )
-            .expect("scrolling root is renderable since item 5")
         };
         let root = canvas_root(&canvas);
         let scroll = find_scroll_in_box(root, "root").expect("scroll plan in tree");
@@ -8359,10 +6916,12 @@ mod tests {
         assert_eq!(entry.mode, OverflowMode::ScrollY);
         assert_eq!(entry.board_path, "board.json");
 
-        // Whole-board fallback: NO registry writes.
-        let tmp2 = std::env::temp_dir().join(format!("proto-cc-scroll-fb-{}", std::process::id()));
+        // A painted text root has no scrollers and must not create
+        // unrelated registry entries.
+        let tmp2 =
+            std::env::temp_dir().join(format!("proto-cc-scroll-painted-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp2);
-        write_unsupported_root_project(&tmp2);
+        write_painted_text_root_project(&tmp2);
         let project2 = load_project_dir(&tmp2);
         let board2 = board_of(&project2, "board.json");
         let rects2 = super::super::board_canvas::placement_rects(&project2.workspace, board2);
@@ -8373,139 +6932,4708 @@ mod tests {
                 board_path: "board.json",
                 owner_counter: Rc::new(Cell::new(0)),
             };
-            assert!(
-                prototype_content(
-                    &project2,
-                    board2,
-                    "board.json",
-                    &rects2,
-                    1.0,
-                    1000.0,
-                    1000.0,
-                    1,
-                    &colors,
-                    &mut registry,
-                )
-                .is_none()
+            prototype_content(
+                &project2,
+                board2,
+                "board.json",
+                &rects2,
+                1.0,
+                1000.0,
+                1000.0,
+                1,
+                &colors,
+                &mut registry,
             );
         }
         assert!(
             entries2.is_empty(),
-            "the whole-board fallback must not write registry entries"
+            "a root without scrollers must not write registry entries"
         );
         let _ = std::fs::remove_dir_all(&tmp);
         let _ = std::fs::remove_dir_all(&tmp2);
     }
 
-    #[gpui_kit::test]
-    async fn scrollbar_thumb_drag_moves_the_shared_handle_and_clamps(
-        cx: &mut gpui_kit::TestAppContext,
-    ) {
-        use gpui_kit::InputEvent as _;
-        use gpui_kit::test::TestWindowExt as _;
-        // Item 5: the native scrollbar driven by the custom canvas moves
-        // the SAME retained handle the router writes (thumb drag),
-        // keeps dragging when the pointer leaves the bar, and clamps at
-        // the published max. Board-pan non-interference is by
-        // construction (the scrollbar listeners stop propagation; the
-        // router's single-owner latch) and is covered at the production
-        // level by the existing router tests — this host has no board.
-        let bar = Some(ScrollbarPaint {
-            thumb: Some(gpui_kit::rgb(0x888888)),
-            track: Some(gpui_kit::rgb(0x333333)),
-            width: Some(8.0),
-            radius: Some(4.0),
-            visibility: ScrollbarVisibility::Always,
+    #[test]
+    fn patch_scroll_handles_reuse_refreshes_mode_and_retains_state() {
+        // On registry-entry REUSE the entry mode is refreshed from the
+        // plan (previously only or_insert_with set it). Unreachable with
+        // static IR — a node's overflow axis never changes between
+        // frames — but pinned so a future dynamic-mode conversion cannot
+        // silently leave a stale mode; the retained handle/owner must
+        // stay shared across the reuse.
+        fn scroll_box(mode: OverflowMode) -> ProtoNode {
+            ProtoNode::Box(ProtoBox {
+                path: "root".into(),
+                style: base_style(),
+                background: None,
+                border: None,
+                radius: 0.0,
+                shadows: Vec::new(),
+                clip_children: true,
+                scroll: Some(ProtoScroll {
+                    registry_key: "root-scroll".into(),
+                    element_id: "root".into(),
+                    mode,
+                    handle: ScrollHandle::new(),
+                    owner: Rc::new(RefCell::new(OwnerHitState::default())),
+                    metrics: CustomScrollMetrics::default(),
+                    padding: [0.0; 4],
+                    scrollbar: None,
+                }),
+                children: Vec::new(),
+            })
+        }
+
+        let mut entries = std::collections::HashMap::new();
+        let (first, second) = {
+            let mut registry = ScrollRegistry {
+                entries: &mut entries,
+                board_path: "board.json",
+                owner_counter: Rc::new(Cell::new(0)),
+            };
+            let mut first = scroll_box(OverflowMode::ScrollY);
+            patch_scroll_handles(&mut first, &mut registry);
+            // Second pass: same registry key, different mode -> REUSE.
+            let mut second = scroll_box(OverflowMode::ScrollX);
+            patch_scroll_handles(&mut second, &mut registry);
+            (first, second)
+        };
+        assert_eq!(entries.len(), 1, "reuse must not create a second entry");
+        let entry = entries.get("root-scroll").expect("registry entry");
+        assert_eq!(
+            entry.mode,
+            OverflowMode::ScrollX,
+            "reuse must refresh the entry mode"
+        );
+        let ProtoNode::Box(first_box) = &first else {
+            panic!("first must be a box")
+        };
+        let ProtoNode::Box(second_box) = &second else {
+            panic!("second must be a box")
+        };
+        let first_scroll = first_box.scroll.as_ref().expect("first scroll plan");
+        let second_scroll = second_box.scroll.as_ref().expect("second scroll plan");
+        // The retained owner state is shared across the reuse.
+        assert!(Rc::ptr_eq(&first_scroll.owner, &second_scroll.owner));
+        assert!(Rc::ptr_eq(&entry.owner, &second_scroll.owner));
+        // The retained handle is shared: writing through the entry is
+        // visible through both trees' plans.
+        entry.handle.set_offset(point(px(0.0), px(-3.0)));
+        assert_eq!(first_scroll.handle.offset().y, px(-3.0));
+        assert_eq!(second_scroll.handle.offset().y, px(-3.0));
+    }
+
+    // ---- Parity audit: missing conversion pinning tests ----
+    // Plain #[test]s (no window), so they run under both the `gui` and
+    // `driver` feature sets. These pin conversion paths a parity audit
+    // found implemented but untested.
+    use super::super::eval::support::{constructed_frame, frame_of, parse_node};
+
+    #[test]
+    fn box_min_max_sizing_conversion_carries_all_four_edges() {
+        // The box converter writes each explicit min/max metric into the
+        // matching min_size/max_size edge of the GPUI style.
+        let mut plan = box_plan("root", 100.0, 50.0, Layout::Column, None, vec![]);
+        plan.min_width = Some(10.0);
+        plan.max_width = Some(200.0);
+        plan.min_height = Some(20.0);
+        plan.max_height = Some(400.0);
+        let Some(ProtoNode::Box(b)) = plan_to_proto_in(&NodePlan::Node(plan), &col_parent(), 1.0)
+        else {
+            panic!("box must convert")
+        };
+        assert_eq!(b.style.min_size.width, Length::from(px(10.0)));
+        assert_eq!(b.style.max_size.width, Length::from(px(200.0)));
+        assert_eq!(b.style.min_size.height, Length::from(px(20.0)));
+        assert_eq!(b.style.max_size.height, Length::from(px(400.0)));
+    }
+
+    #[test]
+    fn text_min_max_sizing_conversion_carries_all_four_edges() {
+        // The text converter applies the same four min/max edges as the
+        // box converter (production's `apply_sizing` parity).
+        let mut plan = text_plan("root", "sized", Some(16.0), None, None, SizeSpec::Hug);
+        plan.min_width = Some(10.0);
+        plan.max_width = Some(200.0);
+        plan.min_height = Some(20.0);
+        plan.max_height = Some(400.0);
+        let Some(ProtoNode::Text(t)) = plan_to_proto_in(&NodePlan::Node(plan), &col_parent(), 1.0)
+        else {
+            panic!("text must convert")
+        };
+        assert_eq!(t.style.min_size.width, Length::from(px(10.0)));
+        assert_eq!(t.style.max_size.width, Length::from(px(200.0)));
+        assert_eq!(t.style.min_size.height, Length::from(px(20.0)));
+        assert_eq!(t.style.max_size.height, Length::from(px(400.0)));
+    }
+
+    #[test]
+    fn box_margin_conversion_carries_each_edge() {
+        // The box converter maps the layout margin [top, right, bottom,
+        // left] onto the GPUI style margin edges in the same order.
+        let mut plan = box_plan("root", 100.0, 50.0, Layout::Column, None, vec![]);
+        plan.layout.as_mut().unwrap().margin = [1.0, 2.0, 3.0, 4.0];
+        let Some(ProtoNode::Box(b)) = plan_to_proto_in(&NodePlan::Node(plan), &col_parent(), 1.0)
+        else {
+            panic!("box must convert")
+        };
+        assert_eq!(b.style.margin.top, Length::from(px(1.0)));
+        assert_eq!(b.style.margin.right, Length::from(px(2.0)));
+        assert_eq!(b.style.margin.bottom, Length::from(px(3.0)));
+        assert_eq!(b.style.margin.left, Length::from(px(4.0)));
+    }
+
+    #[test]
+    fn align_mapping_covers_every_align_variant() {
+        // Every Align arm maps to its production AlignItems counterpart
+        // on a row/column box; no two variants intentionally share a
+        // style, so each mapping is asserted explicitly.
+        for (align, expected) in [
+            (Align::Start, AlignItems::Start),
+            (Align::Center, AlignItems::Center),
+            (Align::End, AlignItems::End),
+            (Align::Stretch, AlignItems::Stretch),
+        ] {
+            let mut plan = box_plan("root", 100.0, 50.0, Layout::Column, None, vec![]);
+            plan.layout.as_mut().unwrap().align = align;
+            let Some(ProtoNode::Box(b)) =
+                plan_to_proto_in(&NodePlan::Node(plan), &col_parent(), 1.0)
+            else {
+                panic!("box must convert")
+            };
+            assert_eq!(
+                b.style.align_items,
+                Some(expected),
+                "align {align:?} must map to {expected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn justify_mapping_covers_every_justify_variant() {
+        // Every Justify arm maps to its production AlignContent
+        // counterpart on a row/column box (Between → SpaceBetween,
+        // Around → SpaceAround); no two variants intentionally share a
+        // style, so each mapping is asserted explicitly.
+        for (justify, expected) in [
+            (Justify::Start, AlignContent::Start),
+            (Justify::Center, AlignContent::Center),
+            (Justify::End, AlignContent::End),
+            (Justify::Between, AlignContent::SpaceBetween),
+            (Justify::Around, AlignContent::SpaceAround),
+        ] {
+            let mut plan = box_plan("root", 100.0, 50.0, Layout::Column, None, vec![]);
+            plan.layout.as_mut().unwrap().justify = justify;
+            let Some(ProtoNode::Box(b)) =
+                plan_to_proto_in(&NodePlan::Node(plan), &col_parent(), 1.0)
+            else {
+                panic!("box must convert")
+            };
+            assert_eq!(
+                b.style.justify_content,
+                Some(expected),
+                "justify {justify:?} must map to {expected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn repeat_expansion_survives_the_custom_conversion_path() {
+        // End-to-end: the shared planner expands the `repeat` prop of
+        // list.frame.json's `item` child (8 inline data rows keyed by
+        // int id) and the custom converter keeps every expanded child
+        // with its typed repeat path, in order, alias bindings intact.
+        let project = example_project("hello_tabs_proto");
+        let frame = frame_of(&project.workspace, "list.frame.json");
+        let ctx = EvalContext::new(
+            &project.workspace,
+            &project.themes,
+            "list.frame.json",
+            frame,
+            None,
+        );
+        let mut diags = super::super::diagnostics::RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "test-prefix", &mut diags);
+        let colors = ColorTokens::light();
+        let Some(ProtoNode::Box(root)) = plan_to_proto_with_colors(
+            &plan,
+            &ParentCtx::Viewport,
+            1.0,
+            ConvertColors {
+                placeholder_text: colors.foreground,
+            },
+        ) else {
+            panic!("frame root must convert")
+        };
+        // root/list is the scroll container; its repeated `item` child
+        // expands into 8 instances with typed domain-key paths.
+        let ProtoNode::Box(list) = &root.children[0] else {
+            panic!("root's first child must be the list box")
+        };
+        assert_eq!(list.path, "root/list");
+        assert_eq!(list.children.len(), 8);
+        for (i, child) in list.children.iter().enumerate() {
+            let ProtoNode::Box(item) = child else {
+                panic!("repeat item must convert to a box")
+            };
+            assert_eq!(
+                item.path,
+                format!("root/list/item[int:{}]", i + 1),
+                "repeat paths must be typed and in order"
+            );
+        }
+        // The repeat alias binding survives conversion: the first
+        // item's label text carries the first row's label.
+        let ProtoNode::Box(item) = &list.children[0] else {
+            panic!("repeat item must convert to a box")
+        };
+        let ProtoNode::Box(body) = &item.children[0] else {
+            panic!("item body must convert to a box")
+        };
+        let ProtoNode::Text(label) = &body.children[0] else {
+            panic!("item label must convert to a text leaf")
+        };
+        assert_eq!(label.content, SharedString::from("First item"));
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+    }
+
+    #[test]
+    fn failed_repeat_expansion_converts_to_an_identified_placeholder() {
+        // Mirror of the planner-level failed-repeat expectation, driven
+        // through the custom conversion path: an unreadable repeat
+        // source (mock data source) yields an identified placeholder in
+        // the plan, and the converter renders it as an identified box
+        // with a "repeat failed" label — never a silent empty render.
+        let project = example_project("hello_tabs_proto");
+        let mut frame = constructed_frame();
+        frame.data = Some(crate::FrameData {
+            source: "mock".into(),
+            fixtures: None,
+            schema: None,
+            value: None,
+            endpoint: None,
         });
-        // Content 130 in a 100px viewport: max 30 and a thumb that fills
-        // most of the track, so the press deterministically lands on the
-        // thumb (not the track-jump branch).
-        let (tree, scroll) =
-            scroller_tree("root", 100.0, 100.0, &[100.0, 30.0], Scroll::Vertical, bar);
-        let handle = scroll.handle.clone();
-        let probe = Rc::new(Probe::default());
-        let (win, _view) = open_host_tree(cx, 1.0, probe.clone(), tree).await;
-        cx.update_window(win, |_view, window, cx| {
-            window.render_frame(cx);
-            let screen = probe.screen_rects.borrow().clone();
-            let (_, root_rect) = screen.iter().find(|(p, _)| p == "root").expect("root");
-            // Vertical track: right edge, width 8 (explicit IR width at
-            // scale 1). gpui-base defaults: THUMB_INSET = 4, so the thumb
-            // x-range is [right-12, right-4) and the bar hitbox is
-            // [right-8, right) — click at right-6 (the intersection),
-            // y = top+30 (inside the thumb at offset 0).
-            let bar_x = root_rect.origin.x + root_rect.size.width - px(6.0);
-            let thumb_point = point(bar_x, root_rect.origin.y + px(30.0));
-            let dispatch_move =
-                |window: &mut Window, pos: Point<Pixels>, pressed: bool, cx: &mut App| {
-                    window.dispatch_event(
-                        gpui_kit::MouseMoveEvent {
-                            position: pos,
-                            pressed_button: pressed.then_some(gpui_kit::MouseButton::Left),
-                            modifiers: Default::default(),
-                        }
-                        .to_platform_input(),
-                        cx,
+        let mut root = frame.root.clone();
+        root.children = vec![parse_node(
+            r#"{ "id": "items", "type": "container",
+                 "repeat": { "over": "@data", "as": "row", "key": "id" } }"#,
+        )];
+        frame.root = root;
+        let ctx = EvalContext::new(
+            &project.workspace,
+            &project.themes,
+            "constructed.frame.json",
+            &frame,
+            None,
+        );
+        let mut diags = super::super::diagnostics::RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "p", &mut diags);
+        let colors = ColorTokens::light();
+        let Some(ProtoNode::Box(root_box)) = plan_to_proto_with_colors(
+            &plan,
+            &ParentCtx::Viewport,
+            1.0,
+            ConvertColors {
+                placeholder_text: colors.foreground,
+            },
+        ) else {
+            panic!("frame root must convert")
+        };
+        // The failed repeat becomes one identified placeholder child.
+        assert_eq!(root_box.children.len(), 1);
+        let ProtoNode::Box(placeholder) = &root_box.children[0] else {
+            panic!("failed repeat must convert to a placeholder box")
+        };
+        // The placeholder label names the failure reason.
+        let ProtoNode::Text(label) = &placeholder.children[0] else {
+            panic!("placeholder must carry its label text")
+        };
+        assert!(
+            label.content.starts_with("repeat failed"),
+            "label must start with 'repeat failed', got {:?}",
+            label.content
+        );
+        assert!(
+            !diags.is_empty(),
+            "a failed repeat must record a diagnostic"
+        );
+    }
+
+    // Window tests: these mount a real GPUI window through
+    // `#[gpui_kit::test]` / `TestAppContext` / `TestWindowExt` /
+    // `VisualTestContext`, which exist only with gpui-kit test-support
+    // (enabled by the `driver` feature, NOT by plain `gui`). They live
+    // in this driver-gated submodule; cfg-stripping runs before
+    // attribute-macro expansion, so gating the module is sufficient.
+    // Helpers shared with the plain `#[test]`s stay in the outer module
+    // and are imported here via `use super::*`.
+    #[cfg(feature = "driver")]
+    mod window_tests {
+        use super::*;
+        // Trait imports used only by the window tests (`as _` imports are
+        // not re-exported by the `use super::*` glob above).
+        use gpui_kit::{AppContext as _, IntoElement};
+
+        /// A tree with one editor-chrome box (screen-space 1 px hairline
+        /// outline) containing one IR box (logical border that scales with
+        /// the zoom).
+        fn chrome_and_ir_tree() -> ProtoNode {
+            let mut chrome_style = base_style();
+            chrome_style.display = Display::Flex;
+            chrome_style.flex_direction = FlexDirection::Column;
+            chrome_style.size = size(Length::from(px(200.0)), Length::from(px(100.0)));
+            // Mirror the production placement chrome: constant 1-logical-px
+            // layout inset (zoom-independent).
+            chrome_style.border_widths = Edges::all(gpui_kit::AbsoluteLength::from(px(1.0)));
+            let mut ir_style = base_style();
+            ir_style.size = size(Length::from(px(100.0)), Length::from(px(50.0)));
+            ProtoNode::Box(ProtoBox {
+                path: "root/chrome".into(),
+                style: chrome_style,
+                background: None,
+                border: Some(ProtoBorder {
+                    color: Hsla::from(gpui_kit::rgb(0x000000)),
+                    logical_width: 1.0,
+                    style: gpui_kit::BorderStyle::Solid,
+                    space: BorderSpace::Screen,
+                }),
+                radius: 0.0,
+                shadows: Vec::new(),
+                clip_children: true,
+                scroll: None,
+                children: vec![ProtoNode::Box(ProtoBox {
+                    path: "root/chrome/ir".into(),
+                    style: ir_style,
+                    background: Some(Background::from(Hsla::from(gpui_kit::rgb(0xdddddd)))),
+                    border: Some(ProtoBorder {
+                        color: Hsla::from(gpui_kit::rgb(0x000000)),
+                        logical_width: 2.0,
+                        style: gpui_kit::BorderStyle::Solid,
+                        space: BorderSpace::Logical,
+                    }),
+                    radius: 0.0,
+                    shadows: Vec::new(),
+                    clip_children: true,
+                    scroll: None,
+                    children: vec![],
+                })],
+            })
+        }
+
+        #[gpui_kit::test]
+        async fn chrome_outline_stays_hairline_while_ir_borders_scale(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            use gpui_kit::test::TestWindowExt as _;
+
+            let probe = Rc::new(Probe::default());
+            let (handle, view) = open_host_tree(cx, 1.0, probe.clone(), chrome_and_ir_tree()).await;
+
+            cx.update_window(handle, |_view, window, cx| {
+                for scale in [0.25, 1.0, 4.0] {
+                    view.update(cx, |v, cx| {
+                        v.canvas.set_scale(scale);
+                        cx.notify();
+                    });
+                    probe.painted_borders.borrow_mut().clear();
+                    window.render_frame(cx);
+                    let painted = probe.painted_borders.borrow().clone();
+                    let chrome = painted
+                        .iter()
+                        .find(|(p, _, _)| p == "root/chrome")
+                        .unwrap_or_else(|| panic!("chrome box must be painted at zoom {scale}"));
+                    let ir = painted
+                        .iter()
+                        .find(|(p, _, _)| p == "root/chrome/ir")
+                        .unwrap_or_else(|| panic!("IR box must be painted at zoom {scale}"));
+                    assert_eq!(
+                        chrome.1, 1.0,
+                        "chrome outline must stay a 1px hairline (1 GPUI logical px, screen-space) at zoom {scale}"
                     );
+                    assert_eq!(chrome.2, gpui_kit::BorderStyle::Solid);
+                    assert!(
+                        (ir.1 - 2.0 * scale).abs() < 0.001,
+                        "IR border must scale with zoom {scale}: painted {}",
+                        ir.1
+                    );
+                }
+            })
+            .unwrap();
+        }
+
+        #[gpui_kit::test]
+        async fn ir_border_insets_children_in_logical_layout(cx: &mut gpui_kit::TestAppContext) {
+            use gpui_kit::test::TestWindowExt as _;
+            // F1: a 4px IR border on the parent insets the fixed child in
+            // the LOGICAL layout (zoom-independent), so children cannot
+            // paint over the border. Fails when borders are paint-only.
+            let child = NodePlan::Node(box_plan(
+                "root/child",
+                50.0,
+                50.0,
+                Layout::Column,
+                None,
+                vec![],
+            ));
+            let parent = NodePlan::Node(box_plan(
+                "root",
+                200.0,
+                100.0,
+                Layout::Column,
+                Some(BorderPaint {
+                    color: gpui_kit::rgb(0x000000),
+                    width: 4.0,
+                    style: BorderLineStyle::Solid,
+                }),
+                vec![child],
+            ));
+            let Some(tree) = plan_to_proto_in(&parent, &col_parent(), 1.0) else {
+                panic!("expected supported root")
+            };
+            let probe = Rc::new(Probe::default());
+            let (handle, _view) = open_host_tree(cx, 1.0, probe.clone(), tree).await;
+            cx.update_window(handle, |_view, window, cx| {
+                window.render_frame(cx);
+                let logical = probe.logical_rects.borrow().clone();
+                let (_, parent_rect) = logical.iter().find(|(p, _)| p == "root").expect("parent");
+                let (_, child_rect) = logical
+                    .iter()
+                    .find(|(p, _)| p == "root/child")
+                    .expect("child");
+                assert!(
+                    (child_rect.origin.x.as_f32() - parent_rect.origin.x.as_f32() - 4.0).abs()
+                        < 0.01,
+                    "child x must be inset by the border: {child_rect:?} vs {parent_rect:?}"
+                );
+                assert!(
+                    (child_rect.origin.y.as_f32() - parent_rect.origin.y.as_f32() - 4.0).abs()
+                        < 0.01,
+                    "child y must be inset by the border: {child_rect:?} vs {parent_rect:?}"
+                );
+            })
+            .unwrap();
+        }
+
+        #[gpui_kit::test]
+        async fn fixed_size_child_does_not_shrink_and_overflow_clips(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            use gpui_kit::test::TestWindowExt as _;
+            // F4+F2 through the converter: a fixed 200px child in a 100px
+            // row parent keeps its width (flex_shrink disabled) and its
+            // overflow is clipped for hit-testing by the parent mask.
+            let child = NodePlan::Node(box_plan(
+                "root/child",
+                200.0,
+                60.0,
+                Layout::Column,
+                None,
+                vec![],
+            ));
+            let parent = NodePlan::Node(box_plan(
+                "root",
+                100.0,
+                60.0,
+                Layout::Row,
+                None,
+                vec![child],
+            ));
+            let Some(tree) = plan_to_proto_in(&parent, &col_parent(), 1.0) else {
+                panic!("expected supported root")
+            };
+            let probe = Rc::new(Probe::default());
+            let (handle, _view) = open_host_tree(cx, 1.0, probe.clone(), tree).await;
+            cx.update_window(handle, |_view, window, cx| {
+                window.render_frame(cx);
+                let logical = probe.logical_rects.borrow().clone();
+                let (_, child_rect) = logical
+                    .iter()
+                    .find(|(p, _)| p == "root/child")
+                    .expect("child");
+                assert!(
+                    (child_rect.size.width.as_f32() - 200.0).abs() < 0.01,
+                    "fixed child must not shrink: width {}",
+                    child_rect.size.width.as_f32()
+                );
+                let screen = probe.screen_rects.borrow().clone();
+                let (_, root_rect) = screen.iter().find(|(p, _)| p == "root").expect("root");
+                let hitboxes = probe.hitboxes.borrow().clone();
+                let child_hitbox = hitboxes
+                    .iter()
+                    .zip(screen.iter())
+                    .find(|(_, (p, _))| p == "root/child")
+                    .map(|(h, _)| h)
+                    .expect("child hitbox");
+                assert_eq!(
+                    child_hitbox.content_mask.bounds, *root_rect,
+                    "overflowing child hitbox must be clipped by the parent mask"
+                );
+            })
+            .unwrap();
+        }
+
+        /// Root 100x60 with one fixed 200x60 child (overflows).
+        fn overflow_tree() -> ProtoNode {
+            let mut root_style = base_style();
+            root_style.display = Display::Flex;
+            root_style.flex_direction = FlexDirection::Column;
+            root_style.size = size(Length::from(px(100.0)), Length::from(px(60.0)));
+            let mut child_style = base_style();
+            child_style.size = size(Length::from(px(200.0)), Length::from(px(60.0)));
+            ProtoNode::Box(ProtoBox {
+                path: "root".into(),
+                style: root_style,
+                background: Some(Background::from(Hsla::from(gpui_kit::rgb(0xffffff)))),
+                border: None,
+                radius: 0.0,
+                shadows: Vec::new(),
+                clip_children: true,
+                scroll: None,
+                children: vec![ProtoNode::Box(ProtoBox {
+                    path: "root/child".into(),
+                    style: child_style,
+                    background: Some(Background::from(Hsla::from(gpui_kit::rgb(0xff0000)))),
+                    border: None,
+                    radius: 0.0,
+                    shadows: Vec::new(),
+                    clip_children: true,
+                    scroll: None,
+                    children: vec![],
+                })],
+            })
+        }
+
+        #[gpui_kit::test]
+        async fn overflow_child_is_clipped_for_paint_and_hitboxes(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            use gpui_kit::test::TestWindowExt as _;
+            // F2: an overflowing child is clipped BOTH for paint (quad
+            // painted under the parent's content mask) and for hit-testing
+            // (hitbox captures the ancestor mask at insertion). Fails when
+            // there is no per-box clipping.
+            let probe = Rc::new(Probe::default());
+            let (handle, _view) = open_host_tree(cx, 1.0, probe.clone(), overflow_tree()).await;
+            cx.update_window(handle, |_view, window, cx| {
+                probe.paint_clips.borrow_mut().clear();
+                window.render_frame(cx);
+                let screen = probe.screen_rects.borrow().clone();
+                let (_, root_rect) = screen.iter().find(|(p, _)| p == "root").expect("root");
+                let (_, child_rect) = screen
+                    .iter()
+                    .find(|(p, _)| p == "root/child")
+                    .expect("child");
+                assert!(
+                    child_rect.size.width.as_f32() > root_rect.size.width.as_f32(),
+                    "sanity: the child must really overflow"
+                );
+                let hitboxes = probe.hitboxes.borrow().clone();
+                let child_hitbox = hitboxes
+                    .iter()
+                    .zip(screen.iter())
+                    .find(|(_, (p, _))| p == "root/child")
+                    .map(|(h, _)| h)
+                    .expect("child hitbox");
+                assert_eq!(
+                    child_hitbox.content_mask.bounds, *root_rect,
+                    "child hitbox must capture the ancestor (root) clip"
+                );
+                let clips = probe.paint_clips.borrow().clone();
+                let (_, child_clip) = clips
+                    .iter()
+                    .find(|(p, _)| p == "root/child")
+                    .expect("child paint clip");
+                assert_eq!(
+                    *child_clip, *root_rect,
+                    "child quad must be painted under the root clip"
+                );
+            })
+            .unwrap();
+        }
+
+        /// root 100x60; mid 50x60 with margin-left 80 (extends past the
+        /// root's right edge); child 200x60 inside mid.
+        fn nested_overflow_tree() -> ProtoNode {
+            let mut root_style = base_style();
+            root_style.display = Display::Flex;
+            root_style.flex_direction = FlexDirection::Column;
+            root_style.size = size(Length::from(px(100.0)), Length::from(px(60.0)));
+            let mut mid_style = base_style();
+            mid_style.display = Display::Flex;
+            mid_style.flex_direction = FlexDirection::Column;
+            mid_style.size = size(Length::from(px(50.0)), Length::from(px(60.0)));
+            mid_style.margin.left = Length::from(px(80.0));
+            let mut child_style = base_style();
+            child_style.size = size(Length::from(px(200.0)), Length::from(px(60.0)));
+            ProtoNode::Box(ProtoBox {
+                path: "root".into(),
+                style: root_style,
+                background: None,
+                border: None,
+                radius: 0.0,
+                shadows: Vec::new(),
+                clip_children: true,
+                scroll: None,
+                children: vec![ProtoNode::Box(ProtoBox {
+                    path: "root/mid".into(),
+                    style: mid_style,
+                    background: None,
+                    border: None,
+                    radius: 0.0,
+                    shadows: Vec::new(),
+                    clip_children: true,
+                    scroll: None,
+                    children: vec![ProtoNode::Box(ProtoBox {
+                        path: "root/mid/child".into(),
+                        style: child_style,
+                        background: Some(Background::from(Hsla::from(gpui_kit::rgb(0x00ff00)))),
+                        border: None,
+                        radius: 0.0,
+                        shadows: Vec::new(),
+                        clip_children: true,
+                        scroll: None,
+                        children: vec![],
+                    })],
+                })],
+            })
+        }
+
+        #[gpui_kit::test]
+        async fn ancestral_clipping_intersects_masks(cx: &mut gpui_kit::TestAppContext) {
+            use gpui_kit::test::TestWindowExt as _;
+            // F2 ancestral case: the child's clip is the INTERSECTION of
+            // the root and mid masks (mid extends past the root).
+            let probe = Rc::new(Probe::default());
+            let (handle, _view) =
+                open_host_tree(cx, 1.0, probe.clone(), nested_overflow_tree()).await;
+            cx.update_window(handle, |_view, window, cx| {
+                probe.paint_clips.borrow_mut().clear();
+                window.render_frame(cx);
+                let screen = probe.screen_rects.borrow().clone();
+                let (_, root_rect) = screen.iter().find(|(p, _)| p == "root").expect("root");
+                let (_, mid_rect) = screen.iter().find(|(p, _)| p == "root/mid").expect("mid");
+                let expected = root_rect.intersect(mid_rect);
+                assert!(
+                    expected.size.width.as_f32() < mid_rect.size.width.as_f32(),
+                    "sanity: mid must extend past the root"
+                );
+                let hitboxes = probe.hitboxes.borrow().clone();
+                let child_hitbox = hitboxes
+                    .iter()
+                    .zip(screen.iter())
+                    .find(|(_, (p, _))| p == "root/mid/child")
+                    .map(|(h, _)| h)
+                    .expect("child hitbox");
+                assert_eq!(
+                    child_hitbox.content_mask.bounds, expected,
+                    "child hitbox must capture the intersection of ancestor clips"
+                );
+                let clips = probe.paint_clips.borrow().clone();
+                let (_, child_clip) = clips
+                    .iter()
+                    .find(|(p, _)| p == "root/mid/child")
+                    .expect("child paint clip");
+                assert_eq!(*child_clip, expected);
+            })
+            .unwrap();
+        }
+
+        /// Root 100x60 clipping a strictly-inside 40x30 child that carries
+        /// a drop shadow.
+        fn shadow_tree() -> ProtoNode {
+            let mut root_style = base_style();
+            root_style.display = Display::Flex;
+            root_style.flex_direction = FlexDirection::Column;
+            root_style.size = size(Length::from(px(100.0)), Length::from(px(60.0)));
+            let mut child_style = base_style();
+            child_style.size = size(Length::from(px(40.0)), Length::from(px(30.0)));
+            ProtoNode::Box(ProtoBox {
+                path: "root".into(),
+                style: root_style,
+                background: Some(Background::from(Hsla::from(gpui_kit::rgb(0xffffff)))),
+                border: None,
+                radius: 0.0,
+                shadows: Vec::new(),
+                clip_children: true,
+                scroll: None,
+                children: vec![ProtoNode::Box(ProtoBox {
+                    path: "root/child".into(),
+                    style: child_style,
+                    background: Some(Background::from(Hsla::from(gpui_kit::rgb(0xff0000)))),
+                    border: None,
+                    radius: 0.0,
+                    shadows: vec![BoxShadow {
+                        color: Hsla::from(gpui_kit::rgb(0x000000)),
+                        offset: point(px(4.0), px(4.0)),
+                        blur_radius: px(8.0),
+                        spread_radius: px(0.0),
+                        inset: false,
+                    }],
+                    clip_children: true,
+                    scroll: None,
+                    children: vec![],
+                })],
+            })
+        }
+
+        #[gpui_kit::test]
+        async fn drop_shadow_paints_outside_the_nodes_own_content_mask(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            use gpui_kit::test::TestWindowExt as _;
+            // F3: the exterior drop shadow must NOT be clipped by the
+            // node's own content mask. The shadow paints in the ANCESTOR
+            // mask (the root's clip), before the child's own
+            // `with_content_mask`; the child's background quad still
+            // paints INSIDE the child's own mask, exactly as before.
+            let probe = Rc::new(Probe::default());
+            let (handle, _view) = open_host_tree(cx, 1.0, probe.clone(), shadow_tree()).await;
+            cx.update_window(handle, |_view, window, cx| {
+                window.render_frame(cx);
+                let screen = probe.screen_rects.borrow().clone();
+                let (_, root_rect) = screen.iter().find(|(p, _)| p == "root").expect("root");
+                let (_, child_rect) = screen
+                    .iter()
+                    .find(|(p, _)| p == "root/child")
+                    .expect("child");
+                assert!(
+                    child_rect.size.width.as_f32() < root_rect.size.width.as_f32(),
+                    "sanity: the child must be strictly inside the root"
+                );
+                // The shadow paints under the ANCESTOR (root) mask, not the
+                // child's own mask — fails when the shadow is painted inside
+                // the child's own `with_content_mask`.
+                let shadow_clips = probe.shadow_clips.borrow().clone();
+                assert_eq!(shadow_clips.len(), 1, "exactly one shadow painted");
+                let (shadow_path, shadow_clip) = &shadow_clips[0];
+                assert_eq!(shadow_path, "root/child");
+                assert_eq!(
+                    *shadow_clip, *root_rect,
+                    "shadow must paint under the ancestor (root) mask"
+                );
+                assert_ne!(
+                    *shadow_clip, *child_rect,
+                    "shadow must NOT be clipped by the child's own mask"
+                );
+                // The background quad still paints INSIDE the child's own
+                // mask, unchanged.
+                let clips = probe.paint_clips.borrow().clone();
+                let (_, child_clip) = clips
+                    .iter()
+                    .find(|(p, _)| p == "root/child")
+                    .expect("child paint clip");
+                assert_eq!(
+                    *child_clip, *child_rect,
+                    "child background must still paint under its own mask"
+                );
+            })
+            .unwrap();
+        }
+
+        /// Root 200x100 with absolutely-positioned OVERLAPPING siblings:
+        /// box a, box b (same rect, later sibling), and a text leaf.
+        fn overlapping_siblings_tree() -> ProtoNode {
+            fn abs_box(path: &str, color: u32) -> ProtoNode {
+                let mut style = base_style();
+                style.position = Position::Absolute;
+                style.inset = Edges {
+                    top: Length::from(px(0.0)),
+                    left: Length::from(px(0.0)),
+                    ..Edges::auto()
                 };
-            // Hover, then press on the thumb.
-            dispatch_move(window, thumb_point, false, cx);
-            window.dispatch_event(
-                gpui_kit::MouseDownEvent {
-                    button: gpui_kit::MouseButton::Left,
-                    position: thumb_point,
-                    modifiers: Default::default(),
-                    ..Default::default()
-                }
-                .to_platform_input(),
-                cx,
-            );
-            // Drag down inside the bar (travel is ~23px for this
-            // geometry, so top+50 lands mid-travel).
-            dispatch_move(
-                window,
-                point(bar_x, root_rect.origin.y + px(50.0)),
-                true,
-                cx,
-            );
-            window.render_frame(cx);
-            let after_drag = handle.offset().y.as_f32();
+                style.size = size(Length::from(px(100.0)), Length::from(px(50.0)));
+                ProtoNode::Box(ProtoBox {
+                    path: path.into(),
+                    style,
+                    background: Some(Background::from(Hsla::from(gpui_kit::rgb(color)))),
+                    border: None,
+                    radius: 0.0,
+                    shadows: Vec::new(),
+                    clip_children: true,
+                    scroll: None,
+                    children: vec![],
+                })
+            }
+            let mut root_style = base_style();
+            root_style.display = Display::Flex;
+            root_style.flex_direction = FlexDirection::Column;
+            root_style.size = size(Length::from(px(200.0)), Length::from(px(100.0)));
+            let mut text_style = base_style();
+            text_style.position = Position::Absolute;
+            text_style.inset = Edges {
+                top: Length::from(px(60.0)),
+                left: Length::from(px(0.0)),
+                ..Edges::auto()
+            };
+            ProtoNode::Box(ProtoBox {
+                path: "root".into(),
+                style: root_style,
+                background: None,
+                border: None,
+                radius: 0.0,
+                shadows: Vec::new(),
+                clip_children: true,
+                scroll: None,
+                children: vec![
+                    abs_box("root/a", 0xff0000),
+                    abs_box("root/b", 0x0000ff),
+                    ProtoNode::Text(ProtoText {
+                        path: "root/text".into(),
+                        a11y_key: "root/text".into(),
+                        style: text_style,
+                        content: SharedString::from("Hi"),
+                        font_size: px(16.0),
+                        font_size_rem: None,
+                        line_height: px(24.0),
+                        line_height_rem: None,
+                        color: Hsla::from(gpui_kit::rgb(0x000000)),
+                        font: Font::default(),
+                    }),
+                ],
+            })
+        }
+
+        #[gpui_kit::test]
+        async fn siblings_paint_and_hitbox_insertion_follow_tree_order(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            use gpui_kit::test::TestWindowExt as _;
+            use gpui_kit::{InputEvent as _, Modifiers, MouseMoveEvent};
+            // Paint order is tree pre-order with box/text INTERLEAVED
+            // (later siblings on top), and hitboxes are inserted in the
+            // same order. NOTE on hit-testing: with `HitboxBehavior::Normal`
+            // GPUI's hit_test pushes ALL matching ids and only
+            // BlockMouse/BlockMouseExceptScroll truncate the hover stack
+            // (gpui window.rs:800-825, 1185-1207), so BOTH overlapping
+            // Normal siblings are hovered at the shared point — exclusive
+            // hit priority is NOT claimable with the prototype's Normal
+            // hitboxes (visual occlusion follows paint order; a BlockMouse
+            // case would test GPUI semantics, not this prototype). The
+            // insertion order still determines hit-test id order.
+            let probe = Rc::new(Probe::default());
+            let (handle, _view) =
+                open_host_tree(cx, 1.0, probe.clone(), overlapping_siblings_tree()).await;
+            cx.update_window(handle, |_view, window, cx| {
+                window.render_frame(cx);
+                let order = probe.paint_order.borrow().clone();
+                assert_eq!(
+                    order,
+                    vec![
+                        ("root".to_string(), PaintPhase::BoxBackground),
+                        ("root/a".to_string(), PaintPhase::BoxBackground),
+                        ("root/b".to_string(), PaintPhase::BoxBackground),
+                        ("root/text".to_string(), PaintPhase::Text),
+                    ],
+                    "paint must follow tree order with interleaved text"
+                );
+                let paths: Vec<String> = probe
+                    .screen_rects
+                    .borrow()
+                    .iter()
+                    .map(|(p, _)| p.clone())
+                    .collect();
+                assert_eq!(
+                    paths,
+                    vec!["root", "root/a", "root/b", "root/text"],
+                    "hitbox insertion must follow tree order"
+                );
+                // At the overlapping point BOTH Normal siblings are
+                // hovered (Normal hitboxes do not truncate the hover
+                // stack); insertion order (above) is what orders them.
+                let screen = probe.screen_rects.borrow().clone();
+                let (_, rect_a) = screen.iter().find(|(p, _)| p == "root/a").expect("a");
+                let target = point(
+                    px(rect_a.origin.x.as_f32() + rect_a.size.width.as_f32() / 2.0),
+                    px(rect_a.origin.y.as_f32() + rect_a.size.height.as_f32() / 2.0),
+                );
+                window.dispatch_event(
+                    MouseMoveEvent {
+                        position: target,
+                        pressed_button: None,
+                        modifiers: Modifiers::default(),
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                window.render_frame(cx);
+                let hitboxes = probe.hitboxes.borrow().clone();
+                let hitbox_of = |path: &str| {
+                    hitboxes
+                        .iter()
+                        .zip(screen.iter())
+                        .find(|(_, (p, _))| p == path)
+                        .map(|(h, _)| h.clone())
+                        .expect("hitbox")
+                };
+                assert!(
+                    hitbox_of("root/a").is_hovered(window),
+                    "Normal hitbox a must be hovered at the overlap point"
+                );
+                assert!(
+                    hitbox_of("root/b").is_hovered(window),
+                    "Normal hitbox b must be hovered at the overlap point"
+                );
+            })
+            .unwrap();
+        }
+
+        #[gpui_kit::test]
+        async fn fill_box_siblings_split_evenly_like_production(cx: &mut gpui_kit::TestAppContext) {
+            use gpui_kit::test::TestWindowExt as _;
+            // Fill comparison PRODUCTION vs PROTOTYPE: two Fill-width box
+            // siblings in a 400px row with different min-content (a 300px
+            // fixed child vs a 10px fixed child). Production boxes with
+            // scroll:none emitted `overflow_hidden` (legacy Div emitter, removed),
+            // so taffy's automatic minimum size is 0 and both siblings split
+            // the free space evenly (flex_1 semantics, shrink disabled). The
+            // prototype's logical box styles carry the same `overflow:
+            // Hidden` (manual masks unchanged), so it must match production.
+            // NOTE: text leaves keep `overflow: Visible` like production's text
+            // arm did before the legacy Div emitter was removed, so their automatic
+            // minimum is min-content and text fill siblings size by content
+            // — they are NOT asserted to split evenly.
+            let mut child_a = box_plan("root/a", 100.0, 60.0, Layout::Column, None, vec![]);
+            child_a.width = SizeSpec::Fill;
+            child_a.children = vec![NodePlan::Node(box_plan(
+                "root/a/inner",
+                300.0,
+                40.0,
+                Layout::Column,
+                None,
+                vec![],
+            ))];
+            let mut child_b = box_plan("root/b", 100.0, 60.0, Layout::Column, None, vec![]);
+            child_b.width = SizeSpec::Fill;
+            child_b.children = vec![NodePlan::Node(box_plan(
+                "root/b/inner",
+                10.0,
+                10.0,
+                Layout::Column,
+                None,
+                vec![],
+            ))];
+            let parent = NodePlan::Node(box_plan(
+                "root",
+                400.0,
+                60.0,
+                Layout::Row,
+                None,
+                vec![NodePlan::Node(child_a), NodePlan::Node(child_b)],
+            ));
+
+            // Production side: the production-mirrored fill tree (see
+            // build_prod_fill_tree), with observation on each sibling.
+            cx.update(gpui_kit::init);
+            let (prod_handle, _prod_view) = cx
+                .update(move |cx| {
+                    gpui_kit::open_window(
+                        gpui_kit::WindowOptions {
+                            window_bounds: Some(gpui_kit::WindowBounds::Windowed(Bounds::new(
+                                Default::default(),
+                                size(px(800.0), px(600.0)),
+                            ))),
+                            ..Default::default()
+                        },
+                        cx,
+                        move |_window, cx| cx.new(|_cx| ProdHost),
+                    )
+                })
+                .await
+                .expect("open production test window");
+            cx.update_window(prod_handle.into(), |_view, window, cx| {
+                window.render_frame(cx);
+                let id = |name: &str| ElementId::Name(SharedString::from(name));
+                let bounds_a = window.find(id("root/a")).bounds();
+                let bounds_b = window.find(id("root/b")).bounds();
+                assert!(
+                    (bounds_a.size.width.as_f32() - 200.0).abs() < 0.01,
+                    "production fill sibling a must be 200px: {}",
+                    bounds_a.size.width.as_f32()
+                );
+                assert!(
+                    (bounds_b.size.width.as_f32() - 200.0).abs() < 0.01,
+                    "production fill sibling b must be 200px: {}",
+                    bounds_b.size.width.as_f32()
+                );
+            })
+            .unwrap();
+
+            // Prototype side: the same plan converted and mounted.
+            let Some(tree) = plan_to_proto_in(&parent, &col_parent(), 1.0) else {
+                panic!("expected supported root")
+            };
+            let probe = Rc::new(Probe::default());
+            let (handle, _view) = open_host_tree(cx, 1.0, probe.clone(), tree).await;
+            cx.update_window(handle, |_view, window, cx| {
+                window.render_frame(cx);
+                let logical = probe.logical_rects.borrow().clone();
+                let (_, rect_a) = logical.iter().find(|(p, _)| p == "root/a").expect("a");
+                let (_, rect_b) = logical.iter().find(|(p, _)| p == "root/b").expect("b");
+                assert!(
+                    (rect_a.size.width.as_f32() - 200.0).abs() < 0.01,
+                    "prototype fill sibling a must be 200px like production: {}",
+                    rect_a.size.width.as_f32()
+                );
+                assert!(
+                    (rect_b.size.width.as_f32() - 200.0).abs() < 0.01,
+                    "prototype fill sibling b must be 200px like production: {}",
+                    rect_b.size.width.as_f32()
+                );
+                assert_eq!(
+                    rect_a.size.width, rect_b.size.width,
+                    "prototype must match production's even split"
+                );
+            })
+            .unwrap();
+        }
+
+        #[gpui_kit::test]
+        async fn border_and_overflow_combine_clip_and_paint_order(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            use gpui_kit::test::TestWindowExt as _;
+            // Item 3: with a 4px IR border and an overflowing fixed child,
+            // the child is clipped to the border-inset box for paint AND
+            // hit-testing, and the border paints AFTER the child.
+            let child = NodePlan::Node(box_plan(
+                "root/child",
+                200.0,
+                60.0,
+                Layout::Column,
+                None,
+                vec![],
+            ));
+            let parent = NodePlan::Node(box_plan(
+                "root",
+                100.0,
+                60.0,
+                Layout::Column,
+                Some(BorderPaint {
+                    color: gpui_kit::rgb(0x000000),
+                    width: 4.0,
+                    style: BorderLineStyle::Solid,
+                }),
+                vec![child],
+            ));
+            let Some(tree) = plan_to_proto_in(&parent, &col_parent(), 1.0) else {
+                panic!("expected supported root")
+            };
+            let probe = Rc::new(Probe::default());
+            let (handle, _view) = open_host_tree(cx, 1.0, probe.clone(), tree).await;
+            cx.update_window(handle, |_view, window, cx| {
+                window.render_frame(cx);
+                let screen = probe.screen_rects.borrow().clone();
+                let (_, root_rect) = screen.iter().find(|(p, _)| p == "root").expect("root");
+                let expected_clip = inset_bounds(*root_rect, 4.0);
+                let clips = probe.paint_clips.borrow().clone();
+                let (_, child_clip) = clips
+                    .iter()
+                    .find(|(p, _)| p == "root/child")
+                    .expect("child clip");
+                assert_eq!(
+                    *child_clip, expected_clip,
+                    "child quad clipped to the border-inset box"
+                );
+                let hitboxes = probe.hitboxes.borrow().clone();
+                let child_hitbox = hitboxes
+                    .iter()
+                    .zip(screen.iter())
+                    .find(|(_, (p, _))| p == "root/child")
+                    .map(|(h, _)| h)
+                    .expect("child hitbox");
+                assert_eq!(
+                    child_hitbox.content_mask.bounds, expected_clip,
+                    "child hitbox clipped to the border-inset box"
+                );
+                let order = probe.paint_order.borrow().clone();
+                let child_pos = order
+                    .iter()
+                    .position(|(p, _)| p == "root/child")
+                    .expect("child painted");
+                let border_pos = order
+                    .iter()
+                    .position(|(p, ph)| p == "root" && *ph == PaintPhase::BoxBorder)
+                    .expect("border painted");
+                assert!(
+                    border_pos > child_pos,
+                    "border must paint after the overflowing child"
+                );
+            })
+            .unwrap();
+        }
+
+        #[gpui_kit::test]
+        async fn transparent_border_does_not_inset_overflow_clip(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            use gpui_kit::test::TestWindowExt as _;
+            // GPUI's overflow_mask ignores border widths when the border
+            // color is transparent (style.rs:648-660). Layout still retains
+            // the border inset, but paint and hit-testing use the full box.
+            let child = NodePlan::Node(box_plan(
+                "root/child",
+                200.0,
+                60.0,
+                Layout::Column,
+                None,
+                vec![],
+            ));
+            let parent = NodePlan::Node(box_plan(
+                "root",
+                100.0,
+                60.0,
+                Layout::Column,
+                Some(BorderPaint {
+                    color: gpui_kit::rgba(0x00000000),
+                    width: 4.0,
+                    style: BorderLineStyle::Solid,
+                }),
+                vec![child],
+            ));
+            let Some(tree) = plan_to_proto_in(&parent, &col_parent(), 1.0) else {
+                panic!("expected supported root")
+            };
+            let ProtoNode::Box(root_box) = &tree else {
+                panic!("expected box root")
+            };
             assert!(
-                after_drag < 0.0 && after_drag > -30.0,
-                "thumb drag must move the shared handle mid-travel: {after_drag}"
+                root_box
+                    .border
+                    .as_ref()
+                    .is_some_and(|border| border.color.is_transparent()),
+                "fixture must preserve a transparent converted border"
             );
-            // Drag far OUTSIDE the bar: the drag continues and clamps at
-            // the published max (-200).
-            dispatch_move(
-                window,
-                point(bar_x + px(400.0), root_rect.origin.y + px(600.0)),
-                true,
-                cx,
+            let probe = Rc::new(Probe::default());
+            let (handle, _view) = open_host_tree(cx, 1.0, probe.clone(), tree).await;
+            cx.update_window(handle, |_view, window, cx| {
+                window.render_frame(cx);
+                let screen = probe.screen_rects.borrow().clone();
+                let (_, root_rect) = screen.iter().find(|(p, _)| p == "root").expect("root");
+                let (_, child_rect) = screen
+                    .iter()
+                    .find(|(p, _)| p == "root/child")
+                    .expect("child rect");
+                let clips = probe.paint_clips.borrow().clone();
+                let (_, child_clip) = clips
+                    .iter()
+                    .find(|(p, _)| p == "root/child")
+                    .expect("child clip");
+                assert_eq!(
+                    *child_clip,
+                    root_rect.intersect(child_rect),
+                    "transparent border must not inset the ancestor paint mask"
+                );
+                let hitboxes = probe.hitboxes.borrow().clone();
+                let child_hitbox = hitboxes
+                    .iter()
+                    .zip(screen.iter())
+                    .find(|(_, (p, _))| p == "root/child")
+                    .map(|(h, _)| h)
+                    .expect("child hitbox");
+                assert_eq!(
+                    child_hitbox.content_mask.bounds, *root_rect,
+                    "transparent border must not inset the hitbox mask"
+                );
+            })
+            .unwrap();
+        }
+
+        #[gpui_kit::test]
+        async fn excessive_radius_renders_without_panic(cx: &mut gpui_kit::TestAppContext) {
+            use gpui_kit::test::TestWindowExt as _;
+            let mut style = base_style();
+            style.size = size(Length::from(px(100.0)), Length::from(px(50.0)));
+            let tree = ProtoNode::Box(ProtoBox {
+                path: "root".into(),
+                style,
+                background: Some(Background::from(Hsla::from(gpui_kit::rgb(0xff0000)))),
+                border: None,
+                radius: 1000.0,
+                shadows: Vec::new(),
+                clip_children: true,
+                scroll: None,
+                children: vec![],
+            });
+            let probe = Rc::new(Probe::default());
+            let (handle, _view) = open_host_tree(cx, 1.0, probe.clone(), tree).await;
+            cx.update_window(handle, |_view, window, cx| {
+                window.render_frame(cx);
+                assert!(
+                    probe.paint_order.borrow().iter().any(|(p, _)| p == "root"),
+                    "excessive-radius box must paint without panic"
+                );
+            })
+            .unwrap();
+        }
+
+        #[gpui_kit::test]
+        async fn a11y_exposes_flat_labels_with_stable_ids_across_zoom(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            use gpui_kit::test::TestWindowExt as _;
+            use std::collections::BTreeSet;
+            let probe = Rc::new(Probe::default());
+            let colors = ColorTokens::light();
+            let rect = super::super::super::board_canvas::PlacementRect {
+                id: "chip".into(),
+                x: 20.0,
+                y: 180.0,
+                w: 120.0,
+                h: 40.0,
+                label: "Unresolved chip".into(),
+                resolved: false,
+            };
+            let fill = super::super::super::board_canvas::SURFACE_FILL_FALLBACK;
+            let tree = column_tree(
+                400.0,
+                300.0,
+                vec![
+                    metric_text("root/text", "Frame text", 16.0, None, 20.0, None),
+                    placeholder_to_proto(
+                        "root/placeholder",
+                        "Placeholder",
+                        1.0,
+                        ConvertColors {
+                            placeholder_text: colors.foreground,
+                        },
+                    ),
+                    ProtoNode::Box(unresolved_placement_proto_box(
+                        "chip:", &rect, fill, &colors,
+                    )),
+                ],
             );
-            window.render_frame(cx);
+            let (handle, view) = open_host_tree(cx, 1.0, probe, tree).await;
+            let mut viz = gpui_kit::VisualTestContext::from_window(handle, cx);
+            viz.simulate_accessibility_activation();
+            viz.update(|window, cx| window.render_frame(cx));
+            let tree1 = read_a11y_tree(&mut viz);
+            let labels1 = synthetic_labels(&tree1);
+            assert_eq!(labels1.len(), 3, "text, placeholder and chip labels");
+            let mut values1 = labels1
+                .iter()
+                .map(|(_, node)| {
+                    node["aria"]["value"]
+                        .as_str()
+                        .expect("label value")
+                        .to_string()
+                })
+                .collect::<Vec<_>>();
+            values1.sort();
             assert_eq!(
-                handle.offset().y,
-                px(-30.0),
-                "drag outside the bar must clamp at the published max"
+                values1,
+                vec!["Frame text", "Placeholder", "Unresolved chip"]
             );
-            // Release.
-            window.dispatch_event(
-                gpui_kit::MouseUpEvent {
-                    button: gpui_kit::MouseButton::Left,
-                    position: point(bar_x + px(400.0), root_rect.origin.y + px(600.0)),
-                    modifiers: Default::default(),
-                    ..Default::default()
+            let ids1 = labels1
+                .iter()
+                .map(|(_, node)| {
+                    node["accesskit_id"]
+                        .as_str()
+                        .expect("stable accesskit id")
+                        .to_string()
+                })
+                .collect::<BTreeSet<_>>();
+            assert_eq!(ids1.len(), 3, "synthetic ids must be unique");
+            for (_, node) in &labels1 {
+                assert!(
+                    node["element_id"]
+                        .as_str()
+                        .is_some_and(|id| id.contains("test-custom-canvas"))
+                );
+            }
+            let container = tree1["nodes"]
+                .as_object()
+                .expect("a11y nodes")
+                .values()
+                .find(|node| {
+                    node["aria"]["role"].as_str() == Some("GenericContainer")
+                        && node["element_id"]
+                            .as_str()
+                            .is_some_and(|id| id.contains("test-custom-canvas"))
+                })
+                .expect("board-owned canvas container");
+            let children = container["children"].as_array().expect("flat children");
+            assert_eq!(children.len(), labels1.len());
+            for (key, _) in &labels1 {
+                assert!(
+                    children
+                        .iter()
+                        .any(|child| child.as_str() == Some(key.as_str())),
+                    "label {key} must be a direct canvas child"
+                );
+            }
+
+            viz.update(|window, cx| {
+                view.update(cx, |view, cx| {
+                    view.canvas.set_scale(2.0);
+                    cx.notify();
+                });
+                window.render_frame(cx);
+            });
+            let tree2 = read_a11y_tree(&mut viz);
+            let labels2 = synthetic_labels(&tree2);
+            let ids2 = labels2
+                .iter()
+                .map(|(_, node)| {
+                    node["accesskit_id"]
+                        .as_str()
+                        .expect("stable accesskit id")
+                        .to_string()
+                })
+                .collect::<BTreeSet<_>>();
+            assert_eq!(ids1, ids2, "zoom must not change synthetic identities");
+        }
+
+        #[gpui_kit::test]
+        async fn a11y_omits_empty_and_fully_clipped_text(cx: &mut gpui_kit::TestAppContext) {
+            use gpui_kit::test::TestWindowExt as _;
+            let text = |path: &str, content: &str, left: f32, width: f32| {
+                let mut style = base_style();
+                style.position = Position::Absolute;
+                style.inset = Edges {
+                    left: Length::from(px(left)),
+                    top: Length::from(px(0.0)),
+                    ..Edges::auto()
+                };
+                style.size = size(Length::from(px(width)), Length::from(px(20.0)));
+                ProtoNode::Text(ProtoText {
+                    path: path.into(),
+                    a11y_key: path.into(),
+                    style,
+                    content: SharedString::from(content),
+                    font_size: px(16.0),
+                    font_size_rem: None,
+                    line_height: px(20.0),
+                    line_height_rem: None,
+                    color: Hsla::from(gpui_kit::rgb(0x111111)),
+                    font: Font::default(),
+                })
+            };
+            let mut root_style = base_style();
+            root_style.display = Display::Flex;
+            root_style.flex_direction = FlexDirection::Column;
+            root_style.size = size(Length::from(px(100.0)), Length::from(px(60.0)));
+            let tree = ProtoNode::Box(ProtoBox {
+                path: "root".into(),
+                style: root_style,
+                background: None,
+                border: None,
+                radius: 0.0,
+                shadows: Vec::new(),
+                clip_children: true,
+                scroll: None,
+                children: vec![
+                    text("root/outside", "outside", 150.0, 50.0),
+                    text("root/partial", "partial", 50.0, 100.0),
+                    text("root/empty", "", 0.0, 50.0),
+                ],
+            });
+            let probe = Rc::new(Probe::default());
+            let (handle, _view) = open_host_tree(cx, 1.0, probe.clone(), tree).await;
+            let mut viz = gpui_kit::VisualTestContext::from_window(handle, cx);
+            assert!(
+                viz.update(|window, _| window.debug_a11y_tree_json())
+                    .is_none(),
+                "no a11y tree exists before activation"
+            );
+            viz.simulate_accessibility_activation();
+            viz.update(|window, cx| window.render_frame(cx));
+            let tree = read_a11y_tree(&mut viz);
+            let labels = synthetic_labels(&tree);
+            let values = labels
+                .iter()
+                .map(|(_, node)| node["aria"]["value"].as_str().expect("label value"))
+                .collect::<Vec<_>>();
+            assert_eq!(values, vec!["partial"]);
+
+            // The probe records the exact visible bounds handed to AccessKit:
+            // only the partial label exists, clipped to half its width by the
+            // root mask; the outside and empty labels are absent entirely.
+            let recorded = probe.a11y_labels.borrow().clone();
+            assert_eq!(recorded.len(), 1, "outside/empty labels must be omitted");
+            assert_eq!(recorded[0].key, "root/partial");
+            assert_eq!(recorded[0].value, SharedString::from("partial"));
+            let screen = probe.screen_rects.borrow().clone();
+            let rect = |path: &str| {
+                screen
+                    .iter()
+                    .find(|(p, _)| p == path)
+                    .map(|(_, r)| *r)
+                    .unwrap_or_else(|| panic!("missing screen rect for {path}"))
+            };
+            let root = rect("root");
+            let partial = rect("root/partial");
+            let expected = Bounds::new(
+                point(
+                    px(partial.left().as_f32().max(root.left().as_f32())),
+                    px(partial.top().as_f32().max(root.top().as_f32())),
+                ),
+                size(
+                    px(partial.right().as_f32().min(root.right().as_f32())
+                        - partial.left().as_f32().max(root.left().as_f32())),
+                    px(partial.bottom().as_f32().min(root.bottom().as_f32())
+                        - partial.top().as_f32().max(root.top().as_f32())),
+                ),
+            );
+            assert_eq!(
+                recorded[0].visible, expected,
+                "visible bounds must equal partial_screen intersected with the root mask"
+            );
+            assert!(
+                (recorded[0].visible.size.width.as_f32() - partial.size.width.as_f32() / 2.0).abs()
+                    < 0.01,
+                "the partial label keeps exactly half its width"
+            );
+        }
+
+        fn read_a11y_tree(viz: &mut gpui_kit::VisualTestContext) -> serde_json::Value {
+            let json = viz
+                .update(|window, _| window.debug_a11y_tree_json())
+                .expect("a11y tree after an active frame");
+            serde_json::from_str(&json).expect("valid a11y JSON")
+        }
+
+        fn synthetic_labels(tree: &serde_json::Value) -> Vec<(&String, &serde_json::Value)> {
+            tree["nodes"]
+                .as_object()
+                .expect("a11y nodes object")
+                .iter()
+                .filter(|(_, node)| {
+                    node["synthetic"].as_bool() == Some(true)
+                        && node["aria"]["role"].as_str() == Some("Label")
+                })
+                .collect()
+        }
+
+        // -- Window tests (need gpui-kit test-support, hence `driver`) --
+
+        /// A minimal host view that renders one [`CustomCanvas`].
+        struct HostView {
+            canvas: CustomCanvas,
+        }
+
+        impl gpui_kit::Render for HostView {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut gpui_kit::Context<Self>,
+            ) -> impl IntoElement {
+                self.canvas.clone()
+            }
+        }
+
+        /// Production-side fill tree for the production-vs-prototype
+        /// comparison, mirroring the legacy Div emitter's mappings (removed)
+        /// for this structure: flex row parent with `overflow_hidden` for
+        /// scroll:none; Fill children get flex_1 +
+        /// flex_shrink(0), with
+        /// test-support observation on each sibling so bounds are readable.
+        /// A full emit_node-based comparison is blocked: `AnyElement::id()`
+        /// returns None and the observation API requires typed interactive
+        /// elements (gpui element.rs:748-754).
+        fn build_prod_fill_tree() -> impl IntoElement {
+            use gpui_kit::{
+                InteractiveElement as _, ParentElement as _, Styled as _, TestSupportExt as _,
+            };
+            let child = |id: &str, inner_w: f32| {
+                gpui_kit::div()
+                    .id(ElementId::Name(SharedString::from(id)))
+                    .flex_1()
+                    .flex_shrink(0.0)
+                    .overflow_hidden()
+                    .child(gpui_kit::div().w(px(inner_w)).h(px(40.0)))
+                    .test_support()
+            };
+            gpui_kit::div()
+                .id(ElementId::Name(SharedString::from("root")))
+                .flex()
+                .flex_row()
+                .overflow_hidden()
+                .flex_shrink(0.0)
+                .w(px(400.0))
+                .h(px(60.0))
+                .child(child("root/a", 300.0))
+                .child(child("root/b", 10.0))
+        }
+
+        /// Host view rendering the production-mirrored fill tree.
+        struct ProdHost;
+
+        impl gpui_kit::Render for ProdHost {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut gpui_kit::Context<Self>,
+            ) -> impl IntoElement {
+                build_prod_fill_tree()
+            }
+        }
+
+        /// A simple logical tree: one fixed-size box with a text child.
+        fn simple_tree() -> ProtoNode {
+            let mut box_style = base_style();
+            box_style.display = Display::Flex;
+            box_style.flex_direction = FlexDirection::Column;
+            box_style.size = size(Length::from(px(200.0)), Length::from(px(100.0)));
+            // Mirror the F1 layout inset of a converted IR box with border.
+            box_style.border_widths = Edges::all(gpui_kit::AbsoluteLength::from(px(2.0)));
+            let mut text_style = base_style();
+            text_style.align_self = Some(AlignItems::Start);
+            ProtoNode::Box(ProtoBox {
+                path: "root/box".into(),
+                style: box_style,
+                background: Some(Background::from(Hsla::from(gpui_kit::rgb(0xdddddd)))),
+                border: Some(ProtoBorder {
+                    color: Hsla::from(gpui_kit::rgb(0x000000)),
+                    logical_width: 2.0,
+                    style: gpui_kit::BorderStyle::Solid,
+                    space: BorderSpace::Logical,
+                }),
+                radius: 6.0,
+                shadows: Vec::new(),
+                clip_children: true,
+                scroll: None,
+                children: vec![ProtoNode::Text(ProtoText {
+                    path: "root/box/text".into(),
+                    a11y_key: "root/box/text".into(),
+                    style: text_style,
+                    content: SharedString::from("Hello"),
+                    font_size: px(16.0),
+                    font_size_rem: None,
+                    line_height: px(24.0),
+                    line_height_rem: None,
+                    color: Hsla::from(gpui_kit::rgb(0x111111)),
+                    font: Font::default(),
+                })],
+            })
+        }
+
+        fn make_canvas_tree(scale: f32, probe: Rc<Probe>, tree: ProtoNode) -> CustomCanvas {
+            CustomCanvas::new(
+                ElementId::Name(SharedString::from("test-custom-canvas")),
+                scale,
+                size(px(400.0), px(300.0)),
+                tree,
+            )
+            .with_probe(probe)
+        }
+
+        async fn open_host(
+            cx: &mut gpui_kit::TestAppContext,
+            scale: f32,
+            probe: Rc<Probe>,
+        ) -> (gpui_kit::AnyWindowHandle, gpui_kit::Entity<HostView>) {
+            open_host_tree(cx, scale, probe, simple_tree()).await
+        }
+
+        async fn open_host_tree(
+            cx: &mut gpui_kit::TestAppContext,
+            scale: f32,
+            probe: Rc<Probe>,
+            tree: ProtoNode,
+        ) -> (gpui_kit::AnyWindowHandle, gpui_kit::Entity<HostView>) {
+            let canvas = make_canvas_tree(scale, probe, tree);
+            open_host_canvas(cx, canvas).await
+        }
+
+        /// Open a test window hosting exactly one pre-built canvas.
+        async fn open_host_canvas(
+            cx: &mut gpui_kit::TestAppContext,
+            canvas: CustomCanvas,
+        ) -> (gpui_kit::AnyWindowHandle, gpui_kit::Entity<HostView>) {
+            cx.update(gpui_kit::init);
+            let (handle, view) = cx
+                .update(move |cx| {
+                    gpui_kit::open_window(
+                        gpui_kit::WindowOptions {
+                            window_bounds: Some(gpui_kit::WindowBounds::Windowed(Bounds::new(
+                                Default::default(),
+                                size(px(800.0), px(600.0)),
+                            ))),
+                            ..Default::default()
+                        },
+                        cx,
+                        move |_window, cx| {
+                            cx.new(|_cx| HostView {
+                                canvas: canvas.clone(),
+                            })
+                        },
+                    )
+                })
+                .await
+                .expect("open test window");
+            (handle.into(), view)
+        }
+
+        /// Host view that wraps the canvas in a native [`OwnerHitbox`] (the
+        /// "board" scroll area) sharing the canvas's owner counter — item 5
+        /// sequence-order tests (board < parent < child).
+        struct BoardHostView {
+            canvas: CustomCanvas,
+            board_state: Rc<RefCell<OwnerHitState>>,
+            counter: Rc<Cell<u64>>,
+        }
+
+        impl gpui_kit::Render for BoardHostView {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut gpui_kit::Context<Self>,
+            ) -> impl IntoElement {
+                super::super::super::OwnerHitbox::new(
+                    self.canvas.clone(),
+                    self.board_state.clone(),
+                    self.counter.clone(),
+                    None,
+                )
+            }
+        }
+
+        async fn open_board_host(
+            cx: &mut gpui_kit::TestAppContext,
+            canvas: CustomCanvas,
+            board_state: Rc<RefCell<OwnerHitState>>,
+            counter: Rc<Cell<u64>>,
+        ) -> (gpui_kit::AnyWindowHandle, gpui_kit::Entity<BoardHostView>) {
+            cx.update(gpui_kit::init);
+            let (handle, view) = cx
+                .update(move |cx| {
+                    gpui_kit::open_window(
+                        gpui_kit::WindowOptions {
+                            window_bounds: Some(gpui_kit::WindowBounds::Windowed(Bounds::new(
+                                Default::default(),
+                                size(px(800.0), px(600.0)),
+                            ))),
+                            ..Default::default()
+                        },
+                        cx,
+                        move |_window, cx| {
+                            cx.new(|_cx| BoardHostView {
+                                canvas: canvas.clone(),
+                                board_state: board_state.clone(),
+                                counter: counter.clone(),
+                            })
+                        },
+                    )
+                })
+                .await
+                .expect("open test window");
+            (handle.into(), view)
+        }
+
+        /// Zoom-only change: logical bounds identical, keyed measure closure
+        /// not re-run. Does NOT claim zero relayout/shaping — `compute_layout`
+        /// and `shape_text` still run per frame/prepaint and glyphs are
+        /// re-rasterized per zoom.
+        #[gpui_kit::test]
+        async fn logical_layout_is_zoom_independent_and_measurement_is_reused(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            use gpui_kit::test::TestWindowExt as _;
+
+            let probe = Rc::new(Probe::default());
+            let (handle, view) = open_host(cx, 1.0, probe.clone()).await;
+
+            cx.update_window(handle, |_view, window, cx| {
+                window.render_frame(cx);
+                let measures_at_1 = probe.measure_count.get();
+                assert!(measures_at_1 > 0, "first layout must measure text");
+                let logical_at_1 = probe.logical_rects.borrow().clone();
+                let screen_at_1 = probe.screen_rects.borrow().clone();
+                assert_eq!(logical_at_1.len(), 2, "box + text nodes");
+
+                // Change ONLY the zoom scale; the logical tree and its keys are
+                // unchanged.
+                view.update(cx, |v, cx| {
+                    v.canvas.set_scale(2.0);
+                    cx.notify();
+                });
+                window.render_frame(cx);
+
+                let measures_at_2 = probe.measure_count.get();
+                let logical_at_2 = probe.logical_rects.borrow().clone();
+                let screen_at_2 = probe.screen_rects.borrow().clone();
+
+                // Logical layout is identical at both scales (LayoutIds are
+                // per-frame; the compared values are the resolved logical
+                // bounds, which must not depend on zoom).
+                assert_eq!(
+                    logical_at_1, logical_at_2,
+                    "logical bounds must not change with zoom alone"
+                );
+                // Screen rects scale exactly by the zoom factor: each node's
+                // screen size at scale 2.0 is twice its size at scale 1.0.
+                for ((p1, r1), (p2, r2)) in screen_at_1.iter().zip(screen_at_2.iter()) {
+                    assert_eq!(p1, p2);
+                    assert!(
+                        (r2.size.width.as_f32() - r1.size.width.as_f32() * 2.0).abs() < 0.01,
+                        "width must scale: {r1:?} -> {r2:?}"
+                    );
+                    assert!(
+                        (r2.size.height.as_f32() - r1.size.height.as_f32() * 2.0).abs() < 0.01,
+                        "height must scale: {r1:?} -> {r2:?}"
+                    );
                 }
-                .to_platform_input(),
+                // Measured evidence, precisely scoped: between the zoom-only
+                // change the keyed MEASURE CLOSURE was not re-run and the
+                // logical bounds were identical. This does NOT prove zero
+                // layout/shaping work: `compute_layout` and `shape_text` still
+                // run every frame/prepaint, and glyphs are re-rasterized at
+                // the scaled font size at each zoom.
+                assert_eq!(
+                    measures_at_1, measures_at_2,
+                    "zoom-only change re-ran the keyed measure closure (count {measures_at_1} -> {measures_at_2})"
+                );
+            })
+            .unwrap();
+        }
+
+        /// A minimal tree for the text shaping tests: one fixed column box
+        /// containing one hugging text leaf with the given content, metrics
+        /// and run font.
+        fn text_tree(
+            path: &str,
+            content: &str,
+            font_size: f32,
+            line_height: f32,
+            font: Font,
+        ) -> ProtoNode {
+            let mut box_style = base_style();
+            box_style.display = Display::Flex;
+            box_style.flex_direction = FlexDirection::Column;
+            box_style.size = size(Length::from(px(400.0)), Length::from(px(300.0)));
+            ProtoNode::Box(ProtoBox {
+                path: "root".into(),
+                style: box_style,
+                background: None,
+                border: None,
+                radius: 0.0,
+                shadows: Vec::new(),
+                clip_children: true,
+                scroll: None,
+                children: vec![ProtoNode::Text(ProtoText {
+                    path: path.into(),
+                    a11y_key: path.into(),
+                    style: base_style(),
+                    content: SharedString::from(content),
+                    font_size: px(font_size),
+                    font_size_rem: None,
+                    line_height: px(line_height),
+                    line_height_rem: None,
+                    color: Hsla::from(gpui_kit::rgb(0x111111)),
+                    font,
+                })],
+            })
+        }
+
+        fn metric_text(
+            path: &str,
+            content: &str,
+            font_size: f32,
+            font_size_rem: Option<f32>,
+            line_height: f32,
+            line_height_rem: Option<f32>,
+        ) -> ProtoNode {
+            ProtoNode::Text(ProtoText {
+                path: path.into(),
+                a11y_key: path.into(),
+                style: base_style(),
+                content: SharedString::from(content),
+                font_size: px(font_size),
+                font_size_rem,
+                line_height: px(line_height),
+                line_height_rem,
+                color: Hsla::from(gpui_kit::rgb(0x111111)),
+                font: Font::default(),
+            })
+        }
+
+        fn column_tree(width: f32, height: f32, children: Vec<ProtoNode>) -> ProtoNode {
+            let mut style = base_style();
+            style.display = Display::Flex;
+            style.flex_direction = FlexDirection::Column;
+            style.size = size(Length::from(px(width)), Length::from(px(height)));
+            ProtoNode::Box(ProtoBox {
+                path: "root".into(),
+                style,
+                background: None,
+                border: None,
+                radius: 0.0,
+                shadows: Vec::new(),
+                clip_children: true,
+                scroll: None,
+                children,
+            })
+        }
+
+        #[gpui_kit::test]
+        async fn multiline_text_measures_each_line_and_paints_each_line(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            use gpui_kit::test::TestWindowExt as _;
+            // Measurement mirrors production's per-line sum (gpui
+            // elements/text.rs:768-773): height = N * line_height, width =
+            // max line width. Two IDENTICAL lines must measure exactly twice
+            // the height at the same width, and paint exactly twice the
+            // glyphs — both facts are independent of font metrics.
+            let probe = Rc::new(Probe::default());
+            let (handle, view) = open_host_tree(
                 cx,
+                1.0,
+                probe.clone(),
+                text_tree("root/text", "Hello", 16.0, 24.0, Font::default()),
+            )
+            .await;
+
+            cx.update_window(handle, |_view, window, cx| {
+                window.render_frame(cx);
+                let logical = probe.logical_rects.borrow().clone();
+                let (_, single) = logical
+                    .iter()
+                    .find(|(p, _)| p == "root/text")
+                    .expect("text rect");
+                assert!(
+                    (single.size.height.as_f32() - 24.0).abs() < 0.01,
+                    "one line must measure one line_height: {single:?}"
+                );
+                let single_width = single.size.width.as_f32();
+                assert!(single_width > 0.0, "text must measure a positive width");
+                let glyphs_single = probe.glyph_count.get();
+                assert!(glyphs_single > 0, "one line must paint glyphs");
+
+                view.update(cx, |v, cx| {
+                    v.canvas.set_root(text_tree(
+                        "root/text",
+                        "Hello\nHello",
+                        16.0,
+                        24.0,
+                        Font::default(),
+                    ));
+                    cx.notify();
+                });
+                window.render_frame(cx);
+
+                let logical2 = probe.logical_rects.borrow().clone();
+                let (_, multi) = logical2
+                    .iter()
+                    .find(|(p, _)| p == "root/text")
+                    .expect("text rect");
+                assert!(
+                    (multi.size.height.as_f32() - 48.0).abs() < 0.01,
+                    "two lines must measure 2 * line_height: {multi:?}"
+                );
+                assert!(
+                    (multi.size.width.as_f32() - single_width).abs() < 0.01,
+                    "identical lines must keep the same width: {single:?} -> {multi:?}"
+                );
+                assert_eq!(
+                    probe.glyph_count.get(),
+                    2 * glyphs_single,
+                    "each shaped line must paint its own glyphs"
+                );
+            })
+            .unwrap();
+        }
+
+        #[gpui_kit::test]
+        async fn emoji_uses_the_emoji_paint_path_without_losing_text_glyphs(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            use gpui_kit::test::TestWindowExt as _;
+            let probe = Rc::new(Probe::default());
+            let (handle, _view) = open_host_tree(
+                cx,
+                1.0,
+                probe.clone(),
+                text_tree("root/text", "A🙂", 16.0, 24.0, Font::default()),
+            )
+            .await;
+            cx.update_window(handle, |_view, window, cx| {
+                window.render_frame(cx);
+                assert_eq!(probe.glyph_count.get(), 1, "A uses paint_glyph");
+                assert_eq!(probe.emoji_count.get(), 1, "🙂 uses paint_emoji");
+            })
+            .unwrap();
+        }
+
+        #[gpui_kit::test]
+        async fn label_default_metrics_follow_rem_and_invalidate_measurement(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            use gpui_kit::test::TestWindowExt as _;
+            let probe = Rc::new(Probe::default());
+            let tree = column_tree(
+                400.0,
+                300.0,
+                vec![
+                    metric_text("root/default", "X", 0.0, Some(1.0), 0.0, Some(1.25)),
+                    metric_text("root/explicit-font", "X", 16.0, None, 0.0, Some(1.25)),
+                    metric_text("root/explicit-line", "X", 0.0, Some(1.0), 18.0, None),
+                ],
             );
-            window.render_frame(cx);
+            let (handle, view) = open_host_tree(cx, 1.0, probe.clone(), tree).await;
+            cx.update_window(handle, |_view, window, cx| {
+                // The kit root prepares each frame from the active theme,
+                // so change the theme font size rather than setting a rem
+                // value the root immediately overwrites.
+                gpui_kit::component::Theme::update(cx, |theme| {
+                    theme.font_size = px(20.0);
+                });
+                view.update(cx, |_view, cx| cx.notify());
+                window.render_frame(cx);
+                let metrics = probe.text_metrics.borrow().clone();
+                let metric = |path: &str| {
+                    metrics
+                        .iter()
+                        .find(|(candidate, ..)| candidate == path)
+                        .unwrap_or_else(|| panic!("missing metrics for {path}"))
+                        .clone()
+                };
+                assert_eq!(metric("root/default").1, 20.0);
+                assert_eq!(metric("root/default").2, 25.0);
+                assert_eq!(metric("root/explicit-font").1, 16.0);
+                assert_eq!(metric("root/explicit-font").2, 25.0);
+                assert_eq!(metric("root/explicit-line").1, 20.0);
+                assert_eq!(metric("root/explicit-line").2, 18.0);
+                assert!(metrics.iter().all(|(_, _, _, lines)| *lines == 1));
+                let measures_at_20 = probe.measure_count.get();
+
+                gpui_kit::component::Theme::update(cx, |theme| {
+                    theme.font_size = px(16.0);
+                });
+                view.update(cx, |_view, cx| cx.notify());
+                window.render_frame(cx);
+                let metrics = probe.text_metrics.borrow().clone();
+                let metric = |path: &str| {
+                    metrics
+                        .iter()
+                        .find(|(candidate, ..)| candidate == path)
+                        .unwrap_or_else(|| panic!("missing metrics for {path}"))
+                        .clone()
+                };
+                assert_eq!(metric("root/default").1, 16.0);
+                assert_eq!(metric("root/default").2, 20.0);
+                assert_eq!(metric("root/explicit-font").1, 16.0);
+                assert_eq!(metric("root/explicit-font").2, 20.0);
+                assert_eq!(metric("root/explicit-line").1, 16.0);
+                assert_eq!(metric("root/explicit-line").2, 18.0);
+                assert!(
+                    probe.measure_count.get() > measures_at_20,
+                    "a rem change must invalidate keyed text measurement"
+                );
+            })
+            .unwrap();
+        }
+
+        #[gpui_kit::test]
+        async fn text_wraps_at_available_width_and_preserves_zoom_invariants(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            use gpui_kit::test::TestWindowExt as _;
+            const CONTENT: &str = "wrap wrap wrap wrap wrap wrap";
+            let probe = Rc::new(Probe::default());
+            let mut sibling_style = base_style();
+            sibling_style.size = size(Length::from(px(10.0)), Length::from(px(10.0)));
+            let sibling = ProtoNode::Box(ProtoBox {
+                path: "root/sibling".into(),
+                style: sibling_style,
+                background: None,
+                border: None,
+                radius: 0.0,
+                shadows: Vec::new(),
+                clip_children: false,
+                scroll: None,
+                children: Vec::new(),
+            });
+            let tree = column_tree(
+                120.0,
+                300.0,
+                vec![
+                    metric_text("root/text", CONTENT, 16.0, None, 20.0, None),
+                    sibling,
+                ],
+            );
+            let (handle, view) = open_host_tree(cx, 1.0, probe.clone(), tree).await;
+            cx.update_window(handle, |_view, window, cx| {
+                window.render_frame(cx);
+
+                // Independent production-mechanism expectation: GPUI shapes
+                // this content at the same font size and definite width.
+                let run = TextRun {
+                    len: CONTENT.len(),
+                    font: Font::default(),
+                    ..Default::default()
+                };
+                let expected = window
+                    .text_system()
+                    .shape_text(
+                        SharedString::from(CONTENT),
+                        px(16.0),
+                        &[run],
+                        Some(px(120.0)),
+                        None,
+                    )
+                    .unwrap_or_default();
+                // `shape_text` returns physical lines (explicit newlines);
+                // soft wraps are boundaries inside each physical line.
+                let expected_line_count = expected
+                    .iter()
+                    .map(|line| line.wrap_boundaries.len() + 1)
+                    .sum::<usize>();
+                assert!(expected_line_count > 1, "fixture must exercise wrapping");
+                let expected_height = expected
+                    .iter()
+                    .map(|line| line.size(px(20.0)).height.as_f32())
+                    .sum::<f32>();
+
+                let metrics = probe.text_metrics.borrow().clone();
+                let (_, font_size, line_height, line_count) = metrics
+                    .iter()
+                    .find(|(path, ..)| path == "root/text")
+                    .expect("wrapped text metrics")
+                    .clone();
+                assert_eq!(font_size, 16.0);
+                assert_eq!(line_height, 20.0);
+                assert_eq!(line_count, expected_line_count);
+                let logical = probe.logical_rects.borrow().clone();
+                let (_, text_rect) = logical
+                    .iter()
+                    .find(|(path, _)| path == "root/text")
+                    .expect("wrapped text rect");
+                let (_, sibling_rect) = logical
+                    .iter()
+                    .find(|(path, _)| path == "root/sibling")
+                    .expect("sibling rect");
+                assert!((text_rect.size.height.as_f32() - expected_height).abs() < 0.01);
+                assert!((sibling_rect.origin.y.as_f32() - expected_height).abs() < 0.01);
+
+                let logical_height = text_rect.size.height;
+                let screen_height = probe
+                    .screen_rects
+                    .borrow()
+                    .iter()
+                    .find(|(path, _)| path == "root/text")
+                    .expect("screen text rect")
+                    .1
+                    .size
+                    .height;
+                let measures_at_1 = probe.measure_count.get();
+                view.update(cx, |view, cx| {
+                    view.canvas.set_scale(2.0);
+                    cx.notify();
+                });
+                window.render_frame(cx);
+
+                let logical2 = probe.logical_rects.borrow().clone();
+                let (_, text_rect2) = logical2
+                    .iter()
+                    .find(|(path, _)| path == "root/text")
+                    .expect("zoomed text rect");
+                assert_eq!(text_rect2.size.height, logical_height);
+                let metrics2 = probe.text_metrics.borrow().clone();
+                let (_, _, _, line_count2) = metrics2
+                    .iter()
+                    .find(|(path, ..)| path == "root/text")
+                    .expect("zoomed text metrics")
+                    .clone();
+                assert_eq!(line_count2, expected_line_count);
+                assert_eq!(probe.measure_count.get(), measures_at_1);
+                let screen_height2 = probe
+                    .screen_rects
+                    .borrow()
+                    .iter()
+                    .find(|(path, _)| path == "root/text")
+                    .expect("zoomed screen text rect")
+                    .1
+                    .size
+                    .height;
+                assert!((screen_height2.as_f32() - 2.0 * screen_height.as_f32()).abs() < 0.01);
+            })
+            .unwrap();
+        }
+
+        #[gpui_kit::test]
+        async fn explicit_newlines_and_soft_wraps_share_visual_line_accounting(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            use gpui_kit::test::TestWindowExt as _;
+            const CONTENT: &str = "wrap wrap wrap\nwrap wrap wrap";
+            let probe = Rc::new(Probe::default());
+            let tree = column_tree(
+                64.0,
+                300.0,
+                vec![metric_text("root/text", CONTENT, 16.0, None, 20.0, None)],
+            );
+            let (handle, _view) = open_host_tree(cx, 1.0, probe.clone(), tree).await;
+            cx.update_window(handle, |_view, window, cx| {
+                window.render_frame(cx);
+                let run = TextRun {
+                    len: CONTENT.len(),
+                    font: Font::default(),
+                    ..Default::default()
+                };
+                let lines = window
+                    .text_system()
+                    .shape_text(
+                        SharedString::from(CONTENT),
+                        px(16.0),
+                        &[run],
+                        Some(px(64.0)),
+                        None,
+                    )
+                    .unwrap_or_default();
+                assert_eq!(lines.len(), 2, "fixture has two explicit lines");
+                assert!(
+                    lines.iter().any(|line| !line.wrap_boundaries.is_empty()),
+                    "fixture must combine explicit newlines with soft wraps"
+                );
+                let expected_count = lines
+                    .iter()
+                    .map(|line| line.wrap_boundaries.len() + 1)
+                    .sum::<usize>();
+                let expected_height = lines
+                    .iter()
+                    .map(|line| line.size(px(20.0)).height.as_f32())
+                    .sum::<f32>();
+                let metrics = probe.text_metrics.borrow().clone();
+                let (_, font_size, line_height, line_count) = metrics
+                    .iter()
+                    .find(|(path, ..)| path == "root/text")
+                    .expect("mixed text metrics")
+                    .clone();
+                assert_eq!(font_size, 16.0);
+                assert_eq!(line_height, 20.0);
+                assert_eq!(line_count, expected_count);
+                let logical = probe.logical_rects.borrow().clone();
+                let (_, rect) = logical
+                    .iter()
+                    .find(|(path, _)| path == "root/text")
+                    .expect("mixed text rect");
+                assert!((rect.size.height.as_f32() - expected_height).abs() < 0.01);
+            })
+            .unwrap();
+        }
+
+        #[gpui_kit::test]
+        async fn multiline_text_logical_layout_is_zoom_independent(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            use gpui_kit::test::TestWindowExt as _;
+            // The multiline envelope keeps the prototype's core guarantee:
+            // the measure key excludes the zoom scale, so a zoom-only change
+            // neither re-runs the keyed measure closure nor moves the logical
+            // bounds, while screen rects scale exactly.
+            let probe = Rc::new(Probe::default());
+            let (handle, view) = open_host_tree(
+                cx,
+                1.0,
+                probe.clone(),
+                text_tree("root/text", "Hello\nWorld", 16.0, 24.0, Font::default()),
+            )
+            .await;
+
+            cx.update_window(handle, |_view, window, cx| {
+                window.render_frame(cx);
+                let measures_at_1 = probe.measure_count.get();
+                assert!(measures_at_1 > 0, "first layout must measure text");
+                let logical_at_1 = probe.logical_rects.borrow().clone();
+                let screen_at_1 = probe.screen_rects.borrow().clone();
+
+                view.update(cx, |v, cx| {
+                    v.canvas.set_scale(2.0);
+                    cx.notify();
+                });
+                window.render_frame(cx);
+
+                assert_eq!(
+                    probe.measure_count.get(),
+                    measures_at_1,
+                    "zoom-only change must not re-run the keyed measure closure"
+                );
+                assert_eq!(
+                    probe.logical_rects.borrow().clone(),
+                    logical_at_1,
+                    "logical bounds must not change with zoom alone"
+                );
+                for ((p1, r1), (p2, r2)) in
+                    screen_at_1.iter().zip(probe.screen_rects.borrow().iter())
+                {
+                    assert_eq!(p1, p2);
+                    assert!(
+                        (r2.size.width.as_f32() - r1.size.width.as_f32() * 2.0).abs() < 0.01,
+                        "width must scale: {r1:?} -> {r2:?}"
+                    );
+                    assert!(
+                        (r2.size.height.as_f32() - r1.size.height.as_f32() * 2.0).abs() < 0.01,
+                        "height must scale: {r1:?} -> {r2:?}"
+                    );
+                }
+            })
+            .unwrap();
+        }
+
+        #[gpui_kit::test]
+        async fn font_weight_change_invalidates_the_measure_key(cx: &mut gpui_kit::TestAppContext) {
+            use gpui_kit::test::TestWindowExt as _;
+            // The TextKey carries the whole Font: changing ONLY the weight
+            // must re-run the keyed measure closure (like production's
+            // TextMeasure, which compares runs/text_style — gpui
+            // elements/text.rs:616-645), while a zoom-only change must not.
+            let probe = Rc::new(Probe::default());
+            let (handle, view) = open_host_tree(
+                cx,
+                1.0,
+                probe.clone(),
+                text_tree("root/text", "Hello", 16.0, 24.0, Font::default()),
+            )
+            .await;
+
+            cx.update_window(handle, |_view, window, cx| {
+                window.render_frame(cx);
+                let measures_at_1 = probe.measure_count.get();
+                assert!(measures_at_1 > 0, "first layout must measure text");
+
+                view.update(cx, |v, cx| {
+                    v.canvas.set_scale(2.0);
+                    cx.notify();
+                });
+                window.render_frame(cx);
+                assert_eq!(
+                    probe.measure_count.get(),
+                    measures_at_1,
+                    "zoom-only change must not re-measure"
+                );
+
+                let bold = Font {
+                    weight: FontWeight::from(700.0),
+                    ..Font::default()
+                };
+                view.update(cx, |v, cx| {
+                    v.canvas
+                        .set_root(text_tree("root/text", "Hello", 16.0, 24.0, bold));
+                    cx.notify();
+                });
+                window.render_frame(cx);
+                assert!(
+                    probe.measure_count.get() > measures_at_1,
+                    "a font weight change must re-run the keyed measure closure"
+                );
+                let logical = probe.logical_rects.borrow().clone();
+                let (_, rect) = logical
+                    .iter()
+                    .find(|(p, _)| p == "root/text")
+                    .expect("text rect");
+                assert!(
+                    (rect.size.height.as_f32() - 24.0).abs() < 0.01,
+                    "weight change must not alter the line count: {rect:?}"
+                );
+            })
+            .unwrap();
+        }
+
+        #[gpui_kit::test]
+        async fn multiline_text_hitbox_covers_every_line(cx: &mut gpui_kit::TestAppContext) {
+            use gpui_kit::test::TestWindowExt as _;
+            // The text node's scaled hitbox spans ALL shaped lines: at scale
+            // 2.0 two 24px lines give a 96px screen rect, and a point inside
+            // the second line's band must hit the text hitbox (ancestor masks
+            // still apply — the hitbox captures them at insertion).
+            let probe = Rc::new(Probe::default());
+            let (handle, _view) = open_host_tree(
+                cx,
+                2.0,
+                probe.clone(),
+                text_tree("root/text", "Hello\nHello", 16.0, 24.0, Font::default()),
+            )
+            .await;
+
+            cx.update_window(handle, |_view, window, cx| {
+                window.render_frame(cx);
+                let screen = probe.screen_rects.borrow().clone();
+                let (_, text_rect) = screen
+                    .iter()
+                    .find(|(p, _)| p == "root/text")
+                    .expect("text rect");
+                assert!(
+                    (text_rect.size.height.as_f32() - 96.0).abs() < 0.01,
+                    "two lines at scale 2.0 must give 96 screen px: {text_rect:?}"
+                );
+                let hitboxes = probe.hitboxes.borrow().clone();
+                let text_hitbox = hitboxes
+                    .iter()
+                    .zip(screen.iter())
+                    .find(|(_, (p, _))| p == "root/text")
+                    .map(|(h, _)| h.clone())
+                    .expect("text hitbox");
+                assert_eq!(
+                    text_hitbox.bounds, *text_rect,
+                    "hitbox must equal the scaled rect"
+                );
+                // First line occupies the top 48 screen px (24 logical * 2);
+                // probe the second line's band.
+                let second_line = point(
+                    px(text_rect.origin.x.as_f32() + 2.0),
+                    px(text_rect.origin.y.as_f32() + 48.0 + 2.0),
+                );
+                assert!(text_rect.contains(&second_line));
+                assert!(
+                    text_hitbox.is_hovered_at(second_line, window),
+                    "a point in the second line must hit the text hitbox"
+                );
+            })
+            .unwrap();
+        }
+
+        #[gpui_kit::test]
+        async fn grid_wrappers_do_not_paint_hit_or_clip(cx: &mut gpui_kit::TestAppContext) {
+            use gpui_kit::test::TestWindowExt as _;
+            // Grid row/cell wrappers are pure layout scaffolding: they paint
+            // no quad, insert no hitbox and add no clip mask — production's
+            // wrapper Divs behave the same (plain divs, overflow visible).
+            // A child overflowing its fixed track still paints, clipped only
+            // by the grid box itself (production's scroll:none
+            // `overflow_hidden`, legacy Div emitter, removed).
+            let children = vec![
+                NodePlan::Node(box_plan(
+                    "root/grid/a",
+                    120.0,
+                    20.0,
+                    Layout::Column,
+                    None,
+                    vec![],
+                )),
+                NodePlan::Node(box_plan(
+                    "root/grid/b",
+                    10.0,
+                    10.0,
+                    Layout::Column,
+                    None,
+                    vec![],
+                )),
+                NodePlan::Node(box_plan(
+                    "root/grid/c",
+                    10.0,
+                    10.0,
+                    Layout::Column,
+                    None,
+                    vec![],
+                )),
+            ];
+            let mut grid = box_plan("root/grid", 200.0, 100.0, Layout::Grid, None, children);
+            grid.layout.as_mut().unwrap().columns = vec![TrackSpec::Fixed(50.0), TrackSpec::Fill];
+            let Some(tree) = plan_to_proto_in(&NodePlan::Node(grid), &col_parent(), 1.0) else {
+                panic!("grid must convert")
+            };
+            let probe = Rc::new(Probe::default());
+            let (handle, _view) = open_host_tree(cx, 1.0, probe.clone(), tree).await;
+            cx.update_window(handle, |_view, window, cx| {
+                window.render_frame(cx);
+                // Wrappers paint nothing: no paint_order entry mentions a
+                // row/cell wrapper path.
+                let order = probe.paint_order.borrow().clone();
+                assert!(
+                    order
+                        .iter()
+                        .all(|(p, _)| !p.contains("/row:") && !p.contains("/cell:")),
+                    "wrappers must not paint: {order:?}"
+                );
+                // Hitboxes only for content nodes: root + 3 children = 4.
+                assert_eq!(
+                    probe.hitboxes.borrow().len(),
+                    4,
+                    "wrappers must not insert hitboxes"
+                );
+                // Layout: the fixed track cell is 50 wide; the 120-wide child
+                // overflows it (wrappers do not clip layout either).
+                let logical = probe.logical_rects.borrow().clone();
+                let rect = |p: &str| {
+                    logical
+                        .iter()
+                        .find(|(path, _)| path == p)
+                        .map(|(_, r)| *r)
+                        .unwrap_or_else(|| panic!("missing logical rect for {p}"))
+                };
+                assert_eq!(rect("root/grid/cell:0").size.width.as_f32(), 50.0);
+                assert_eq!(rect("root/grid/a").size.width.as_f32(), 120.0);
+                // Paint clipping: the content mask active when child a's quad
+                // is emitted keeps its FULL 120px width — if the 50px cell
+                // wrapper added a clip mask, the intersected mask would be
+                // clamped to the cell width. The grid box's own mask (200px)
+                // is present and does not bind here.
+                let clips = probe.paint_clips.borrow().clone();
+                let (_, clip_root) = clips
+                    .iter()
+                    .find(|(p, _)| p == "root/grid")
+                    .expect("root paint clip");
+                assert!(
+                    (clip_root.size.width.as_f32() - 200.0).abs() < 0.01,
+                    "the grid box itself must clip at its own bounds: {clip_root:?}"
+                );
+                let (_, clip_a) = clips
+                    .iter()
+                    .find(|(p, _)| p == "root/grid/a")
+                    .expect("child a paint clip");
+                assert!(
+                    (clip_a.size.width.as_f32() - 120.0).abs() < 0.01,
+                    "overflowing child must not be clipped by its cell wrapper: {clip_a:?}"
+                );
+            })
+            .unwrap();
+        }
+
+        #[gpui_kit::test]
+        async fn stack_wrappers_position_children_and_zoom_scales_only_at_paint(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            use gpui_kit::test::TestWindowExt as _;
+            // Stack wrappers position children like production's
+            // wrap_stack_child: the center anchor centers in the stack box,
+            // the parent anchor sits at the corner offset, and a center
+            // offset shifts through the inner relative wrapper. Zoom changes
+            // ONLY the paint mapping: logical bounds stay identical.
+            let mut a = box_plan("root/stack/a", 20.0, 10.0, Layout::Column, None, vec![]);
+            a.stack = Some(StackPlacement::Center { offset: (0.0, 0.0) });
+            let mut b = box_plan("root/stack/b", 30.0, 10.0, Layout::Column, None, vec![]);
+            b.stack = Some(StackPlacement::Parent {
+                offset: (10.0, 20.0),
+            });
+            let mut c = box_plan("root/stack/c", 10.0, 10.0, Layout::Column, None, vec![]);
+            c.stack = Some(StackPlacement::Center { offset: (5.0, 5.0) });
+            let stack = box_plan(
+                "root/stack",
+                200.0,
+                100.0,
+                Layout::Stack,
+                None,
+                vec![NodePlan::Node(a), NodePlan::Node(b), NodePlan::Node(c)],
+            );
+            let Some(tree) = plan_to_proto_in(&NodePlan::Node(stack), &col_parent(), 1.0) else {
+                panic!("stack must convert")
+            };
+            let probe = Rc::new(Probe::default());
+            let (handle, view) = open_host_tree(cx, 1.0, probe.clone(), tree).await;
+            cx.update_window(handle, |_view, window, cx| {
+                window.render_frame(cx);
+                let logical_at_1 = probe.logical_rects.borrow().clone();
+                let screen_at_1 = probe.screen_rects.borrow().clone();
+                let rect = |p: &str| {
+                    logical_at_1
+                        .iter()
+                        .find(|(path, _)| path == p)
+                        .map(|(_, r)| *r)
+                        .unwrap_or_else(|| panic!("missing logical rect for {p}"))
+                };
+                // Center anchor: the wrapper fills the stack box (200x100)
+                // and the 20x10 child is centered at (90, 45).
+                let wrapper_a = rect("root/stack/a/stack-wrap");
+                assert_eq!(wrapper_a.size.width.as_f32(), 200.0);
+                assert_eq!(wrapper_a.size.height.as_f32(), 100.0);
+                let child_a = rect("root/stack/a");
+                assert!(
+                    (child_a.origin.x.as_f32() - 90.0).abs() < 0.01
+                        && (child_a.origin.y.as_f32() - 45.0).abs() < 0.01,
+                    "center anchor must center the child: {:?}",
+                    child_a.origin
+                );
+                // Parent anchor: the 30x10 child sits at the corner offset
+                // (10, 20).
+                let child_b = rect("root/stack/b");
+                assert!(
+                    (child_b.origin.x.as_f32() - 10.0).abs() < 0.01
+                        && (child_b.origin.y.as_f32() - 20.0).abs() < 0.01,
+                    "parent anchor must sit at the corner offset: {:?}",
+                    child_b.origin
+                );
+                // Center + offset: pure center would be (95, 45); the inner
+                // relative wrapper shifts the 10x10 child by exactly (5, 5).
+                let child_c = rect("root/stack/c");
+                assert!(
+                    (child_c.origin.x.as_f32() - 100.0).abs() < 0.01
+                        && (child_c.origin.y.as_f32() - 50.0).abs() < 0.01,
+                    "center offset must shift through the relative wrapper: {:?}",
+                    child_c.origin
+                );
+
+                // Zoom-only change: logical bounds identical, screen rects
+                // scale by the factor (the paint-only zoom invariant).
+                view.update(cx, |v, cx| {
+                    v.canvas.set_scale(2.0);
+                    cx.notify();
+                });
+                window.render_frame(cx);
+                assert_eq!(
+                    probe.logical_rects.borrow().clone(),
+                    logical_at_1,
+                    "logical bounds must not change with zoom alone"
+                );
+                for ((p1, r1), (p2, r2)) in
+                    screen_at_1.iter().zip(probe.screen_rects.borrow().iter())
+                {
+                    assert_eq!(p1, p2);
+                    assert!(
+                        (r2.size.width.as_f32() - r1.size.width.as_f32() * 2.0).abs() < 0.01,
+                        "width must scale: {r1:?} -> {r2:?}"
+                    );
+                    assert!(
+                        (r2.size.height.as_f32() - r1.size.height.as_f32() * 2.0).abs() < 0.01,
+                        "height must scale: {r1:?} -> {r2:?}"
+                    );
+                }
+            })
+            .unwrap();
+        }
+
+        #[gpui_kit::test]
+        async fn scaled_hitboxes_align_with_scaled_geometry(cx: &mut gpui_kit::TestAppContext) {
+            use gpui_kit::test::TestWindowExt as _;
+
+            let probe = Rc::new(Probe::default());
+            let (handle, _view) = open_host(cx, 2.0, probe.clone()).await;
+
+            cx.update_window(handle, |_view, window, cx| {
+                window.render_frame(cx);
+                let hitboxes = probe.hitboxes.borrow().clone();
+                assert_eq!(hitboxes.len(), 2, "one hitbox per node");
+                let screen = probe.screen_rects.borrow().clone();
+                // Every hitbox matches its node's scaled screen rect exactly.
+                for (hitbox, (_path, rect)) in hitboxes.iter().zip(screen.iter()) {
+                    assert_eq!(hitbox.bounds, *rect, "hitbox must equal the scaled rect");
+                }
+                // At scale 2.0 the box node's screen rect is twice its logical
+                // size (element origin cancels in the size ratio).
+                let logical = probe.logical_rects.borrow().clone();
+                let (_, logical_box) = logical.iter().find(|(p, _)| p == "root/box").expect("box");
+                let (_, screen_box) = screen.iter().find(|(p, _)| p == "root/box").expect("box");
+                assert!(
+                    (screen_box.size.width.as_f32() - logical_box.size.width.as_f32() * 2.0).abs()
+                        < 0.01,
+                    "box width must be scaled 2x: {logical_box:?} -> {screen_box:?}"
+                );
+
+                // Pointer hit-testing: a point inside the scaled box rect but
+                // outside the text must hit the box's hitbox and not the text
+                // hitbox (GPUI hit-testing against the scaled bounds).
+                let text_rect = screen
+                    .iter()
+                    .find(|(p, _)| p == "root/box/text")
+                    .map(|(_, r)| *r)
+                    .expect("text rect");
+                let box_rect = *screen_box;
+                // A point in the box but outside the text (bottom-right area).
+                let probe_point = point(
+                    px(box_rect.origin.x.as_f32() + box_rect.size.width.as_f32() - 2.0),
+                    px(box_rect.origin.y.as_f32() + box_rect.size.height.as_f32() - 2.0),
+                );
+                assert!(
+                    !text_rect.contains(&probe_point),
+                    "probe point must be outside text"
+                );
+                let hitbox_at = |path: &str| {
+                    hitboxes
+                        .iter()
+                        .zip(screen.iter())
+                        .find(|(_, (p, _))| p == path)
+                        .map(|(h, _)| h.clone())
+                        .unwrap_or_else(|| panic!("hitbox for {path}"))
+                };
+                let box_hitbox = hitbox_at("root/box");
+                let text_hitbox = hitbox_at("root/box/text");
+                assert!(
+                    box_hitbox.is_hovered_at(probe_point, window),
+                    "scaled point must hit the scaled box hitbox"
+                );
+                assert!(
+                    !text_hitbox.is_hovered_at(probe_point, window),
+                    "scaled point outside the text must not hit the text hitbox"
+                );
+            })
+            .unwrap();
+        }
+
+        #[gpui_kit::test]
+        async fn pointer_input_routes_to_the_scaled_hitbox(cx: &mut gpui_kit::TestAppContext) {
+            use gpui_kit::test::TestWindowExt as _;
+            use gpui_kit::{InputEvent as _, Modifiers, MouseMoveEvent};
+
+            let probe = Rc::new(Probe::default());
+            let (handle, _view) = open_host(cx, 4.0, probe.clone()).await;
+
+            cx.update_window(handle, |_view, window, cx| {
+                window.render_frame(cx);
+                let screen = probe.screen_rects.borrow().clone();
+                let (_, box_rect) = screen.iter().find(|(p, _)| p == "root/box").expect("box");
+                let box_rect = *box_rect;
+                // Target the center of the SCALED box rect.
+                let target = point(
+                    px(box_rect.origin.x.as_f32() + box_rect.size.width.as_f32() / 2.0),
+                    px(box_rect.origin.y.as_f32() + box_rect.size.height.as_f32() / 2.0),
+                );
+                window.dispatch_event(
+                    MouseMoveEvent {
+                        position: target,
+                        pressed_button: None,
+                        modifiers: Modifiers::default(),
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                window.render_frame(cx);
+                // After the move, the hitbox under the pointer is the scaled
+                // box hitbox (hit-testing used the scaled bounds).
+                let hitboxes = probe.hitboxes.borrow().clone();
+                let box_hitbox = hitboxes
+                    .iter()
+                    .zip(screen.iter())
+                    .find(|(_, (p, _))| p == "root/box")
+                    .map(|(h, _)| h.clone())
+                    .expect("box hitbox");
+                assert!(
+                    box_hitbox.is_hovered(window),
+                    "the box hitbox under the scaled pointer must be hovered"
+                );
+            })
+            .unwrap();
+        }
+
+        #[gpui_kit::test]
+        async fn chip_stretches_wraps_and_stays_unclipped_across_zoom(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            use gpui_kit::test::TestWindowExt as _;
+            // Production's rect-only chip is a block child: it stretches to
+            // the placement content width and wraps its Label at the inner
+            // width. The paint-only chrome reproduces that geometry from the
+            // parent SCREEN rect while its logical placeholder stays zoom
+            // invariant. It is NOT clipped by the placement rect.
+            let probe = Rc::new(Probe::default());
+            let colors = gpui_kit::component::ColorTokens::light();
+            let rect = super::super::super::board_canvas::PlacementRect {
+                id: "p".into(),
+                x: 20.0,
+                y: 20.0,
+                w: 60.0,
+                h: 30.0,
+                label: "unresolved frame: missing.frame.json".into(),
+                resolved: false,
+            };
+            let short_rect = super::super::super::board_canvas::PlacementRect {
+                id: "short".into(),
+                x: 100.0,
+                y: 20.0,
+                w: 60.0,
+                h: 30.0,
+                label: "OK".into(),
+                resolved: false,
+            };
+            let fill = super::super::super::board_canvas::SURFACE_FILL_FALLBACK;
+            let mut root_style = base_style();
+            root_style.display = Display::Flex;
+            root_style.flex_direction = FlexDirection::Column;
+            root_style.size = size(Length::from(px(400.0)), Length::from(px(300.0)));
+            let tree = ProtoNode::Box(ProtoBox {
+                path: "content".into(),
+                style: root_style,
+                background: None,
+                border: None,
+                radius: 0.0,
+                shadows: Vec::new(),
+                clip_children: true,
+                scroll: None,
+                children: vec![
+                    ProtoNode::Box(unresolved_placement_proto_box("pre:", &rect, fill, &colors)),
+                    ProtoNode::Box(unresolved_placement_proto_box(
+                        "short:",
+                        &short_rect,
+                        fill,
+                        &colors,
+                    )),
+                ],
+            });
+            let (handle, view) = open_host_tree(cx, 1.0, probe.clone(), tree).await;
+            let placement_path = "pre:/placement".to_string();
+            let chip_path = namespaced_element_id("pre:", "placement-label");
+            let short_chip_path = namespaced_element_id("short:", "placement-label");
+            let label = rect.label.clone();
+            let expected = |window: &Window, wrap_width: f32| {
+                let run = TextRun {
+                    len: label.len(),
+                    font: Font::default(),
+                    ..Default::default()
+                };
+                let lines = window
+                    .text_system()
+                    .shape_text(
+                        SharedString::from(label.clone()),
+                        px(16.0),
+                        &[run],
+                        Some(px(wrap_width)),
+                        None,
+                    )
+                    .unwrap_or_default();
+                let visual_lines = lines
+                    .iter()
+                    .map(|line| line.wrap_boundaries.len() + 1)
+                    .sum::<usize>();
+                let height = lines
+                    .iter()
+                    .map(|line| line.size(px(20.0)).height.as_f32())
+                    .sum::<f32>()
+                    + 8.0;
+                (visual_lines, height)
+            };
+
+            cx.update_window(handle, |_view, window, cx| {
+                window.render_frame(cx);
+                let logical_at_1 = probe.logical_rects.borrow().clone();
+                let screen_at_1 = probe.screen_rects.borrow().clone();
+                let chip_at_1 = screen_at_1
+                    .iter()
+                    .find(|(p, _)| p == &chip_path)
+                    .map(|(_, r)| *r)
+                    .expect("chip screen rect at scale 1");
+                let short_chip_at_1 = screen_at_1
+                    .iter()
+                    .find(|(p, _)| p == &short_chip_path)
+                    .map(|(_, r)| *r)
+                    .expect("short chip screen rect at scale 1");
+                let placement_at_1 = screen_at_1
+                    .iter()
+                    .find(|(p, _)| p == &placement_path)
+                    .map(|(_, r)| *r)
+                    .expect("placement screen rect at scale 1");
+                let clips_at_1 = probe.paint_clips.borrow().clone();
+                let chip_clip_at_1 = clips_at_1
+                    .iter()
+                    .find(|(p, _)| p == &chip_path)
+                    .map(|(_, r)| *r)
+                    .expect("chip paint clip at scale 1");
+
+                // Scale-1 production geometry: 60 - 2*1 = 58 chip width;
+                // 58 - 2*4 = 50 wrap width; height is 8 + wrapped lines*20.
+                let (visual_lines_1, expected_height_1) = expected(window, 50.0);
+                assert!(visual_lines_1 > 1, "fixture must exercise chip wrapping");
+                assert_eq!(chip_at_1.size.width, px(58.0));
+                assert_eq!(
+                    short_chip_at_1.size,
+                    size(px(58.0), px(28.0)),
+                    "a short label still stretches to the full chip width"
+                );
+                assert!(
+                    (chip_at_1.size.height.as_f32() - expected_height_1).abs() < 0.01,
+                    "chip height must include soft wraps: {:?}",
+                    chip_at_1.size
+                );
+                assert_eq!(
+                    chip_at_1.origin,
+                    point(
+                        px(placement_at_1.origin.x.as_f32() + 1.0),
+                        px(placement_at_1.origin.y.as_f32() + 1.0),
+                    )
+                );
+                assert!(
+                    chip_at_1.size.height.as_f32() > rect.h,
+                    "the wrapped chip overflows vertically without clipping"
+                );
+
+                // Zoom-only change.
+                view.update(cx, |v, cx| {
+                    v.canvas.set_scale(2.0);
+                    cx.notify();
+                });
+                window.render_frame(cx);
+
+                let screen_at_2 = probe.screen_rects.borrow().clone();
+                let chip_at_2 = screen_at_2
+                    .iter()
+                    .find(|(p, _)| p == &chip_path)
+                    .map(|(_, r)| *r)
+                    .expect("chip screen rect at scale 2");
+                let short_chip_at_2 = screen_at_2
+                    .iter()
+                    .find(|(p, _)| p == &short_chip_path)
+                    .map(|(_, r)| *r)
+                    .expect("short chip screen rect at scale 2");
+                let placement_at_2 = screen_at_2
+                    .iter()
+                    .find(|(p, _)| p == &placement_path)
+                    .map(|(_, r)| *r)
+                    .expect("placement screen rect at scale 2");
+
+                // At scale 2 production scales the placement rect but keeps
+                // font/padding constant: chip width 120-2 = 118 and wrap
+                // width 118-8 = 110, so the label rewraps just like production.
+                let (visual_lines_2, expected_height_2) = expected(window, 110.0);
+                assert!(visual_lines_2 > 0);
+                assert_eq!(chip_at_2.size.width, px(118.0));
+                assert_eq!(
+                    short_chip_at_2.size,
+                    size(px(118.0), px(28.0)),
+                    "short-label stretch also follows the scaled placement width"
+                );
+                assert!(
+                    (chip_at_2.size.height.as_f32() - expected_height_2).abs() < 0.01,
+                    "zoomed chip height must use its own wrap width: {:?}",
+                    chip_at_2.size
+                );
+                assert_eq!(
+                    probe.logical_rects.borrow().clone(),
+                    logical_at_1,
+                    "chrome geometry changes must not alter logical layout"
+                );
+                // The ANCHOR scales exactly like the placement's own screen
+                // origin (chip = placement origin + constant inset).
+                let chip_delta = (
+                    chip_at_2.origin.x.as_f32() - chip_at_1.origin.x.as_f32(),
+                    chip_at_2.origin.y.as_f32() - chip_at_1.origin.y.as_f32(),
+                );
+                let placement_delta = (
+                    placement_at_2.origin.x.as_f32() - placement_at_1.origin.x.as_f32(),
+                    placement_at_2.origin.y.as_f32() - placement_at_1.origin.y.as_f32(),
+                );
+                assert_eq!(
+                    chip_delta, placement_delta,
+                    "chip anchor must scale exactly like the placement origin"
+                );
+                assert!(
+                    chip_delta.0 > 0.0 && chip_delta.1 > 0.0,
+                    "zoom 1→2 must move the anchor outward"
+                );
+                // The chip is NOT clipped by the 60x30 placement rect: its
+                // paint clip is the content root mask (400x300 logical,
+                // scaled), which is far larger than the placement.
+                assert_eq!(
+                    chip_clip_at_1.size,
+                    size(px(400.0), px(300.0)),
+                    "chip paints under the content root mask, not the placement rect"
+                );
+                let clips_at_2 = probe.paint_clips.borrow().clone();
+                let chip_clip_at_2 = clips_at_2
+                    .iter()
+                    .find(|(p, _)| p == &chip_path)
+                    .map(|(_, r)| *r)
+                    .expect("chip paint clip at scale 2");
+                assert_eq!(chip_clip_at_2.size, size(px(800.0), px(600.0)));
+            })
+            .unwrap();
+        }
+
+        #[gpui_kit::test]
+        async fn placements_paint_and_hit_in_board_order(cx: &mut gpui_kit::TestAppContext) {
+            use gpui_kit::test::TestWindowExt as _;
+            // Item 4: paint/hit order = tree order = board order. Overlapping
+            // placements: the later one paints on top; a rect-only chip
+            // paints inside its own placement's subtree (after its
+            // background, before its outline overlay).
+            let probe = Rc::new(Probe::default());
+            let colors = gpui_kit::component::ColorTokens::light();
+            let fill = super::super::super::board_canvas::SURFACE_FILL_FALLBACK;
+            let rect_a = super::super::super::board_canvas::PlacementRect {
+                id: "a".into(),
+                x: 0.0,
+                y: 0.0,
+                w: 100.0,
+                h: 100.0,
+                label: "a".into(),
+                resolved: true,
+            };
+            let rect_b = super::super::super::board_canvas::PlacementRect {
+                id: "b".into(),
+                x: 50.0,
+                y: 50.0,
+                w: 100.0,
+                h: 100.0,
+                label: "b".into(),
+                resolved: true,
+            };
+            let rect_c = super::super::super::board_canvas::PlacementRect {
+                id: "c".into(),
+                x: 25.0,
+                y: 25.0,
+                w: 40.0,
+                h: 20.0,
+                label: "unresolved frame: c.frame.json".into(),
+                resolved: false,
+            };
+            let leaf = || {
+                ProtoNode::Group(ProtoGroup {
+                    path: "leaf".into(),
+                    style: base_style(),
+                    children: vec![],
+                })
+            };
+            let mut root_style = base_style();
+            root_style.display = Display::Flex;
+            root_style.flex_direction = FlexDirection::Column;
+            root_style.size = size(Length::from(px(400.0)), Length::from(px(300.0)));
+            let tree = ProtoNode::Box(ProtoBox {
+                path: "content".into(),
+                style: root_style,
+                background: None,
+                border: None,
+                radius: 0.0,
+                shadows: Vec::new(),
+                clip_children: true,
+                scroll: None,
+                children: vec![
+                    ProtoNode::Box(placement_proto_box("pa:", &rect_a, fill, &colors, leaf())),
+                    ProtoNode::Box(placement_proto_box("pb:", &rect_b, fill, &colors, leaf())),
+                    ProtoNode::Box(unresolved_placement_proto_box(
+                        "pc:", &rect_c, fill, &colors,
+                    )),
+                ],
+            });
+            let (handle, _view) = open_host_tree(cx, 1.0, probe.clone(), tree).await;
+            let chip_path = namespaced_element_id("pc:", "placement-label");
+
+            cx.update_window(handle, |_view, window, cx| {
+                window.render_frame(cx);
+                // Paint order: background quads in tree order (root content
+                // box first, then placements in board order — later siblings
+                // on top).
+                let order = probe.paint_order.borrow().clone();
+                let backgrounds: Vec<&str> = order
+                    .iter()
+                    .filter(|(_, phase)| *phase == PaintPhase::BoxBackground)
+                    .map(|(p, _)| p.as_str())
+                    .collect();
+                assert_eq!(
+                    backgrounds,
+                    vec!["content", "pa:/placement", "pb:/placement", "pc:/placement"],
+                    "backgrounds paint in tree/board order"
+                );
+                // The chip paints inside c's subtree: after c's background
+                // and before c's screen-space outline overlay.
+                let pos = |path: &str, phase: PaintPhase| {
+                    order
+                        .iter()
+                        .position(|(p, ph)| p == path && *ph == phase)
+                        .unwrap_or_else(|| panic!("missing {phase:?} for {path}"))
+                };
+                let c_bg = pos("pc:/placement", PaintPhase::BoxBackground);
+                let chip_bg = pos(&chip_path, PaintPhase::ChromeChip);
+                let c_outline = pos("pc:/placement", PaintPhase::ChromeOverlay);
+                assert!(
+                    c_bg < chip_bg && chip_bg < c_outline,
+                    "chip must paint after its placement background and before its outline"
+                );
+                // Hit/screen-rect insertion order = tree order (reverse
+                // hit-test gives later siblings priority).
+                let screen_rects = probe.screen_rects.borrow();
+                let screen_paths: Vec<&str> =
+                    screen_rects.iter().map(|(p, _)| p.as_str()).collect();
+                let index_of = |path: &str| {
+                    screen_paths
+                        .iter()
+                        .position(|p| *p == path)
+                        .unwrap_or_else(|| panic!("missing screen rect for {path}"))
+                };
+                assert!(index_of("pa:/placement") < index_of("pb:/placement"));
+                assert!(index_of("pb:/placement") < index_of("pc:/placement"));
+                assert!(index_of("pc:/placement") < index_of(&chip_path));
+            })
+            .unwrap();
+        }
+
+        /// Write a minimal temp project whose board places the SAME frame
+        /// twice, covering a11y identity for duplicate text values.
+        fn write_duplicate_placement_project(dir: &std::path::Path) {
+            fn write(dir: &std::path::Path, name: &str, content: &str) {
+                std::fs::write(dir.join(name), content).unwrap();
+            }
+            std::fs::create_dir_all(dir).unwrap();
+            write(
+                dir,
+                "project.json",
+                r##"{
+  "Project": {
+    "schema_version": "1.0.0",
+    "meta": {
+      "id": "cc-dup",
+      "name": "CC Duplicate",
+      "author": "test",
+      "created": "2026-01-01",
+      "updated": "2026-01-01"
+    },
+    "defaults": { "theme": "brand", "mode": "light" },
+    "boards": ["board.json"],
+    "frames": ["dup.frame.json"],
+    "themes": ["brand.theme.json"]
+  }
+}"##,
+            );
+            write(
+                dir,
+                "brand.theme.json",
+                r##"{
+  "Theme": {
+    "name": "brand",
+    "mode": "light",
+    "groups": {
+      "color": {
+        "$type": "color",
+        "tokens": {
+          "surface": { "$value": "#ffffff" },
+          "canvas": { "$value": "#f0f0f2" },
+          "on-surface": { "$value": "#1a1a1a" }
+        }
+      },
+      "text": {
+        "$type": "dimension",
+        "tokens": { "md": { "$value": "15px" } }
+      }
+    }
+  }
+}"##,
+            );
+            write(
+                dir,
+                "board.json",
+                r##"{
+  "Board": {
+    "meta": { "id": "cc", "title": "CC Duplicate" },
+    "parent": { "project": "cc-dup" },
+    "layout": "absolute",
+    "frames": [
+      {
+        "id": "p-a",
+        "frame": "dup.frame.json",
+        "position": { "x": 0, "y": 0 }
+      },
+      {
+        "id": "p-b",
+        "frame": "dup.frame.json",
+        "position": { "x": 400, "y": 0 }
+      }
+    ]
+  }
+}"##,
+            );
+            write(
+                dir,
+                "dup.frame.json",
+                r##"{
+  "Frame": {
+    "id": "dup",
+    "title": "Dup",
+    "theme": { "name": "brand", "mode": "light" },
+    "viewport": { "width": 320, "height": 200 },
+    "root": {
+      "id": "root",
+      "type": "container",
+      "props": {
+        "container": {
+          "layout": "column",
+          "width": { "mode": "fixed", "value": 320 },
+          "height": { "mode": "fixed", "value": 200 }
+        }
+      },
+      "style": { "background": "$color.surface" },
+      "children": [
+        {
+          "id": "label",
+          "type": "text",
+          "props": {
+            "text": { "content": "same text", "size": "$text.md" }
+          },
+          "style": { "color": "$color.on-surface" }
+        }
+      ]
+    }
+  }
+}"##,
+            );
+        }
+
+        #[gpui_kit::test]
+        async fn prototype_content_duplicate_placements_have_distinct_a11y_ids(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            use gpui_kit::test::TestWindowExt as _;
+            let tmp = std::env::temp_dir().join(format!("proto-cc-dup-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&tmp);
+            write_duplicate_placement_project(&tmp);
+            let project = load_project_dir(&tmp);
+            let board = board_of(&project, "board.json");
+            let rects =
+                super::super::super::board_canvas::placement_rects(&project.workspace, board);
+            let colors = gpui_kit::component::ColorTokens::light();
+            let canvas = with_test_registry("board.json", |scrolls| {
+                prototype_content(
+                    &project,
+                    board,
+                    "board.json",
+                    &rects,
+                    1.0,
+                    1000.0,
+                    1000.0,
+                    7,
+                    &colors,
+                    scrolls,
+                )
+            });
+            let (handle, _view) = open_host_canvas(cx, canvas).await;
+            let mut viz = gpui_kit::VisualTestContext::from_window(handle, cx);
+            viz.simulate_accessibility_activation();
+            viz.update(|window, cx| window.render_frame(cx));
+            let tree = read_a11y_tree(&mut viz);
+            let duplicates = synthetic_labels(&tree)
+                .iter()
+                .filter(|(_, node)| node["aria"]["value"].as_str() == Some("same text"))
+                .map(|(_, node)| {
+                    node["accesskit_id"]
+                        .as_str()
+                        .expect("stable accesskit id")
+                        .to_string()
+                })
+                .collect::<Vec<_>>();
             assert_eq!(
-                handle.offset().y,
-                px(-30.0),
-                "offset persists after release"
+                duplicates.len(),
+                2,
+                "both placements must expose the same frame text"
             );
-        })
-        .unwrap();
+            assert_ne!(
+                duplicates[0], duplicates[1],
+                "duplicate text values must have distinct accesskit ids"
+            );
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+
+        /// Phase 2: the production hook in `render_board_canvas` (mod.rs)
+        /// selects the custom engine BY DEFAULT — no environment variable and
+        /// no renderer-selection config exist anymore. This test drives the
+        /// real `CanvasView` and uses the thread-local counters to prove the
+        /// hook invoked `prototype_content` and built a [`CustomCanvas`] for
+        /// supported roots (a vacuous pass is impossible: the assertions on
+        /// the counters fail when the hook does not select the custom path).
+        #[gpui_kit::test]
+        async fn full_path_hook_selects_custom_canvas_for_supported_roots_by_default(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            use gpui_kit::test::TestWindowExt as _;
+
+            cx.update(gpui_kit::init);
+            let calls = || PROTOTYPE_CONTENT_CALLS.with(|c| c.get());
+            let built = || PROTOTYPE_CANVAS_BUILT.with(|c| c.get());
+
+            // ONE CanvasView window for both scenarios: scenario 2 re-opens
+            // the same view with a second project, so no second window can
+            // re-render and contaminate the counters.
+            let dir =
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/hello_tabs_proto");
+            let (handle, view) = cx
+                .update(move |cx| {
+                    gpui_kit::open_window(
+                        gpui_kit::WindowOptions {
+                            window_bounds: Some(gpui_kit::WindowBounds::Windowed(Bounds::new(
+                                Default::default(),
+                                size(px(1400.0), px(900.0)),
+                            ))),
+                            ..Default::default()
+                        },
+                        cx,
+                        move |window, cx| {
+                            let view = cx.new(|cx| crate::canvas::CanvasView::new(window, cx));
+                            let result = crate::canvas::try_open_project(&dir);
+                            view.update(cx, |v, cx| {
+                                v.apply_open_result(&dir, window, cx, result);
+                            });
+                            view
+                        },
+                    )
+                })
+                .await
+                .expect("open test window");
+            let handle = handle.into();
+
+            // Scenario 1: a project whose placement root IS supported must
+            // select the custom path — the counters prove the production
+            // hook actually invoked `prototype_content` and built a
+            // CustomCanvas (not merely a render without panic).
+            let (calls_before, built_before) = (calls(), built());
+            cx.update_window(handle, |_any, window, cx| {
+                window.render_frame(cx);
+            })
+            .unwrap();
+            assert!(calls() > calls_before, "hook must invoke prototype_content");
+            assert!(
+                built() > built_before,
+                "supported root must build a CustomCanvas through the hook"
+            );
+
+            // Scenario 2: re-open the SAME view with a painted text root.
+            // The hook must build the custom canvas rather than dropping
+            // the content (no fallback path exists anymore).
+            let tmp = std::env::temp_dir().join(format!("proto-cc-painted-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&tmp);
+            write_painted_text_root_project(&tmp);
+            cx.update_window(handle, |_any, window, cx| {
+                let result = crate::canvas::try_open_project(&tmp);
+                view.update(cx, |v, cx| {
+                    v.apply_open_result(&tmp, window, cx, result);
+                });
+            })
+            .unwrap();
+            let (calls_before, built_before) = (calls(), built());
+            cx.update_window(handle, |_any, window, cx| {
+                assert!(
+                    view.read(cx).active_project.is_some(),
+                    "painted-root project must actually open"
+                );
+                window.render_frame(cx);
+            })
+            .unwrap();
+            assert!(calls() > calls_before, "hook must invoke prototype_content");
+            assert!(
+                built() > built_before,
+                "painted text root must build a CustomCanvas through the hook"
+            );
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+
+        /// Vertical scroller with fixed-height text rows for a11y visibility
+        /// tests. Returns the converted tree and its standalone scroll state.
+        fn text_scroller_tree(
+            path: &str,
+            w: f32,
+            h: f32,
+            row_heights: &[f32],
+        ) -> (ProtoNode, ProtoScroll) {
+            let children = row_heights
+                .iter()
+                .enumerate()
+                .map(|(index, height)| {
+                    let mut render = text_plan(
+                        &format!("{path}/row{index}"),
+                        &format!("row {index}"),
+                        Some(16.0),
+                        None,
+                        None,
+                        SizeSpec::Fixed(w),
+                    );
+                    render.height = SizeSpec::Fixed(*height);
+                    NodePlan::Node(render)
+                })
+                .collect();
+            let mut plan = box_plan(path, w, h, Layout::Column, None, children);
+            plan.layout.as_mut().unwrap().scroll = Scroll::Vertical;
+            let Some(ProtoNode::Box(b)) =
+                plan_to_proto_in(&NodePlan::Node(plan), &ParentCtx::Viewport, 1.0)
+            else {
+                panic!("text scroller must convert");
+            };
+            let scroll = b.scroll.clone().expect("scroll plan");
+            (ProtoNode::Box(b), scroll)
+        }
+
+        #[gpui_kit::test]
+        async fn scroller_publishes_metrics_clamps_and_maps_children_with_offset(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            use gpui_kit::test::TestWindowExt as _;
+            // Item 5: a custom scroller publishes viewport/max (SCREEN px),
+            // re-clamps its retained handle into [-max, 0] BEFORE mapping
+            // children, and shifts descendants by the handle offset while
+            // the scroller itself stays put.
+            let (tree, scroll) = scroller_tree(
+                "root",
+                100.0,
+                100.0,
+                &[100.0, 100.0, 100.0],
+                Scroll::Vertical,
+                None,
+            );
+            let handle = scroll.handle.clone();
+            let metrics = scroll.metrics.clone();
+            let probe = Rc::new(Probe::default());
+            let (win, _view) = open_host_tree(cx, 1.0, probe.clone(), tree).await;
+            cx.update_window(win, |_view, window, cx| {
+                window.render_frame(cx);
+                // Content union 300 logical px in a 100px viewport -> max 200.
+                assert_eq!(metrics.max_offset.borrow().y, px(200.0));
+                assert_eq!(metrics.max_offset.borrow().x, px(0.0));
+                let screen = probe.screen_rects.borrow().clone();
+                let (_, root_rect) = screen.iter().find(|(p, _)| p == "root").expect("root");
+                assert_eq!(*metrics.viewport.borrow(), *root_rect);
+                let (_, c2) = screen.iter().find(|(p, _)| p == "root/c2").expect("c2");
+                assert_eq!(c2.origin.y, root_rect.origin.y + px(200.0));
+                // Scroll down 50 SCREEN px: descendants shift, root stays.
+                handle.set_offset(point(px(0.0), px(-50.0)));
+                window.render_frame(cx);
+                let screen = probe.screen_rects.borrow().clone();
+                let (_, root_rect2) = screen.iter().find(|(p, _)| p == "root").expect("root");
+                let (_, c0) = screen.iter().find(|(p, _)| p == "root/c0").expect("c0");
+                let (_, c2b) = screen.iter().find(|(p, _)| p == "root/c2").expect("c2");
+                assert_eq!(*root_rect2, *root_rect, "the scroller itself never moves");
+                assert_eq!(c0.origin.y, root_rect.origin.y - px(50.0));
+                assert_eq!(c2b.origin.y, root_rect.origin.y + px(150.0));
+                // Re-clamp: an offset beyond the max is pulled back to -max
+                // BEFORE the children are mapped.
+                handle.set_offset(point(px(0.0), px(-500.0)));
+                window.render_frame(cx);
+                assert_eq!(handle.offset().y, px(-200.0));
+                let screen = probe.screen_rects.borrow().clone();
+                let (_, c0c) = screen.iter().find(|(p, _)| p == "root/c0").expect("c0");
+                assert_eq!(c0c.origin.y, root_rect.origin.y - px(200.0));
+            })
+            .unwrap();
+        }
+
+        #[gpui_kit::test]
+        async fn scroller_hitbox_excludes_its_visible_border_ring(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            use gpui_kit::test::TestWindowExt as _;
+            use gpui_kit::{InputEvent as _, Modifiers, MouseMoveEvent};
+            let (mut tree, _scroll) = scroller_tree(
+                "root",
+                100.0,
+                100.0,
+                &[100.0, 100.0, 100.0],
+                Scroll::Vertical,
+                None,
+            );
+            let ProtoNode::Box(root) = &mut tree else {
+                panic!("scroller root must be a box");
+            };
+            root.style.border_widths = Edges::all(gpui_kit::AbsoluteLength::from(px(4.0)));
+            root.border = Some(ProtoBorder {
+                color: Hsla::from(gpui_kit::rgb(0x000000)),
+                logical_width: 4.0,
+                style: gpui_kit::BorderStyle::Solid,
+                space: BorderSpace::Logical,
+            });
+            let probe = Rc::new(Probe::default());
+            let (handle, _view) = open_host_tree(cx, 1.0, probe.clone(), tree).await;
+            cx.update_window(handle, |_view, window, cx| {
+                window.render_frame(cx);
+                let screen = probe.screen_rects.borrow().clone();
+                let (_, root_rect) = screen.iter().find(|(p, _)| p == "root").expect("root");
+                let root_rect = *root_rect;
+                let hitboxes = probe.hitboxes.borrow().clone();
+                let root_hitbox = hitboxes
+                    .iter()
+                    .zip(screen.iter())
+                    .find(|(_, (p, _))| p == "root")
+                    .map(|(hitbox, _)| hitbox.clone())
+                    .expect("root hitbox");
+                assert_eq!(
+                    root_hitbox.content_mask.bounds,
+                    inset_bounds(root_rect, 4.0),
+                    "scroller hitbox captures its own border-inset mask"
+                );
+
+                window.dispatch_event(
+                    MouseMoveEvent {
+                        position: point(
+                            px(root_rect.origin.x.as_f32() + 2.0),
+                            px(root_rect.origin.y.as_f32() + 2.0),
+                        ),
+                        pressed_button: None,
+                        modifiers: Modifiers::default(),
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                window.render_frame(cx);
+                let screen = probe.screen_rects.borrow().clone();
+                let hitboxes = probe.hitboxes.borrow().clone();
+                let root_hitbox = hitboxes
+                    .iter()
+                    .zip(screen.iter())
+                    .find(|(_, (p, _))| p == "root")
+                    .map(|(hitbox, _)| hitbox.clone())
+                    .expect("root hitbox after border move");
+                assert!(
+                    !root_hitbox.is_hovered(window),
+                    "the visible border ring must not hit the scroller"
+                );
+
+                window.dispatch_event(
+                    MouseMoveEvent {
+                        position: root_rect.center(),
+                        pressed_button: None,
+                        modifiers: Modifiers::default(),
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                window.render_frame(cx);
+                let screen = probe.screen_rects.borrow().clone();
+                let hitboxes = probe.hitboxes.borrow().clone();
+                let root_hitbox = hitboxes
+                    .iter()
+                    .zip(screen.iter())
+                    .find(|(_, (p, _))| p == "root")
+                    .map(|(hitbox, _)| hitbox.clone())
+                    .expect("root hitbox after center move");
+                assert!(root_hitbox.is_hovered(window));
+            })
+            .unwrap();
+        }
+
+        #[gpui_kit::test]
+        async fn a11y_scrolled_out_text_disappears_and_returns_with_same_id(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            use gpui_kit::test::TestWindowExt as _;
+            use std::collections::BTreeMap;
+            let (tree, scroll) = text_scroller_tree("root", 100.0, 100.0, &[100.0, 100.0, 100.0]);
+            let handle = scroll.handle.clone();
+            let (window_handle, _view) =
+                open_host_tree(cx, 1.0, Rc::new(Probe::default()), tree).await;
+            let mut viz = gpui_kit::VisualTestContext::from_window(window_handle, cx);
+            viz.simulate_accessibility_activation();
+            let labels_at = |viz: &mut gpui_kit::VisualTestContext| {
+                viz.update(|window, cx| window.render_frame(cx));
+                let tree = read_a11y_tree(viz);
+                synthetic_labels(&tree)
+                    .into_iter()
+                    .map(|(_, node)| {
+                        (
+                            node["aria"]["value"]
+                                .as_str()
+                                .expect("row value")
+                                .to_string(),
+                            node["accesskit_id"].as_str().expect("row id").to_string(),
+                        )
+                    })
+                    .collect::<BTreeMap<_, _>>()
+            };
+            let initial = labels_at(&mut viz);
+            assert_eq!(initial.keys().collect::<Vec<_>>(), vec!["row 0"]);
+            let initial_row0_id = initial["row 0"].clone();
+
+            viz.update(|window, cx| {
+                handle.set_offset(point(px(0.0), px(-100.0)));
+                window.render_frame(cx);
+            });
+            let tree = read_a11y_tree(&mut viz);
+            let values = synthetic_labels(&tree)
+                .into_iter()
+                .map(|(_, node)| node["aria"]["value"].as_str().expect("row value"))
+                .collect::<Vec<_>>();
+            assert_eq!(values, vec!["row 1"]);
+
+            viz.update(|window, cx| {
+                handle.set_offset(point(px(0.0), px(-200.0)));
+                window.render_frame(cx);
+            });
+            let tree = read_a11y_tree(&mut viz);
+            let values = synthetic_labels(&tree)
+                .into_iter()
+                .map(|(_, node)| node["aria"]["value"].as_str().expect("row value"))
+                .collect::<Vec<_>>();
+            assert_eq!(values, vec!["row 2"]);
+
+            viz.update(|window, cx| {
+                handle.set_offset(point(px(0.0), px(0.0)));
+                window.render_frame(cx);
+            });
+            let returned = labels_at(&mut viz);
+            assert_eq!(returned.keys().collect::<Vec<_>>(), vec!["row 0"]);
+            assert_eq!(returned["row 0"], initial_row0_id);
+        }
+
+        #[gpui_kit::test]
+        async fn scroller_max_and_reclamp_follow_zoom_and_content_changes(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            use gpui_kit::test::TestWindowExt as _;
+            // Item 5: the published max scales with the zoom (logical max ×
+            // scale) and the handle is re-clamped every prepaint when the max
+            // shrinks — zoom-out and content changes included (the native
+            // div prepaint never runs for a custom scroller).
+            let (tree, scroll) = scroller_tree(
+                "root",
+                100.0,
+                100.0,
+                &[100.0, 100.0, 100.0],
+                Scroll::Vertical,
+                None,
+            );
+            let handle = scroll.handle.clone();
+            let metrics = scroll.metrics.clone();
+            let probe = Rc::new(Probe::default());
+            let canvas = make_canvas_tree(2.0, probe.clone(), tree);
+            let (win, view) = open_host_canvas(cx, canvas).await;
+            cx.update_window(win, |_view, window, cx| {
+                window.render_frame(cx);
+                // Scale 2: logical max 200 -> SCREEN max 400.
+                assert_eq!(metrics.max_offset.borrow().y, px(400.0));
+                handle.set_offset(point(px(0.0), px(-300.0)));
+                window.render_frame(cx);
+                assert_eq!(handle.offset().y, px(-300.0), "within the scale-2 max");
+                // Zoom out to 1: max halves to 200 -> re-clamp.
+                view.update(cx, |v, cx| {
+                    v.canvas.set_scale(1.0);
+                    cx.notify();
+                });
+                window.render_frame(cx);
+                assert_eq!(metrics.max_offset.borrow().y, px(200.0));
+                assert_eq!(handle.offset().y, px(-200.0), "re-clamped on zoom-out");
+                // Content shrink (2 children instead of 3): max 100. The new
+                // tree carries FRESH standalone state (this host has no
+                // registry — production wires the retained state back in via
+                // patch_scroll_handles), so drive the NEW scroller's shared
+                // Rc state, exactly like the production registry would.
+                let (tree2, scroll2) = scroller_tree(
+                    "root",
+                    100.0,
+                    100.0,
+                    &[100.0, 100.0],
+                    Scroll::Vertical,
+                    None,
+                );
+                let handle2 = scroll2.handle.clone();
+                let metrics2 = scroll2.metrics.clone();
+                view.update(cx, |v, cx| {
+                    v.canvas.set_root(tree2);
+                    cx.notify();
+                });
+                handle2.set_offset(point(px(0.0), px(-500.0)));
+                window.render_frame(cx);
+                assert_eq!(metrics2.max_offset.borrow().y, px(100.0));
+                assert_eq!(
+                    handle2.offset().y,
+                    px(-100.0),
+                    "re-clamped on content shrink"
+                );
+            })
+            .unwrap();
+        }
+
+        #[gpui_kit::test]
+        async fn nested_scrollers_sum_offsets_and_sequences_order_board_parent_child(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            use gpui_kit::test::TestWindowExt as _;
+            // Item 5: nested scrollers sum their SCREEN offsets (the inner
+            // scroller itself moves only with the OUTER offset; its children
+            // with outer + inner), and owner-hitbox sequences allocate in
+            // tree order against the shared counter: board < parent < child.
+            let inner_children: Vec<NodePlan> = (0..3)
+                .map(|i| {
+                    NodePlan::Node(box_plan(
+                        &format!("root/inner/c{i}"),
+                        100.0,
+                        100.0,
+                        Layout::Column,
+                        None,
+                        vec![],
+                    ))
+                })
+                .collect();
+            let mut inner_plan = box_plan(
+                "root/inner",
+                100.0,
+                100.0,
+                Layout::Column,
+                None,
+                inner_children,
+            );
+            inner_plan.layout.as_mut().unwrap().scroll = Scroll::Vertical;
+            let mut outer_plan = box_plan(
+                "root",
+                100.0,
+                100.0,
+                Layout::Column,
+                None,
+                vec![
+                    NodePlan::Node(inner_plan),
+                    NodePlan::Node(box_plan(
+                        "root/s1",
+                        100.0,
+                        100.0,
+                        Layout::Column,
+                        None,
+                        vec![],
+                    )),
+                    NodePlan::Node(box_plan(
+                        "root/s2",
+                        100.0,
+                        100.0,
+                        Layout::Column,
+                        None,
+                        vec![],
+                    )),
+                ],
+            );
+            outer_plan.layout.as_mut().unwrap().scroll = Scroll::Vertical;
+            let Some(tree) =
+                plan_to_proto_in(&NodePlan::Node(outer_plan), &ParentCtx::Viewport, 1.0)
+            else {
+                panic!("outer scroller must convert")
+            };
+            let outer_scroll = find_scroll_by_path(&tree, "root").expect("outer scroll plan");
+            let inner_scroll = find_scroll_by_path(&tree, "root/inner").expect("inner scroll plan");
+            let counter = Rc::new(Cell::new(0));
+            let board_state = Rc::new(RefCell::new(OwnerHitState::default()));
+            let probe = Rc::new(Probe::default());
+            let canvas =
+                make_canvas_tree(1.0, probe.clone(), tree).with_owner_counter(counter.clone());
+            let (win, _view) =
+                open_board_host(cx, canvas, board_state.clone(), counter.clone()).await;
+            cx.update_window(win, |_view, window, cx| {
+                window.render_frame(cx);
+                let board_seq = board_state.borrow().sequence();
+                let outer_seq = outer_scroll.owner.borrow().sequence();
+                let inner_seq = inner_scroll.owner.borrow().sequence();
+                assert!(
+                    board_seq < outer_seq && outer_seq < inner_seq,
+                    "sequences must order board < parent < child: {board_seq} {outer_seq} {inner_seq}"
+                );
+                // Nested offsets sum in screen px.
+                outer_scroll.handle.set_offset(point(px(0.0), px(-30.0)));
+                inner_scroll.handle.set_offset(point(px(0.0), px(-20.0)));
+                window.render_frame(cx);
+                let screen = probe.screen_rects.borrow().clone();
+                let (_, root) = screen.iter().find(|(p, _)| p == "root").expect("root");
+                let (_, inner) = screen
+                    .iter()
+                    .find(|(p, _)| p == "root/inner")
+                    .expect("inner");
+                let (_, c0) = screen
+                    .iter()
+                    .find(|(p, _)| p == "root/inner/c0")
+                    .expect("c0");
+                assert_eq!(
+                    inner.origin.y,
+                    root.origin.y - px(30.0),
+                    "the inner scroller moves only with the outer offset"
+                );
+                assert_eq!(
+                    c0.origin.y,
+                    root.origin.y - px(30.0) - px(20.0),
+                    "inner children receive outer + inner offsets"
+                );
+            })
+            .unwrap();
+        }
+
+        #[gpui_kit::test]
+        async fn owner_hitbox_visible_region_is_clipped_by_ancestor_masks(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            use gpui_kit::test::TestWindowExt as _;
+            // Item 5: the router hitbox of a scroller captures the ancestor
+            // content mask at insertion — a scroller placed outside its
+            // ancestor's clip has an empty visible region and cannot capture
+            // pointer points there (the production router invariant).
+            let mut inner_plan = box_plan(
+                "root/inner",
+                100.0,
+                100.0,
+                Layout::Column,
+                None,
+                vec![NodePlan::Node(box_plan(
+                    "root/inner/c0",
+                    100.0,
+                    100.0,
+                    Layout::Column,
+                    None,
+                    vec![],
+                ))],
+            );
+            inner_plan.layout.as_mut().unwrap().scroll = Scroll::Vertical;
+            inner_plan.layout.as_mut().unwrap().margin = [150.0, 0.0, 0.0, 0.0];
+            let mut outer_plan = box_plan(
+                "root",
+                100.0,
+                100.0,
+                Layout::Column,
+                None,
+                vec![NodePlan::Node(inner_plan)],
+            );
+            outer_plan.layout.as_mut().unwrap().scroll = Scroll::Vertical;
+            let Some(tree) =
+                plan_to_proto_in(&NodePlan::Node(outer_plan), &ParentCtx::Viewport, 1.0)
+            else {
+                panic!("outer scroller must convert")
+            };
+            let outer_scroll = find_scroll_by_path(&tree, "root").expect("outer scroll plan");
+            let inner_scroll = find_scroll_by_path(&tree, "root/inner").expect("inner scroll plan");
+            let probe = Rc::new(Probe::default());
+            let (win, _view) = open_host_tree(cx, 1.0, probe.clone(), tree).await;
+            cx.update_window(win, |_view, window, cx| {
+                window.render_frame(cx);
+                let screen = probe.screen_rects.borrow().clone();
+                let (_, root_rect) = screen.iter().find(|(p, _)| p == "root").expect("root");
+                let (_, inner_rect) = screen
+                    .iter()
+                    .find(|(p, _)| p == "root/inner")
+                    .expect("inner");
+                assert!(
+                    inner_rect.origin.y >= root_rect.origin.y + root_rect.size.height,
+                    "sanity: the inner scroller sits outside the outer clip"
+                );
+                // The inner owner hitbox captured the OUTER clip as its mask.
+                let inner_hitbox = inner_scroll.owner.borrow().hitbox().expect("inner hitbox");
+                assert_eq!(inner_hitbox.bounds, *inner_rect);
+                assert_eq!(
+                    inner_hitbox.content_mask.bounds, *root_rect,
+                    "inner owner hitbox must capture the ancestor clip"
+                );
+                // A point inside the inner bounds but outside the clip is not
+                // hovered for the inner owner; an interior outer point is.
+                let outside = point(
+                    inner_rect.origin.x + px(50.0),
+                    inner_rect.origin.y + px(50.0),
+                );
+                assert!(
+                    !inner_hitbox.is_hovered_at(outside, window),
+                    "clipped-away region must not be hovered"
+                );
+                let outer_hitbox = outer_scroll.owner.borrow().hitbox().expect("outer hitbox");
+                let inside = point(root_rect.origin.x + px(50.0), root_rect.origin.y + px(50.0));
+                assert!(outer_hitbox.is_hovered_at(inside, window));
+            })
+            .unwrap();
+        }
+
+        #[gpui_kit::test]
+        async fn two_scrollers_keep_independent_offsets_and_native_scrollbars(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            use gpui_kit::test::TestWindowExt as _;
+            // Item 5: two sibling scrollers with native scrollbars keep
+            // independent offsets and independent ScrollbarState (stable
+            // namespaced ids); the fresh AnyElement scrollbars are driven
+            // once per frame across repeated frames without panics.
+            let bar = || {
+                Some(ScrollbarPaint {
+                    thumb: Some(gpui_kit::rgb(0x888888)),
+                    track: Some(gpui_kit::rgb(0x333333)),
+                    width: Some(8.0),
+                    radius: Some(4.0),
+                    visibility: ScrollbarVisibility::Always,
+                })
+            };
+            let mk = |path: &str| {
+                let children: Vec<NodePlan> = (0..3)
+                    .map(|i| {
+                        NodePlan::Node(box_plan(
+                            &format!("{path}/c{i}"),
+                            100.0,
+                            100.0,
+                            Layout::Column,
+                            None,
+                            vec![],
+                        ))
+                    })
+                    .collect();
+                let mut p = box_plan(path, 100.0, 100.0, Layout::Column, None, children);
+                p.layout.as_mut().unwrap().scroll = Scroll::Vertical;
+                p.paint.scrollbar = bar();
+                p
+            };
+            let root_plan = box_plan(
+                "root",
+                200.0,
+                100.0,
+                Layout::Row,
+                None,
+                vec![NodePlan::Node(mk("root/a")), NodePlan::Node(mk("root/b"))],
+            );
+            let Some(tree) =
+                plan_to_proto_in(&NodePlan::Node(root_plan), &ParentCtx::Viewport, 1.0)
+            else {
+                panic!("root must convert")
+            };
+            let a = find_scroll_by_path(&tree, "root/a").expect("a scroll plan");
+            let b = find_scroll_by_path(&tree, "root/b").expect("b scroll plan");
+            assert_ne!(
+                namespaced_element_id(&a.element_id, "scrollbar"),
+                namespaced_element_id(&b.element_id, "scrollbar"),
+                "scrollbar ids must be independent"
+            );
+            let probe = Rc::new(Probe::default());
+            let (win, _view) = open_host_tree(cx, 1.0, probe.clone(), tree).await;
+            cx.update_window(win, |_view, window, cx| {
+                // Two frames: fresh scrollbar AnyElements per frame, state
+                // retained per global id.
+                window.render_frame(cx);
+                window.render_frame(cx);
+                a.handle.set_offset(point(px(0.0), px(-40.0)));
+                b.handle.set_offset(point(px(0.0), px(-10.0)));
+                window.render_frame(cx);
+                assert_eq!(a.handle.offset().y, px(-40.0));
+                assert_eq!(b.handle.offset().y, px(-10.0));
+                assert_eq!(a.metrics.max_offset.borrow().y, px(200.0));
+                assert_eq!(b.metrics.max_offset.borrow().y, px(200.0));
+                let screen = probe.screen_rects.borrow().clone();
+                let (_, ra) = screen.iter().find(|(p, _)| p == "root/a").expect("a");
+                let (_, rb) = screen.iter().find(|(p, _)| p == "root/b").expect("b");
+                let (_, ca) = screen.iter().find(|(p, _)| p == "root/a/c0").expect("a/c0");
+                let (_, cb) = screen.iter().find(|(p, _)| p == "root/b/c0").expect("b/c0");
+                assert_eq!(ca.origin.y, ra.origin.y - px(40.0));
+                assert_eq!(cb.origin.y, rb.origin.y - px(10.0));
+            })
+            .unwrap();
+        }
+
+        #[gpui_kit::test]
+        async fn scrollbar_thumb_drag_moves_the_shared_handle_and_clamps(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            use gpui_kit::InputEvent as _;
+            use gpui_kit::test::TestWindowExt as _;
+            // Item 5: the native scrollbar driven by the custom canvas moves
+            // the SAME retained handle the router writes (thumb drag),
+            // keeps dragging when the pointer leaves the bar, and clamps at
+            // the published max. Board-pan non-interference is by
+            // construction (the scrollbar listeners stop propagation; the
+            // router's single-owner latch) and is covered at the production
+            // level by the existing router tests — this host has no board.
+            let bar = Some(ScrollbarPaint {
+                thumb: Some(gpui_kit::rgb(0x888888)),
+                track: Some(gpui_kit::rgb(0x333333)),
+                width: Some(8.0),
+                radius: Some(4.0),
+                visibility: ScrollbarVisibility::Always,
+            });
+            // Content 130 in a 100px viewport: max 30 and a thumb that fills
+            // most of the track, so the press deterministically lands on the
+            // thumb (not the track-jump branch).
+            let (tree, scroll) =
+                scroller_tree("root", 100.0, 100.0, &[100.0, 30.0], Scroll::Vertical, bar);
+            let handle = scroll.handle.clone();
+            let probe = Rc::new(Probe::default());
+            let (win, _view) = open_host_tree(cx, 1.0, probe.clone(), tree).await;
+            cx.update_window(win, |_view, window, cx| {
+                window.render_frame(cx);
+                let screen = probe.screen_rects.borrow().clone();
+                let (_, root_rect) = screen.iter().find(|(p, _)| p == "root").expect("root");
+                // Vertical track: right edge, width 8 (explicit IR width at
+                // scale 1). gpui-base defaults: THUMB_INSET = 4, so the thumb
+                // x-range is [right-12, right-4) and the bar hitbox is
+                // [right-8, right) — click at right-6 (the intersection),
+                // y = top+30 (inside the thumb at offset 0).
+                let bar_x = root_rect.origin.x + root_rect.size.width - px(6.0);
+                let thumb_point = point(bar_x, root_rect.origin.y + px(30.0));
+                let dispatch_move =
+                    |window: &mut Window, pos: Point<Pixels>, pressed: bool, cx: &mut App| {
+                        window.dispatch_event(
+                            gpui_kit::MouseMoveEvent {
+                                position: pos,
+                                pressed_button: pressed.then_some(gpui_kit::MouseButton::Left),
+                                modifiers: Default::default(),
+                            }
+                            .to_platform_input(),
+                            cx,
+                        );
+                    };
+                // Hover, then press on the thumb.
+                dispatch_move(window, thumb_point, false, cx);
+                window.dispatch_event(
+                    gpui_kit::MouseDownEvent {
+                        button: gpui_kit::MouseButton::Left,
+                        position: thumb_point,
+                        modifiers: Default::default(),
+                        ..Default::default()
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                // Drag down inside the bar (travel is ~23px for this
+                // geometry, so top+50 lands mid-travel).
+                dispatch_move(
+                    window,
+                    point(bar_x, root_rect.origin.y + px(50.0)),
+                    true,
+                    cx,
+                );
+                window.render_frame(cx);
+                let after_drag = handle.offset().y.as_f32();
+                assert!(
+                    after_drag < 0.0 && after_drag > -30.0,
+                    "thumb drag must move the shared handle mid-travel: {after_drag}"
+                );
+                // Drag far OUTSIDE the bar: the drag continues and clamps at
+                // the published max (-200).
+                dispatch_move(
+                    window,
+                    point(bar_x + px(400.0), root_rect.origin.y + px(600.0)),
+                    true,
+                    cx,
+                );
+                window.render_frame(cx);
+                assert_eq!(
+                    handle.offset().y,
+                    px(-30.0),
+                    "drag outside the bar must clamp at the published max"
+                );
+                // Release.
+                window.dispatch_event(
+                    gpui_kit::MouseUpEvent {
+                        button: gpui_kit::MouseButton::Left,
+                        position: point(bar_x + px(400.0), root_rect.origin.y + px(600.0)),
+                        modifiers: Default::default(),
+                        ..Default::default()
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                window.render_frame(cx);
+                assert_eq!(
+                    handle.offset().y,
+                    px(-30.0),
+                    "offset persists after release"
+                );
+            })
+            .unwrap();
+        }
+
+        // -----------------------------------------------------------------
+        // Fractional-zoom residual characterization (zoom 1.25)
+        // -----------------------------------------------------------------
+        //
+        // Contract under test: logical layout is zoom-invariant; the
+        // fractional-zoom glyph/wrapping/snapping residuals between this
+        // paint path and the production mechanism (GPUI shaping and painting
+        // natively in screen space at the scaled metrics) are MEASURED and
+        // reported here, never hidden or declared pixel-identical. Every
+        // expectation is computed in-test from ACTUAL probe recordings
+        // (screen origins, logical widths, logical font metrics) with
+        // GPUI's own shaper; no absolute font-dependent pixel value is
+        // asserted, and snapped values always come from `window.pixel_snap`
+        // (the test platform window has scale factor 2.0, so snapping lands
+        // on the half-logical-px grid).
+
+        /// One glyph of a shaping, flattened in paint order with its visual
+        /// line index (global across physical lines, advancing at every
+        /// soft wrap and every explicit newline — the same accounting
+        /// `paint_text_lines` uses) and the x anchor of its visual line
+        /// (the first glyph's unwrapped x position; 0 on the first visual
+        /// line of a physical line).
+        #[derive(Debug, Clone)]
+        struct FlatGlyph {
+            id: gpui_kit::GlyphId,
+            x: f32,
+            y: f32,
+            is_emoji: bool,
+            visual_line: usize,
+            line_ix: usize,
+            wrap_start_x: f32,
+        }
+
+        /// A shaping flattened for residual comparison: glyphs in paint
+        /// order, per-physical-line (ascent, descent) and the raw wrap
+        /// boundaries as `(run_ix, glyph_ix)` pairs per physical line.
+        #[derive(Debug, Default)]
+        struct FlatShaping {
+            glyphs: Vec<FlatGlyph>,
+            line_metrics: Vec<(f32, f32)>,
+            wrap_boundaries: Vec<Vec<(usize, usize)>>,
+        }
+
+        /// Flatten shaped lines exactly the way `paint_text_lines` walks
+        /// them (runs in order, glyphs in paint order, wrap boundaries
+        /// resetting the x anchor and advancing the visual line).
+        fn flatten_shaping(lines: &[gpui_kit::WrappedLine]) -> FlatShaping {
+            let mut flat = FlatShaping::default();
+            let mut visual_line = 0usize;
+            for (line_ix, line) in lines.iter().enumerate() {
+                flat.line_metrics
+                    .push((line.ascent().as_f32(), line.descent().as_f32()));
+                flat.wrap_boundaries.push(
+                    line.wrap_boundaries
+                        .iter()
+                        .map(|b| (b.run_ix, b.glyph_ix))
+                        .collect(),
+                );
+                let mut wrap_start_x = 0.0f32;
+                let mut wraps = line.wrap_boundaries.iter().peekable();
+                for (run_ix, run) in line.runs().iter().enumerate() {
+                    for (glyph_ix, glyph) in run.glyphs.iter().enumerate() {
+                        if wraps
+                            .peek()
+                            .is_some_and(|b| b.run_ix == run_ix && b.glyph_ix == glyph_ix)
+                        {
+                            wraps.next();
+                            visual_line += 1;
+                            wrap_start_x = glyph.position.x.as_f32();
+                        }
+                        flat.glyphs.push(FlatGlyph {
+                            id: glyph.id,
+                            x: glyph.position.x.as_f32(),
+                            y: glyph.position.y.as_f32(),
+                            is_emoji: glyph.is_emoji,
+                            visual_line,
+                            line_ix,
+                            wrap_start_x,
+                        });
+                    }
+                }
+                // The next explicit newline starts after all visual lines
+                // of this physical line, including its soft wraps.
+                visual_line += 1;
+            }
+            flat
+        }
+
+        /// Shape `content` with GPUI's own shaper (the same entry point
+        /// prepaint and production's Label use) at the given font size and
+        /// wrap width, flattened for comparison.
+        fn shape_flat(
+            window: &Window,
+            content: &str,
+            font: &Font,
+            font_size: f32,
+            wrap_width: f32,
+        ) -> FlatShaping {
+            let run = TextRun {
+                len: content.len(),
+                font: font.clone(),
+                ..Default::default()
+            };
+            let lines = window
+                .text_system()
+                .shape_text(
+                    SharedString::from(content),
+                    px(font_size),
+                    &[run],
+                    Some(px(wrap_width)),
+                    None,
+                )
+                .unwrap_or_default();
+            flatten_shaping(&lines)
+        }
+
+        /// Measured outcome of one fractional-zoom residual characterization.
+        #[derive(Debug)]
+        struct FractionalReport {
+            glyphs: usize,
+            boundaries_match: bool,
+            logical_wraps: usize,
+            scaled_wraps: usize,
+        }
+
+        /// Measure one text node's fractional-zoom glyph residuals against
+        /// the independent production-mechanism expectation and report
+        /// them. Production scales the text metrics at plan time and emits
+        /// a Label with the scaled px; GPUI then shapes and paints natively
+        /// in screen space, pixel-snapping the line height at the scaled
+        /// size and placing each glyph at origin + glyph position +
+        /// baseline offset (padding_top = (line_height - ascent -
+        /// descent) / 2), with wrap boundaries resetting the x anchor and
+        /// advancing y by one line height. The expectation below re-shapes
+        /// with GPUI's own shaper at those scaled metrics and mirrors that
+        /// placement; it does NOT re-derive `paint_text_lines`' formula.
+        ///
+        /// Asserts only: structural glyph identity (2), the exact painted
+        /// font-size contract (3), and residual <= derived bound + eps
+        /// (4-5, or the documented one-visual-line envelope when the wrap
+        /// boundaries diverge — 7). Every absolute residual is reported
+        /// via eprintln! (6). Chrome paths are excluded by the path filter
+        /// (chrome paints at scale 1.0 by design).
+        fn measure_fractional_zoom_residuals(
+            window: &Window,
+            probe: &Probe,
+            path: &str,
+            content: &str,
+            font: &Font,
+            scale: f32,
+            fixture: &str,
+        ) -> FractionalReport {
+            /// f32 anchor-math rounding slack for the residual bounds.
+            const EPS: f64 = 1e-3;
+            // ---- Actual probe recordings (never assumptions). ----
+            let (logical_font_size, logical_line_height) = {
+                let metrics = probe.text_metrics.borrow();
+                let (_, font_size, line_height, _) = metrics
+                    .iter()
+                    .find(|(p, ..)| p.as_str() == path)
+                    .unwrap_or_else(|| panic!("{fixture}: no text metrics recorded for {path}"))
+                    .clone();
+                (font_size, line_height)
+            };
+            let logical_width = {
+                let rects = probe.logical_rects.borrow();
+                rects
+                    .iter()
+                    .find(|(p, _)| p.as_str() == path)
+                    .unwrap_or_else(|| panic!("{fixture}: no logical rect recorded for {path}"))
+                    .1
+                    .size
+                    .width
+                    .as_f32()
+            };
+            let screen_origin = {
+                let rects = probe.screen_rects.borrow();
+                rects
+                    .iter()
+                    .find(|(p, _)| p.as_str() == path)
+                    .unwrap_or_else(|| panic!("{fixture}: no screen rect recorded for {path}"))
+                    .1
+                    .origin
+            };
+            let painted: Vec<PaintedGlyph> = probe
+                .painted_glyphs
+                .borrow()
+                .iter()
+                .filter(|g| g.path == path)
+                .cloned()
+                .collect();
+            assert!(
+                !painted.is_empty(),
+                "{fixture}: fixture must paint glyphs for {path}"
+            );
+            // ---- Two shapings from GPUI's own shaper: the logical one
+            // (what prepaint shapes at, final logical width) and the scaled
+            // production-mechanism one. ----
+            let logical = shape_flat(window, content, font, logical_font_size, logical_width);
+            let scaled = shape_flat(
+                window,
+                content,
+                font,
+                logical_font_size * scale,
+                logical_width * scale,
+            );
+            // Production pixel-snaps the line height at the scaled size.
+            let lh_l = f64::from(logical_line_height);
+            let lh_s = f64::from(window.pixel_snap(px(logical_line_height * scale)).as_f32());
+            let scale_f64 = f64::from(scale);
+            let origin_x = f64::from(screen_origin.x.as_f32());
+            let origin_y = f64::from(screen_origin.y.as_f32());
+
+            // ---- (2) Structural glyph identity: same count and GlyphId
+            // sequence in paint order (soft wraps move glyphs between
+            // visual lines, never drop/reorder them). ----
+            assert_eq!(
+                painted.len(),
+                logical.glyphs.len(),
+                "{fixture}: probe recordings must match the logical shaping glyph-for-glyph"
+            );
+            for (i, (p, l)) in painted.iter().zip(logical.glyphs.iter()).enumerate() {
+                assert_eq!(
+                    p.glyph_id, l.id,
+                    "{fixture}: painted glyph id diverges from the logical shaping at index {i}"
+                );
+                assert_eq!(
+                    p.is_emoji, l.is_emoji,
+                    "{fixture}: painted emoji flag diverges from the logical shaping at index {i}"
+                );
+            }
+            assert_eq!(
+                painted.len(),
+                scaled.glyphs.len(),
+                "{fixture}: painted glyph count {} != scaled expectation glyph count {}",
+                painted.len(),
+                scaled.glyphs.len()
+            );
+            for (i, (p, s)) in painted.iter().zip(scaled.glyphs.iter()).enumerate() {
+                assert_eq!(
+                    p.glyph_id, s.id,
+                    "{fixture}: glyph id sequence diverges from the scaled expectation at paint index {i}"
+                );
+            }
+            // ---- (3) Painted font-size contract: exactly the scaled
+            // logical size (the same f32 multiply the paint path performs). ----
+            let expected_font_size = px(logical_font_size * scale);
+            for p in &painted {
+                assert_eq!(
+                    p.font_size, expected_font_size,
+                    "{fixture}: painted font size must be exactly px(logical * scale)"
+                );
+            }
+
+            // ---- Wrap-boundary comparison between the logical shaping and
+            // the scaled expectation shaping (7). ----
+            let mut wrap_divergences = 0usize;
+            for (lb, sb) in logical
+                .wrap_boundaries
+                .iter()
+                .zip(scaled.wrap_boundaries.iter())
+            {
+                for (a, b) in lb.iter().zip(sb.iter()) {
+                    if a != b {
+                        wrap_divergences += 1;
+                    }
+                }
+                wrap_divergences += lb.len().abs_diff(sb.len());
+            }
+            wrap_divergences += logical
+                .wrap_boundaries
+                .len()
+                .abs_diff(scaled.wrap_boundaries.len());
+            let visual_lines_match = logical
+                .glyphs
+                .iter()
+                .zip(scaled.glyphs.iter())
+                .all(|(l, s)| l.visual_line == s.visual_line && l.line_ix == s.line_ix);
+            let boundaries_match = wrap_divergences == 0 && visual_lines_match;
+            let logical_wraps = logical.wrap_boundaries.iter().map(Vec::len).sum();
+            let scaled_wraps = scaled.wrap_boundaries.iter().map(Vec::len).sum();
+
+            // ---- (4)-(6) Per-glyph residuals against data-derived bounds.
+            let mut max_abs_dx = 0f64;
+            let mut max_abs_dy = 0f64;
+            let mut max_bound_x = 0f64;
+            let mut max_bound_y = 0f64;
+            if boundaries_match {
+                // (4) x bound: |actual_x_i - expected_x_i| <=
+                //   sum_{j < i, same visual segment} |scale*adv^L_j - adv^S_j| + EPS
+                // (advances telescope within a visual segment because both
+                // sides anchor at the segment's first glyph).
+                let mut running_x_bound = 0f64;
+                let mut segment = usize::MAX;
+                for (i, ((p, l), s)) in painted
+                    .iter()
+                    .zip(logical.glyphs.iter())
+                    .zip(scaled.glyphs.iter())
+                    .enumerate()
+                {
+                    if l.visual_line != segment {
+                        segment = l.visual_line;
+                        running_x_bound = 0.0;
+                    }
+                    let bound_x = running_x_bound;
+                    if let Some(next_l) = logical.glyphs.get(i + 1)
+                        && next_l.visual_line == l.visual_line
+                    {
+                        let adv_l = f64::from(next_l.x - l.x);
+                        let adv_s = f64::from(scaled.glyphs[i + 1].x - s.x);
+                        running_x_bound += (scale_f64 * adv_l - adv_s).abs();
+                    }
+                    // Expected x mirrors GPUI paint_line at the scaled
+                    // shaping: x = node screen origin + (pos.x - wrap_start_x).
+                    let expected_x = origin_x + f64::from(s.x - s.wrap_start_x);
+                    let dx = f64::from(p.origin.x.as_f32()) - expected_x;
+                    // (5) Expected y: origin + k*lh_screen + padTop +
+                    // ascent + pos.y, with padTop = (line_height - ascent
+                    // - descent) / 2 from each shaping.
+                    let k = l.visual_line as f64;
+                    let (ascent_l, descent_l) = logical.line_metrics[l.line_ix];
+                    let (ascent_s, descent_s) = scaled.line_metrics[s.line_ix];
+                    let ascent_l = f64::from(ascent_l);
+                    let descent_l = f64::from(descent_l);
+                    let ascent_s = f64::from(ascent_s);
+                    let descent_s = f64::from(descent_s);
+                    let pad_top_l = (lh_l - ascent_l - descent_l) / 2.0;
+                    let pad_top_s = (lh_s - ascent_s - descent_s) / 2.0;
+                    let expected_y = origin_y + k * lh_s + pad_top_s + ascent_s + f64::from(s.y);
+                    let dy = f64::from(p.origin.y.as_f32()) - expected_y;
+                    let bound_y = (scale_f64 * (pad_top_l + ascent_l) - (pad_top_s + ascent_s))
+                        .abs()
+                        + k * (scale_f64 * lh_l - lh_s).abs()
+                        + (scale_f64 * f64::from(l.y) - f64::from(s.y)).abs();
+                    max_abs_dx = max_abs_dx.max(dx.abs());
+                    max_abs_dy = max_abs_dy.max(dy.abs());
+                    max_bound_x = max_bound_x.max(bound_x);
+                    max_bound_y = max_bound_y.max(bound_y);
+                    assert!(
+                        dx.abs() <= bound_x + EPS,
+                        "{fixture}: x residual {dx:.6} exceeds derived bound {bound_x:.6} + eps at glyph {i}"
+                    );
+                    assert!(
+                        dy.abs() <= bound_y + EPS,
+                        "{fixture}: y residual {dy:.6} exceeds derived bound {bound_y:.6} + eps at glyph {i} (visual line {})",
+                        l.visual_line
+                    );
+                }
+            } else {
+                // (7) Divergence branch: a MEASURED report, not a pinned
+                // expectation. Glyph sequence equality was asserted above;
+                // the y envelope additionally allows a one-visual-line
+                // shift (+ lh_screen). x is reported but not bounded:
+                // diverging wrap anchors move x by whole segments.
+                eprintln!(
+                    "[fractional-zoom {fixture}] WRAP DIVERGENCE: logical boundaries {:?} vs scaled {:?}",
+                    logical.wrap_boundaries, scaled.wrap_boundaries
+                );
+                for (i, ((p, l), s)) in painted
+                    .iter()
+                    .zip(logical.glyphs.iter())
+                    .zip(scaled.glyphs.iter())
+                    .enumerate()
+                {
+                    let k = l.visual_line.max(s.visual_line) as f64;
+                    let (ascent_l, descent_l) = logical.line_metrics[l.line_ix];
+                    let (ascent_s, descent_s) = scaled.line_metrics[s.line_ix];
+                    let ascent_l = f64::from(ascent_l);
+                    let descent_l = f64::from(descent_l);
+                    let ascent_s = f64::from(ascent_s);
+                    let descent_s = f64::from(descent_s);
+                    let pad_top_l = (lh_l - ascent_l - descent_l) / 2.0;
+                    let pad_top_s = (lh_s - ascent_s - descent_s) / 2.0;
+                    let expected_y = origin_y
+                        + s.visual_line as f64 * lh_s
+                        + pad_top_s
+                        + ascent_s
+                        + f64::from(s.y);
+                    let dy = f64::from(p.origin.y.as_f32()) - expected_y;
+                    let bound_y = (scale_f64 * (pad_top_l + ascent_l) - (pad_top_s + ascent_s))
+                        .abs()
+                        + k * (scale_f64 * lh_l - lh_s).abs()
+                        + (scale_f64 * f64::from(l.y) - f64::from(s.y)).abs()
+                        + lh_s;
+                    let expected_x = origin_x + f64::from(s.x - s.wrap_start_x);
+                    let dx = f64::from(p.origin.x.as_f32()) - expected_x;
+                    max_abs_dx = max_abs_dx.max(dx.abs());
+                    max_abs_dy = max_abs_dy.max(dy.abs());
+                    max_bound_y = max_bound_y.max(bound_y);
+                    assert!(
+                        dy.abs() <= bound_y + EPS,
+                        "{fixture}: diverged y residual {dy:.6} exceeds envelope {bound_y:.6} + eps at glyph {i}"
+                    );
+                }
+            }
+            // ---- (6) Reporting: measured residuals, derived bounds and
+            // the wrap-divergence count. ----
+            eprintln!(
+                "[fractional-zoom {fixture}] glyphs={} boundaries_match={} wrap_divergences={} max|dx|={:e}px (derived bound {:e}) max|dy|={:e}px (derived bound {:e}) lh_logical={:.3} lh_screen_snapped={:.3}",
+                painted.len(),
+                boundaries_match,
+                wrap_divergences,
+                max_abs_dx,
+                max_bound_x,
+                max_abs_dy,
+                max_bound_y,
+                lh_l,
+                lh_s
+            );
+            FractionalReport {
+                glyphs: painted.len(),
+                boundaries_match,
+                logical_wraps,
+                scaled_wraps,
+            }
+        }
+
+        /// Fixture A (part 2): single physical line, no soft wrap
+        /// (generous 400px box), 16px font / 24px line height, at
+        /// fractional zoom 1.25 — new coverage (all pre-existing tests use
+        /// 1.0/2.0/4.0). Cross-checks zoom invariance (1), then measures
+        /// the glyph residuals against the production-mechanism expectation
+        /// (2-6).
+        #[gpui_kit::test]
+        async fn fractional_zoom_glyph_residuals_single_line(cx: &mut gpui_kit::TestAppContext) {
+            use gpui_kit::test::TestWindowExt as _;
+            const CONTENT: &str = "Hello";
+            const SCALE: f32 = 1.25;
+            let probe = Rc::new(Probe::default());
+            let (handle, view) = open_host_tree(
+                cx,
+                1.0,
+                probe.clone(),
+                text_tree("root/text", CONTENT, 16.0, 24.0, Font::default()),
+            )
+            .await;
+            cx.update_window(handle, |_view, window, cx| {
+                window.render_frame(cx);
+                let logical_at_1 = probe.logical_rects.borrow().clone();
+                let measures_at_1 = probe.measure_count.get();
+                assert!(measures_at_1 > 0, "first layout must measure text");
+                // Zoom-only change 1.0 -> 1.25.
+                view.update(cx, |v, cx| {
+                    v.canvas.set_scale(SCALE);
+                    cx.notify();
+                });
+                window.render_frame(cx);
+                // (1) Zoom invariance cross-check: logical layout and the
+                // keyed measurement are unchanged by the zoom alone.
+                assert_eq!(
+                    probe.logical_rects.borrow().clone(),
+                    logical_at_1,
+                    "logical bounds must not change with zoom alone"
+                );
+                assert_eq!(
+                    probe.measure_count.get(),
+                    measures_at_1,
+                    "zoom-only change must not re-run the keyed measure closure"
+                );
+                let report = measure_fractional_zoom_residuals(
+                    window,
+                    &probe,
+                    "root/text",
+                    CONTENT,
+                    &Font::default(),
+                    SCALE,
+                    "fixture-A-single-line",
+                );
+                // Fixture precondition: generous width, no soft wrap in
+                // either shaping.
+                assert_eq!(report.logical_wraps, 0, "fixture A must not wrap logically");
+                assert_eq!(
+                    report.scaled_wraps, 0,
+                    "fixture A must not wrap at the scaled size"
+                );
+                assert!(report.boundaries_match);
+                assert!(report.glyphs > 0);
+            })
+            .unwrap();
+        }
+
+        /// Fixture B (part 2): wrapping text at fractional zoom 1.25,
+        /// reusing the pattern of
+        /// `text_wraps_at_available_width_and_preserves_zoom_invariants`
+        /// (word-granular wrapping leaves wrap slack, so wrap boundaries
+        /// match robustly across fonts). Adds the wrap-boundary comparison
+        /// (7): matching boundaries apply the per-visual-line bounds (4-5);
+        /// diverging ones are reported and asserted against the documented
+        /// one-visual-line envelope instead — a measured report, not a
+        /// pinned expectation.
+        #[gpui_kit::test]
+        async fn fractional_zoom_glyph_residuals_wrapping(cx: &mut gpui_kit::TestAppContext) {
+            use gpui_kit::test::TestWindowExt as _;
+            const CONTENT: &str = "wrap wrap wrap wrap wrap wrap";
+            const SCALE: f32 = 1.25;
+            let probe = Rc::new(Probe::default());
+            let tree = column_tree(
+                120.0,
+                300.0,
+                vec![metric_text("root/text", CONTENT, 16.0, None, 20.0, None)],
+            );
+            let (handle, view) = open_host_tree(cx, 1.0, probe.clone(), tree).await;
+            cx.update_window(handle, |_view, window, cx| {
+                window.render_frame(cx);
+                let logical_at_1 = probe.logical_rects.borrow().clone();
+                let measures_at_1 = probe.measure_count.get();
+                assert!(measures_at_1 > 0, "first layout must measure text");
+                // Zoom-only change 1.0 -> 1.25.
+                view.update(cx, |v, cx| {
+                    v.canvas.set_scale(SCALE);
+                    cx.notify();
+                });
+                window.render_frame(cx);
+                // (1) Zoom invariance cross-check.
+                assert_eq!(
+                    probe.logical_rects.borrow().clone(),
+                    logical_at_1,
+                    "logical bounds must not change with zoom alone"
+                );
+                assert_eq!(
+                    probe.measure_count.get(),
+                    measures_at_1,
+                    "zoom-only change must not re-run the keyed measure closure"
+                );
+                let report = measure_fractional_zoom_residuals(
+                    window,
+                    &probe,
+                    "root/text",
+                    CONTENT,
+                    &Font::default(),
+                    SCALE,
+                    "fixture-B-wrapping",
+                );
+                // Fixture precondition: the text must actually wrap. Either
+                // wrap-comparison branch is a valid measured outcome (the
+                // helper reports which one applied).
+                assert!(report.logical_wraps > 0, "fixture B must exercise wrapping");
+                assert!(report.glyphs > 0);
+            })
+            .unwrap();
+        }
+
+        /// Instrumentation coverage for the probe's painted-glyph recording
+        /// (part 1): both paint paths (monochrome `paint_glyph` and emoji
+        /// `paint_emoji`) record path, screen origin, painted font size,
+        /// glyph id and the emoji flag, in paint order, at fractional zoom.
+        #[gpui_kit::test]
+        async fn painted_glyph_probe_records_both_paint_paths(cx: &mut gpui_kit::TestAppContext) {
+            use gpui_kit::test::TestWindowExt as _;
+            const CONTENT: &str = "A🙂";
+            const SCALE: f32 = 1.25;
+            let probe = Rc::new(Probe::default());
+            let (handle, _view) = open_host_tree(
+                cx,
+                SCALE,
+                probe.clone(),
+                text_tree("root/text", CONTENT, 16.0, 24.0, Font::default()),
+            )
+            .await;
+            cx.update_window(handle, |_view, window, cx| {
+                window.render_frame(cx);
+                let painted = probe.painted_glyphs.borrow().clone();
+                assert_eq!(
+                    painted.len(),
+                    probe.glyph_count.get() + probe.emoji_count.get(),
+                    "every painted glyph must be recorded exactly once"
+                );
+                // The same counts the existing emoji test pins at scale
+                // 1.0; the logical shaping is zoom-invariant.
+                assert_eq!(probe.glyph_count.get(), 1, "A uses paint_glyph");
+                assert_eq!(probe.emoji_count.get(), 1, "🙂 uses paint_emoji");
+                let logical_width = probe
+                    .logical_rects
+                    .borrow()
+                    .iter()
+                    .find(|(p, _)| p == "root/text")
+                    .expect("text logical rect")
+                    .1
+                    .size
+                    .width
+                    .as_f32();
+                let logical = shape_flat(window, CONTENT, &Font::default(), 16.0, logical_width);
+                let painted_ids: Vec<gpui_kit::GlyphId> =
+                    painted.iter().map(|g| g.glyph_id).collect();
+                let shaped_ids: Vec<gpui_kit::GlyphId> =
+                    logical.glyphs.iter().map(|g| g.id).collect();
+                assert_eq!(
+                    painted_ids, shaped_ids,
+                    "recorded glyph ids must match the shaping in paint order"
+                );
+                let painted_emoji: Vec<bool> = painted.iter().map(|g| g.is_emoji).collect();
+                let shaped_emoji: Vec<bool> = logical.glyphs.iter().map(|g| g.is_emoji).collect();
+                assert_eq!(painted_emoji, shaped_emoji);
+                assert!(
+                    painted_emoji.contains(&true),
+                    "the emoji branch must be recorded"
+                );
+                for g in &painted {
+                    assert_eq!(g.path, "root/text");
+                    assert_eq!(
+                        g.font_size,
+                        px(16.0 * SCALE),
+                        "painted font size must be exactly the scaled logical size"
+                    );
+                    assert!(
+                        g.origin.x.as_f32().is_finite() && g.origin.y.as_f32().is_finite(),
+                        "recorded origins must be finite"
+                    );
+                }
+            })
+            .unwrap();
+        }
+
+        /// Fixture C (part 3): scroll/padding snapping residual at
+        /// fractional zoom. The custom path snaps the padding edges in
+        /// LOGICAL space (`prepaint_scroller`) and publishes
+        /// round2(max_logical * scale) clamped at 0 (`publish_max_screen`);
+        /// production snaps padding in SCREEN space (documented divergence,
+        /// module doc). The residual between the published max and the
+        /// in-test production-mechanism expectation is MEASURED and
+        /// reported, bounded per axis by
+        /// |scale * pad_logical_snapped - pad_screen_snapped| + 0.005
+        /// (round2) + eps — never asserted pixel-identical.
+        #[gpui_kit::test]
+        async fn fractional_zoom_scroll_padding_snapping_residual(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            use gpui_kit::test::TestWindowExt as _;
+            const SCALE: f32 = 1.25;
+            const PADDING: [f32; 4] = [10.3; 4];
+            /// f32-op rounding slack (content union / viewport mapping).
+            const EPS: f64 = 1e-3;
+            let children: Vec<NodePlan> = (0..3)
+                .map(|i| {
+                    NodePlan::Node(box_plan(
+                        &format!("root/c{i}"),
+                        100.0,
+                        100.0,
+                        Layout::Column,
+                        None,
+                        vec![],
+                    ))
+                })
+                .collect();
+            let mut plan = box_plan("root", 100.0, 100.0, Layout::Column, None, children);
+            {
+                let layout = plan.layout.as_mut().expect("box layout plan");
+                layout.scroll = Scroll::Vertical;
+                layout.padding = PADDING;
+            }
+            let Some(ProtoNode::Box(b)) =
+                plan_to_proto_in(&NodePlan::Node(plan), &ParentCtx::Viewport, 1.0)
+            else {
+                panic!("scrolling plan must convert");
+            };
+            let scroll = b.scroll.clone().expect("scroll plan must exist");
+            assert_eq!(
+                scroll.padding, PADDING,
+                "fixture padding must reach ProtoScroll"
+            );
+            let metrics = scroll.metrics.clone();
+            let probe = Rc::new(Probe::default());
+            let (handle, _view) = open_host_tree(cx, SCALE, probe.clone(), ProtoNode::Box(b)).await;
+            cx.update_window(handle, |_view, window, cx| {
+                window.render_frame(cx);
+                // Actual probe recordings: the scroller's direct children's
+                // logical rects (content union) and the scroller's screen
+                // rect (viewport).
+                let logical = probe.logical_rects.borrow().clone();
+                let screen = probe.screen_rects.borrow().clone();
+                let mut min_x = f64::INFINITY;
+                let mut min_y = f64::INFINITY;
+                let mut max_x = f64::NEG_INFINITY;
+                let mut max_y = f64::NEG_INFINITY;
+                for i in 0..3 {
+                    let child_path = format!("root/c{i}");
+                    let (_, rect) = logical
+                        .iter()
+                        .find(|(p, _)| p.as_str() == child_path)
+                        .unwrap_or_else(|| panic!("missing logical rect for {child_path}"));
+                    min_x = min_x.min(f64::from(rect.origin.x.as_f32()));
+                    min_y = min_y.min(f64::from(rect.origin.y.as_f32()));
+                    max_x = max_x.max(
+                        f64::from(rect.origin.x.as_f32()) + f64::from(rect.size.width.as_f32()),
+                    );
+                    max_y = max_y.max(
+                        f64::from(rect.origin.y.as_f32()) + f64::from(rect.size.height.as_f32()),
+                    );
+                }
+                let content_w = max_x - min_x;
+                let content_h = max_y - min_y;
+                let (_, viewport) = screen
+                    .iter()
+                    .find(|(p, _)| p == "root")
+                    .expect("scroller screen rect");
+                let viewport_w = f64::from(viewport.size.width.as_f32());
+                let viewport_h = f64::from(viewport.size.height.as_f32());
+                // Padding from the box layout (ProtoScroll.padding), snapped
+                // both ways in-test via window.pixel_snap: the custom path
+                // snaps each edge in LOGICAL space, production in SCREEN
+                // space.
+                let [pt, pr, pb, pl] = scroll.padding;
+                let pad_logical_x = f64::from(window.pixel_snap(px(pl)).as_f32())
+                    + f64::from(window.pixel_snap(px(pr)).as_f32());
+                let pad_logical_y = f64::from(window.pixel_snap(px(pt)).as_f32())
+                    + f64::from(window.pixel_snap(px(pb)).as_f32());
+                let pad_screen_x = f64::from(window.pixel_snap(px(pl * SCALE)).as_f32())
+                    + f64::from(window.pixel_snap(px(pr * SCALE)).as_f32());
+                let pad_screen_y = f64::from(window.pixel_snap(px(pt * SCALE)).as_f32())
+                    + f64::from(window.pixel_snap(px(pb * SCALE)).as_f32());
+                let scale = f64::from(SCALE);
+                // Production-mechanism expectation per axis (clamped at 0
+                // like both paths): content union * scale + screen-snapped
+                // padding - screen viewport.
+                let expectation_x = (content_w * scale + pad_screen_x - viewport_w).max(0.0);
+                let expectation_y = (content_h * scale + pad_screen_y - viewport_h).max(0.0);
+                let published = *metrics.max_offset.borrow();
+                let residual_x = (f64::from(published.x.as_f32()) - expectation_x).abs();
+                let residual_y = (f64::from(published.y.as_f32()) - expectation_y).abs();
+                let bound_x = (scale * pad_logical_x - pad_screen_x).abs() + 0.005 + EPS;
+                let bound_y = (scale * pad_logical_y - pad_screen_y).abs() + 0.005 + EPS;
+                eprintln!(
+                    "[fractional-zoom fixture-C-scroll-padding] published_max=({:.9}, {:.9}) expectation=({:.9}, {:.9}) residual=({:.9}, {:.9}) derived_bound=({:.9}, {:.9}) pad_logical_snapped=({:.3}, {:.3}) pad_screen_snapped=({:.3}, {:.3})",
+                    published.x.as_f32(),
+                    published.y.as_f32(),
+                    expectation_x,
+                    expectation_y,
+                    residual_x,
+                    residual_y,
+                    bound_x,
+                    bound_y,
+                    pad_logical_x,
+                    pad_logical_y,
+                    pad_screen_x,
+                    pad_screen_y
+                );
+                assert!(
+                    residual_x <= bound_x,
+                    "x residual {residual_x:.6} exceeds derived bound {bound_x:.6}"
+                );
+                assert!(
+                    residual_y <= bound_y,
+                    "y residual {residual_y:.6} exceeds derived bound {bound_y:.6}"
+                );
+                // The fixture must exercise a non-zero snapping-space
+                // divergence, otherwise the measurement is vacuous.
+                assert!(
+                    bound_x > 0.005 + EPS || bound_y > 0.005 + EPS,
+                    "fixture C must produce a non-zero snapping residual term"
+                );
+            })
+            .unwrap();
+        }
     }
 }

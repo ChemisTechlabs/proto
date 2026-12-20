@@ -1,9 +1,18 @@
-//! Wave 9: structural GPUI rendering of one frame placement.
+//! Wave 9: structural rendering of one frame placement — PLAN half.
+//!
+//! This module holds every decision the renderer makes before any GPUI
+//! element is built: the pure geometry/style mapping helpers, the plan
+//! types, the planner ([`plan_frame`]), the stable element-id helpers and
+//! the view-owned inner scroll registry ([`FrameScrollEntry`],
+//! [`ScrollRegistry`]). Since canvas-engine migration phase 3 (final) a
+//! single engine consumes these items: the application-rendered paint
+//! engine (`custom_canvas`, compiled under the plain `gui` feature); the
+//! legacy native Div emitter (`frame_render`) is deleted.
 //!
 //! Consumes the Wave 8 foundation — static evaluation ([`super::eval`],
 //! [`super::eval_nodes`]), token/style presentation
 //! ([`super::presentation`]) and structured diagnostics
-//! ([`super::diagnostics`]) — and renders the frame root inside each board
+//! ([`super::diagnostics`]) — and plans the frame root inside each board
 //! placement as real structural content: `page`/`container` boxes with
 //! row/column/grid/stack layout, fixed/fill/hug sizing, min/max sizes,
 //! gap/padding/margin, align/justify, stack anchor/offset, and
@@ -14,21 +23,23 @@
 //! by the canvas zoom; app chrome and the global theme font size are not
 //! touched.
 //!
-//! # Architecture: plan, then emit
+//! # Architecture: plan, then render
 //!
 //! The renderer is split in two so every decision is unit-testable without
 //! a window:
 //!
-//! - **Plan** ([`plan_frame`]): a pure walk of the node tree producing a
-//!   [`NodePlan`] tree. Repeats expand through
+//! - **Plan** (this module, [`plan_frame`]): a pure walk of the node tree
+//!   producing a [`NodePlan`] tree. Repeats expand through
 //!   [`EvalContext::expand_repeat`] with the documented caller contract
 //!   (`node.repeat.is_none()` means render once; the typed, escaped repeat
 //!   paths from Wave 8 key every instance). Visibility, the resolved style
 //!   cascade, layout props (evaluated through `Prop` refs and `$` tokens)
 //!   and every fallback decision land in the plan, scaled by the zoom.
-//! - **Emit** ([`emit_node`]): a thin mapping of the plan onto GPUI
-//!   elements (`div()` flexbox, `Label`, the gpui-base `Scrollbar`
-//!   overlay). It holds no decisions.
+//! - **Render** (`custom_canvas`): the application-rendered paint engine
+//!   converts the plan into its own logical tree and paints it through
+//!   GPUI paint APIs. It holds no planning decisions. (The wave-9 thin
+//!   Div emitter that mapped plans onto `div()`/`Label` elements was
+//!   deleted in migration phase 3.)
 //!
 //! # Fallback policy
 //!
@@ -60,6 +71,7 @@
 //! primitives/select options) and Wave 13 (images/overlay/assets) are out
 //! of scope; the fallbacks above identify exactly that.
 
+use super::OwnerHitState;
 use super::diagnostics::{DiagnosticKind, RenderDiagnostic, RenderDiagnostics, join_node_path};
 use super::eval::{EvalContext, EvalScope, child_path, repeat_item_path};
 use super::eval_nodes::Visibility;
@@ -72,15 +84,8 @@ use crate::primitives::{
 };
 use crate::primitives::{PrimitiveProps, Props};
 use crate::{Node, NodeType, Prop};
-use gpui_kit::base::{Scrollbar, ScrollbarAxis, ScrollbarMode};
-use gpui_kit::component::label::Label;
-use gpui_kit::{
-    AnyElement, BorderStyle, BoxShadow, Div, ElementId, FontWeight, Hsla, InteractiveElement,
-    IntoElement, ParentElement, Rgba, ScrollHandle, Stateful, StatefulInteractiveElement, Styled,
-    div, point, px, rgb,
-};
-
-use super::{OwnerHitState, OwnerHitbox};
+use gpui_kit::base::ScrollbarMode;
+use gpui_kit::{BorderStyle, Rgba, ScrollHandle, rgb};
 
 // ------------------------------------------------------------------
 // Pure geometry helpers (unit-tested without a window)
@@ -195,7 +200,8 @@ pub fn overflow_mode(scroll: Scroll) -> OverflowMode {
 /// contract (docs/ir-styles.md): `auto` appears while scrolling / on hover
 /// — gpui-base `Hover` shows on hover OR recent scrolling, which satisfies
 /// both; `Scrolling` does not show on initial hover. The no-composite
-/// default in [`make_scrollbar`] is `Hover`, consistent with `auto`.
+/// default is `Hover` (gpui-base `ScrollbarMode::Hover`), consistent with
+/// `auto`.
 pub fn scrollbar_mode(visibility: ScrollbarVisibility) -> Option<ScrollbarMode> {
     match visibility {
         ScrollbarVisibility::Auto => Some(ScrollbarMode::Hover),
@@ -233,30 +239,6 @@ pub fn gradient_fallback_color(gradient: &ResolvedGradient) -> Rgba {
 pub fn gradient_is_paintable(gradient: &ResolvedGradient) -> bool {
     matches!(&gradient.stops[..], [first, second]
         if (0.0..=1.0).contains(&first.position) && (0.0..=1.0).contains(&second.position))
-}
-
-/// Map a resolved, paintable `linear` gradient to a GPUI gradient
-/// background; `None` for any shape GPUI cannot represent (see
-/// [`gradient_is_paintable`]). The plan layer diagnoses unsupported
-/// shapes and substitutes [`gradient_fallback_color`], so this helper
-/// never clamps or otherwise alters declared values.
-///
-/// The IR angle uses the CSS convention (0 = top, increasing clockwise,
-/// degrees — the same convention GPUI documents), normalized into
-/// 0..=360; valid stop positions are preserved exactly.
-pub fn gradient_background(gradient: &ResolvedGradient) -> Option<gpui_kit::Background> {
-    if !gradient_is_paintable(gradient) {
-        return None;
-    }
-    let angle = gradient.angle.rem_euclid(360.0);
-    let [first, second] = &gradient.stops[..] else {
-        return None;
-    };
-    Some(gpui_kit::linear_gradient(
-        angle,
-        gpui_kit::linear_color_stop(first.color, first.position),
-        gpui_kit::linear_color_stop(second.color, second.position),
-    ))
 }
 
 /// Chunk `len` children into grid rows of `columns` cells: `(start, count)`
@@ -1212,7 +1194,7 @@ fn plan_text(
 }
 
 // ------------------------------------------------------------------
-// Emitter (thin plan -> GPUI mapping; holds no decisions)
+// Scroll registry (owned by the canvas engine; Wave A2 owner routing)
 // ------------------------------------------------------------------
 
 /// One retained inner scroll handle plus the metadata the canvas scroll
@@ -1222,30 +1204,32 @@ fn plan_text(
 /// ancestor clip masks; paint order via its sequence).
 #[derive(Clone)]
 pub struct FrameScrollEntry {
-    /// The retained `ScrollHandle` tracked by the emitted node.
+    /// The retained `ScrollHandle` tracked by the scroller.
     pub handle: ScrollHandle,
     /// The node's overflow axis (`overflow_mode` of its `scroll` prop).
     pub mode: OverflowMode,
     /// Stable board path this entry belongs to.
     pub board_path: String,
-    /// Shared hitbox state filled at prepaint by the node's
-    /// [`OwnerHitbox`] wrapper and read by the router at event time.
+    /// Shared hitbox state filled at prepaint by the scroller and read
+    /// by the router at event time.
     pub(crate) owner: std::rc::Rc<std::cell::RefCell<OwnerHitState>>,
-    /// Custom-path metrics override (item 5), published at the custom
-    /// canvas prepaint in SCREEN px. `Some` while the prototype canvas
-    /// owns this entry (the native div prepaint never runs for a
-    /// replaced custom scroller, so the handle's native max would be
-    /// stale); `None` on the native path. Native emission CLEARS this
-    /// unconditionally every frame it emits the node, and the custom
-    /// path re-publishes `Some` when it builds the canvas.
+    /// Canvas-engine metrics override (item 5), published at the canvas
+    /// prepaint in SCREEN px. Since migration phase 3 the paint engine
+    /// is the ONLY registry writer (`custom_canvas::patch_scroll_handles`
+    /// creates each entry and publishes `Some` for every scroller it
+    /// builds, every frame — `prototype_content` is total, so there is
+    /// no fallback frame that skips registry writes), which is why the
+    /// old native-emission clearing semantics were removed together with
+    /// the emitter. The handle's own max stays stale on this path (no
+    /// native div prepaint runs), so the router must read the override.
     pub(crate) custom_metrics: Option<super::CustomScrollMetrics>,
 }
 
 impl FrameScrollEntry {
-    /// The max offset the router must clamp against: the custom-path
-    /// override when present (published at the custom prepaint), else
-    /// the retained handle's native max (written by the native div
-    /// prepaint, gpui-0.3.0 div.rs `clamp_scroll_position`).
+    /// The max offset the router must clamp against: the published
+    /// canvas-engine override when present, else the retained handle's
+    /// own max (defensive fallback; with a single engine every live
+    /// entry carries the override).
     pub(crate) fn effective_max_offset(&self) -> gpui_kit::Point<gpui_kit::Pixels> {
         match &self.custom_metrics {
             Some(metrics) => *metrics.max_offset.borrow(),
@@ -1254,556 +1238,18 @@ impl FrameScrollEntry {
     }
 }
 
-/// The view-owned inner scroll registry, passed through the emit
-/// recursion. Wraps the retained-handle map with the board path of the
-/// frame currently being emitted and the shared owner-hitbox sequence
-/// counter, so [`retained_scroll_handle`] can record the owning board and
-/// each [`OwnerHitbox`] wrapper can allocate paint-order sequences.
+/// The view-owned inner scroll registry, handed to the canvas engine
+/// when it builds a board's content. Wraps the retained-handle map with
+/// the board path of the frame currently being built and the shared
+/// owner-hitbox sequence counter, so the engine can record the owning
+/// board and each scroller prepaint can allocate paint-order sequences.
 pub struct ScrollRegistry<'a> {
     /// Retained entries keyed by [`scroll_registry_key`].
     pub entries: &'a mut std::collections::HashMap<String, FrameScrollEntry>,
-    /// Stable board path of the frame placement being emitted.
+    /// Stable board path of the frame placement being built.
     pub board_path: &'a str,
     /// Shared prepaint sequence counter for owner hitboxes.
     pub owner_counter: std::rc::Rc<std::cell::Cell<u64>>,
-}
-
-/// Emit a plan node as a GPUI element. `None` for [`NodePlan::Hidden`].
-///
-/// `parent` mirrors the planner's context so `fill` sizing resolves the
-/// same way at emit time. Scroll handles are retained per element id through
-/// the view-owned scroll registry, so inner scroll positions survive
-/// re-renders and tab switches while a successful project open resets them.
-///
-/// Elements carry stable domain-derived ids (`div().id(...)` yields a
-/// [`Stateful`]). The emitted type is `AnyElement`: most nodes are
-/// `Stateful<Div>`, but scrollable nodes are wrapped in an [`OwnerHitbox`]
-/// (Wave A2) that registers the node's visible-region hitbox at prepaint
-/// for the scroll router, so the wrapper — not the `Div` — is what the
-/// caller receives for those nodes.
-pub fn emit_node(
-    plan: &NodePlan,
-    parent: &ParentCtx,
-    scrolls: &mut ScrollRegistry<'_>,
-) -> Option<AnyElement> {
-    match plan {
-        NodePlan::Hidden => None,
-        NodePlan::Placeholder { element_id, label } => Some(
-            div()
-                .id(ElementId::Name(element_id.clone().into()))
-                .flex()
-                .flex_col()
-                .flex_shrink(0.0)
-                .items_center()
-                .justify_center()
-                .gap(px(4.0))
-                .p_2()
-                .border(px(1.0))
-                .border_dashed()
-                .child(Label::new(label.clone()).id(ElementId::Name(
-                    namespaced_element_id(element_id, "label").into(),
-                )))
-                .into_any_element(),
-        ),
-        NodePlan::Node(render) => Some(emit_render(render, parent, scrolls)),
-    }
-}
-
-fn emit_render(
-    render: &NodeRender,
-    parent: &ParentCtx,
-    scrolls: &mut ScrollRegistry<'_>,
-) -> AnyElement {
-    let mut el = div().id(ElementId::Name(render.element_id.clone().into()));
-    el = apply_paint(el, &render.paint);
-    el = apply_sizing(el, render, parent);
-    el = apply_margins(el, render);
-
-    // IR sizing modes are exact (fixed/fill/hug): flex shrinking is
-    // disabled on every emitted node (gpui's default is flex_shrink 1.0)
-    // so overflowing content clips or scrolls instead of collapsing
-    // nested layouts. `emit_box` applies it before wrapping scrollable
-    // nodes in an [`OwnerHitbox`]; the other arms apply it here.
-    match (&render.kind, &render.layout, &render.text) {
-        (RenderKind::Text, _, Some(text)) => {
-            let label = make_label(text, &render.element_id, &render.paint);
-            let mut column = div().flex().flex_col().flex_shrink(0.0);
-            column = column.child(label);
-            // A text node with children (invalid IR, rejected at load)
-            // stays total: the label renders, children render below it.
-            for child in &render.children {
-                if let Some(emitted) = emit_node(child, &ParentCtx::Leaf, scrolls) {
-                    column = column.child(emitted);
-                }
-            }
-            el.child(column).flex_shrink(0.0).into_any_element()
-        }
-        (_, Some(layout), _) => emit_box(el, render, layout, scrolls),
-        _ => {
-            for child in &render.children {
-                if let Some(emitted) = emit_node(child, parent, scrolls) {
-                    el = el.child(emitted);
-                }
-            }
-            el.flex_shrink(0.0).into_any_element()
-        }
-    }
-}
-
-fn apply_paint(mut el: Stateful<Div>, paint: &PaintPlan) -> Stateful<Div> {
-    if let Some(background) = &paint.background {
-        match background {
-            Background::Color(color) => el = el.bg(*color),
-            Background::Gradient(gradient) => {
-                // plan_paint keeps only paintable gradients; stay total
-                // if a hand-built plan reaches emit with an unsupported
-                // shape (diagnosed at plan time, flat fallback here).
-                match gradient_background(gradient) {
-                    Some(background) => el = el.bg(background),
-                    None => el = el.bg(gradient_fallback_color(gradient)),
-                }
-            }
-        }
-    }
-    if let Some(border) = &paint.border {
-        el = el.border(px(border.width)).border_color(border.color);
-        let (style, _) = border_paint(border.style);
-        if style == BorderStyle::Dashed {
-            el = el.border_dashed();
-        }
-    } else if let Some(color) = paint.border_color {
-        el = el.border_color(color);
-    }
-    if let Some(radius) = paint.radius {
-        el = el.rounded(px(radius));
-    }
-    if let Some(opacity) = paint.opacity {
-        el = el.opacity(opacity);
-    }
-    if let Some(shadow) = &paint.shadow {
-        el = el.shadow(vec![BoxShadow {
-            color: Hsla::from(shadow.color),
-            offset: point(px(shadow.offset.0), px(shadow.offset.1)),
-            blur_radius: px(shadow.blur),
-            spread_radius: px(shadow.spread),
-            inset: false,
-        }]);
-    }
-    // No implicit inheritance (docs/ir-styles.md §2): a container's
-    // `color` never recolors descendant text. Each text node uses its own
-    // resolved paint or the GPUI default.
-    el
-}
-
-fn apply_margins(mut el: Stateful<Div>, render: &NodeRender) -> Stateful<Div> {
-    let [top, right, bottom, left] = render.layout.as_ref().map(|l| l.margin).unwrap_or([0.0; 4]);
-    if top != 0.0 {
-        el = el.mt(px(top));
-    }
-    if right != 0.0 {
-        el = el.mr(px(right));
-    }
-    if bottom != 0.0 {
-        el = el.mb(px(bottom));
-    }
-    if left != 0.0 {
-        el = el.ml(px(left));
-    }
-    el
-}
-
-/// Apply own sizing, min/max constraints, and box padding to an element.
-fn apply_sizing(mut el: Stateful<Div>, render: &NodeRender, parent: &ParentCtx) -> Stateful<Div> {
-    el = apply_one_size(el, &render.width, true, parent);
-    el = apply_one_size(el, &render.height, false, parent);
-    if let Some(v) = render.min_width {
-        el = el.min_w(px(v));
-    }
-    if let Some(v) = render.max_width {
-        el = el.max_w(px(v));
-    }
-    if let Some(v) = render.min_height {
-        el = el.min_h(px(v));
-    }
-    if let Some(v) = render.max_height {
-        el = el.max_h(px(v));
-    }
-    if let Some(layout) = &render.layout {
-        let [top, right, bottom, left] = layout.padding;
-        if top != 0.0 {
-            el = el.pt(px(top));
-        }
-        if right != 0.0 {
-            el = el.pr(px(right));
-        }
-        if bottom != 0.0 {
-            el = el.pb(px(bottom));
-        }
-        if left != 0.0 {
-            el = el.pl(px(left));
-        }
-    }
-    el
-}
-
-fn apply_one_size(
-    mut el: Stateful<Div>,
-    spec: &SizeSpec,
-    horizontal: bool,
-    parent: &ParentCtx,
-) -> Stateful<Div> {
-    match spec {
-        SizeSpec::Fixed(v) => {
-            if horizontal {
-                el = el.w(px(*v));
-            } else {
-                el = el.h(px(*v));
-            }
-        }
-        SizeSpec::Hug => {}
-        SizeSpec::Fill => match parent {
-            ParentCtx::Viewport => {
-                if horizontal {
-                    el = el.w_full();
-                } else {
-                    el = el.h_full();
-                }
-            }
-            ParentCtx::Flex { main_horizontal } => {
-                let is_main =
-                    (horizontal && *main_horizontal) || (!horizontal && !*main_horizontal);
-                if is_main {
-                    el = el.flex_1();
-                } else {
-                    el = el.self_stretch();
-                }
-            }
-            ParentCtx::Grid => {
-                // The grid row emission applies the track sizing to the
-                // cell width; a fill height stretches across the row.
-                if !horizontal {
-                    el = el.self_stretch();
-                }
-            }
-            ParentCtx::Stack { .. } => {
-                el = el.size_full();
-            }
-            ParentCtx::Leaf => {}
-        },
-    }
-    el
-}
-
-fn make_label(text: &TextRender, element_id: &str, paint: &PaintPlan) -> Label {
-    let mut label = Label::new(text.content.clone()).id(ElementId::Name(
-        namespaced_element_id(element_id, "text").into(),
-    ));
-    if let Some(color) = paint.color {
-        label = label.text_color(color);
-    }
-    if let Some(size) = text.font_size {
-        label = label.text_size(px(size));
-    }
-    if let Some(weight) = text.font_weight {
-        label = label.font_weight(FontWeight::from(weight));
-    }
-    if let Some(line_height) = text.line_height {
-        label = label.line_height(px(line_height));
-    }
-    if let Some(family) = &text.font_family {
-        label = label.font_family(family.clone());
-    }
-    label
-}
-
-fn emit_box(
-    mut el: Stateful<Div>,
-    render: &NodeRender,
-    layout: &BoxRender,
-    scrolls: &mut ScrollRegistry<'_>,
-) -> AnyElement {
-    let children: Vec<&NodePlan> = render.children.iter().collect();
-    match layout.layout {
-        Layout::Row | Layout::Column => {
-            el = if layout.layout == Layout::Row {
-                el.flex().flex_row()
-            } else {
-                el.flex().flex_col()
-            };
-            if layout.wrap {
-                el = el.flex_wrap();
-            }
-            el = match layout.align {
-                Align::Start => el.items_start(),
-                Align::Center => el.items_center(),
-                Align::End => el.items_end(),
-                Align::Stretch => el.items_stretch(),
-            };
-            el = match layout.justify {
-                Justify::Start => el.justify_start(),
-                Justify::Center => el.justify_center(),
-                Justify::End => el.justify_end(),
-                Justify::Between => el.justify_between(),
-                Justify::Around => el.justify_around(),
-            };
-            if let Some(gap) = layout.gap {
-                el = el.gap(px(gap));
-            }
-            for child in children {
-                let child_parent = if layout.layout == Layout::Row {
-                    ParentCtx::Flex {
-                        main_horizontal: true,
-                    }
-                } else {
-                    ParentCtx::Flex {
-                        main_horizontal: false,
-                    }
-                };
-                if let Some(emitted) = emit_node(child, &child_parent, scrolls) {
-                    el = el.child(emitted);
-                }
-            }
-        }
-        Layout::Grid => {
-            el = el.flex().flex_col();
-            if let Some(row_gap) = layout.row_gap {
-                el = el.gap_y(px(row_gap));
-            }
-            let columns = layout.columns.len().max(1);
-            for (start, count) in grid_row_chunks(children.len(), columns) {
-                let mut row = div().flex().flex_row().flex_shrink(0.0);
-                if let Some(col_gap) = layout.col_gap {
-                    row = row.gap_x(px(col_gap));
-                }
-                for (offset, child) in children[start..start + count].iter().enumerate() {
-                    let track = layout
-                        .columns
-                        .get(offset)
-                        .copied()
-                        .unwrap_or(TrackSpec::Fill);
-                    let mut cell = div().flex().flex_col();
-                    cell = match track {
-                        TrackSpec::Fixed(v) => cell.w(px(v)),
-                        TrackSpec::Fill => cell.flex_1(),
-                        TrackSpec::AdaptiveMin(min) => cell.min_w(px(min)).flex_1(),
-                    };
-                    // Track sizing is exact: never let the row shrink cells.
-                    cell = cell.flex_shrink(0.0);
-                    if let Some(emitted) = emit_node(child, &ParentCtx::Grid, scrolls) {
-                        cell = cell.child(emitted);
-                    }
-                    row = row.child(cell);
-                }
-                el = el.child(row);
-            }
-        }
-        Layout::Stack => {
-            el = el.relative();
-            // Single phase: every child is emitted and wrapped per its
-            // resolved placement (center by default, or the parent's
-            // top-left corner when the anchor names the stack itself).
-            // Sibling anchoring is not implemented (maintainer decision);
-            // plan time diagnoses any other anchor and falls back to
-            // center. The stack id is empty here — the placement is
-            // already resolved in the child's plan.
-            let stack_ctx = ParentCtx::Stack {
-                stack_id: String::new(),
-            };
-            for child in children {
-                let child_parent = if matches!(child, NodePlan::Node(_)) {
-                    &stack_ctx
-                } else {
-                    &ParentCtx::Leaf
-                };
-                let Some(element) = emit_node(child, child_parent, scrolls) else {
-                    continue;
-                };
-                let NodePlan::Node(render) = child else {
-                    // Placeholders render in flow (existing behavior).
-                    el = el.child(element);
-                    continue;
-                };
-                let placement = render
-                    .stack
-                    .clone()
-                    .unwrap_or(StackPlacement::Center { offset: (0.0, 0.0) });
-                el = el.child(wrap_stack_child(render, element, &placement));
-            }
-        }
-    }
-
-    // Scroll behavior: overflow + clipping + the resolved scrollbar
-    // presentation. Wave A2 routes wheel/trackpad gestures to a single
-    // owner by visible hit-testing; scrollable nodes are wrapped in an
-    // [`OwnerHitbox`] that registers the node's visible-region hitbox at
-    // prepaint, and the retained handle registered here is the router's
-    // scroll target.
-    let scroll_mode = overflow_mode(layout.scroll);
-    // IR sizing is exact: disable flex shrinking on the node div before
-    // any wrapper is applied (emit_render relies on this for layout arms).
-    el = el.flex_shrink(0.0);
-    if scroll_mode == OverflowMode::ClipBoth {
-        return el.overflow_hidden().into_any_element();
-    }
-    let (handle, owner) = retained_scroll_handle(scrolls, &render.element_id, scroll_mode);
-    el = match scroll_mode {
-        OverflowMode::ScrollY => el.overflow_y_scroll().overflow_x_hidden(),
-        OverflowMode::ScrollX => el.overflow_x_scroll().overflow_y_hidden(),
-        OverflowMode::ScrollBoth => el.overflow_scroll(),
-        OverflowMode::ClipBoth => unreachable!(),
-    };
-    el = el.track_scroll(&handle);
-    if let Some(scrollbar) =
-        make_scrollbar(&render.paint, &render.element_id, &handle, layout.scroll)
-    {
-        el = el.child(scrollbar);
-    }
-    // Wave A2: wrap the scrollable node so the router can hit-test its
-    // visible region (bounds ∩ ancestor clip masks, paint order). The
-    // wrapper shares the registry entry's hitbox state, so each prepaint
-    // refreshes exactly the hitbox the entry reads at event time. Inner
-    // scrollers carry no board offset init (wave C': None).
-    OwnerHitbox::new(el, owner, scrolls.owner_counter.clone(), None).into_any_element()
-}
-
-/// Wrap a stack child element in its absolutely-positioned wrapper:
-/// center anchor (optionally shifted by an exact offset through relative
-/// positioning — margins would shift by half) or the parent's top-left
-/// corner anchor. The wrapper id is stable, namespaced like every other
-/// emitted element, and combined injectively with the node's element id.
-fn wrap_stack_child(
-    render: &NodeRender,
-    element: AnyElement,
-    placement: &StackPlacement,
-) -> Stateful<Div> {
-    let wrapper_id =
-        || ElementId::Name(namespaced_element_id(&render.element_id, "stack-wrap").into());
-    match placement {
-        StackPlacement::Parent { offset } => div()
-            .absolute()
-            .left(px(offset.0))
-            .top(px(offset.1))
-            .child(element)
-            .id(wrapper_id()),
-        StackPlacement::Center { offset } => {
-            let mut wrapper = div()
-                .absolute()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center();
-            if *offset != (0.0, 0.0) {
-                wrapper = wrapper.child(
-                    div()
-                        .relative()
-                        .flex_shrink(0.0)
-                        .left(px(offset.0))
-                        .top(px(offset.1))
-                        .child(element),
-                );
-            } else {
-                wrapper = wrapper.child(element);
-            }
-            wrapper.id(wrapper_id())
-        }
-    }
-}
-
-/// Retain one scroll handle per scrollable element id in the view-owned
-/// registry. The registry lives in `CanvasView`, so inner scroll positions
-/// survive re-renders and tab switches, and a successful project open
-/// clears it (the project-generation boundary) instead of leaking state
-/// into a newly opened project with colliding ids. Each entry also records
-/// the node's overflow axis, the owning board path and the shared
-/// [`OwnerHitState`] used by the Wave A2 router's visible hit-testing.
-///
-/// Returns the handle and the entry's shared hitbox state. The state Rc is
-/// created once per element id and REUSED across renders: the entry and the
-/// node's [`OwnerHitbox`] wrapper must share it, so the wrapper's prepaint
-/// always refreshes the hitbox the registry entry reads at event time.
-fn retained_scroll_handle(
-    scrolls: &mut ScrollRegistry<'_>,
-    element_id: &str,
-    mode: OverflowMode,
-) -> (ScrollHandle, std::rc::Rc<std::cell::RefCell<OwnerHitState>>) {
-    let board_path = scrolls.board_path.to_string();
-    let entry = scrolls
-        .entries
-        .entry(scroll_registry_key(element_id))
-        .or_insert_with(|| FrameScrollEntry {
-            handle: ScrollHandle::new(),
-            mode,
-            board_path,
-            owner: std::rc::Rc::new(std::cell::RefCell::new(OwnerHitState::default())),
-            custom_metrics: None,
-        });
-    // Item 5: native emission owns this entry for the frame — clear any
-    // custom-path override UNCONDITIONALLY, not only at insertion. The
-    // production content is built eagerly every frame even when the
-    // prototype hook replaces it, so `or_insert_with` alone would leave
-    // a stale custom max in place for the router on any frame where the
-    // custom path does not re-publish (fallback, toggle, placement
-    // removal). The custom path re-publishes `Some` afterwards when it
-    // builds its canvas.
-    entry.custom_metrics = None;
-    (entry.handle.clone(), entry.owner.clone())
-}
-
-/// Build the gpui-base scrollbar overlay from the resolved scrollbar
-/// composite. `None` when the container does not scroll. A container with
-/// no resolved scrollbar composite gets a default hover-mode scrollbar so
-/// it stays draggable; wheel routing over it is owned by the scroll
-/// router (Wave A2).
-fn make_scrollbar(
-    paint: &PaintPlan,
-    element_id: &str,
-    handle: &ScrollHandle,
-    scroll: Scroll,
-) -> Option<Scrollbar> {
-    if matches!(scroll, Scroll::None) {
-        return None;
-    }
-    let axis = match scroll {
-        Scroll::Vertical => ScrollbarAxis::Vertical,
-        Scroll::Horizontal => ScrollbarAxis::Horizontal,
-        _ => ScrollbarAxis::Both,
-    };
-    let mut bar = match axis {
-        ScrollbarAxis::Vertical => Scrollbar::vertical(handle),
-        ScrollbarAxis::Horizontal => Scrollbar::horizontal(handle),
-        ScrollbarAxis::Both => Scrollbar::new(handle),
-    };
-    bar = bar.id(ElementId::Name(
-        namespaced_element_id(element_id, "scrollbar").into(),
-    ));
-    match &paint.scrollbar {
-        Some(scrollbar) => {
-            let mode = scrollbar_mode(scrollbar.visibility)?;
-            bar = bar.mode(mode);
-            bar = bar.styles(|styles| {
-                let mut styles = styles;
-                if let Some(thumb) = scrollbar.thumb {
-                    styles = styles.thumb(|t| t.bg(thumb));
-                }
-                if let Some(track) = scrollbar.track {
-                    styles = styles.track(|t| t.bg(Hsla::from(track)));
-                }
-                if let Some(width) = scrollbar.width {
-                    styles = styles
-                        .thumb(|t| t.width(px(width)))
-                        .track(|t| t.width(px(width)));
-                }
-                if let Some(radius) = scrollbar.radius {
-                    styles = styles.thumb(|t| t.radius(px(radius)));
-                }
-                styles
-            });
-        }
-        None => {
-            bar = bar.mode(ScrollbarMode::Hover);
-        }
-    }
-    Some(bar)
 }
 
 // ------------------------------------------------------------------
@@ -2322,66 +1768,6 @@ mod tests {
                 findings[0].message()
             );
         }
-    }
-
-    #[test]
-    fn gradient_background_preserves_angle_and_valid_positions() {
-        let gradient = ResolvedGradient {
-            angle: 450.0, // normalized into 0..=360
-            stops: vec![
-                GradientStop {
-                    color: rgb(0x112233),
-                    position: 0.25,
-                },
-                GradientStop {
-                    color: rgb(0xffffff),
-                    position: 0.75,
-                },
-            ],
-        };
-        // Background is PartialEq: compare against the independently
-        // constructed GPUI gradient (angle normalized 450 -> 90, stop
-        // positions preserved exactly).
-        assert_eq!(
-            gradient_background(&gradient),
-            Some(gpui_kit::linear_gradient(
-                90.0,
-                gpui_kit::linear_color_stop(rgb(0x112233), 0.25),
-                gpui_kit::linear_color_stop(rgb(0xffffff), 0.75),
-            ))
-        );
-    }
-
-    #[test]
-    fn gradient_background_never_clamps_out_of_range_positions() {
-        // Maintainer decision: declared positions outside 0..=1 are not
-        // silently clamped — the shape is unsupported (`None`) and the
-        // plan layer diagnoses the first-stop fallback instead.
-        for position in [-0.5, 1.5] {
-            let gradient = ResolvedGradient {
-                angle: 90.0,
-                stops: vec![
-                    GradientStop {
-                        color: rgb(0x112233),
-                        position,
-                    },
-                    GradientStop {
-                        color: rgb(0xffffff),
-                        position: 0.5,
-                    },
-                ],
-            };
-            assert_eq!(gradient_background(&gradient), None);
-        }
-        // A stop count other than two is unsupported as well.
-        let gradient = ResolvedGradient {
-            angle: 90.0,
-            stops: vec![GradientStop {
-                color: rgb(0x112233),
-                position: 0.0,
-            }],
-        };
-        assert_eq!(gradient_background(&gradient), None);
     }
 
     #[test]
@@ -3131,30 +2517,6 @@ mod tests {
     }
 
     #[test]
-    fn container_paint_does_not_cascade_text_color() {
-        // docs/ir-styles.md §2: no implicit inheritance. A container's
-        // `color` must not set a text color on its element (GPUI text
-        // styles would otherwise cascade to descendant text).
-        let paint = PaintPlan {
-            background: None,
-            border: None,
-            border_color: None,
-            radius: None,
-            opacity: None,
-            shadow: None,
-            color: Some(rgb(0xff0000)),
-            scrollbar: None,
-            line_height: None,
-            typography: None,
-        };
-        let mut el = apply_paint(div().id("probe"), &paint);
-        assert!(
-            el.style().text.color.is_none(),
-            "a container's color must not set a text color (no implicit inheritance)"
-        );
-    }
-
-    #[test]
     fn uncolored_text_uses_the_ir_theme_default_text_color() {
         // docs/ir-styles.md §2: no implicit inheritance, and IR content
         // colors never follow the system appearance. A text node without
@@ -3298,30 +2660,41 @@ mod tests {
         assert_eq!(light.color, dark.color);
     }
 
-    // -- Item 5: custom scroll metrics override (Wave A2 custom path) --
+    // -- Item 5: canvas scroll metrics override (Wave A2 router) --
 
-    /// Standalone registry for the retained-handle tests below.
-    fn item5_registry<'a>(
-        entries: &'a mut std::collections::HashMap<String, FrameScrollEntry>,
-    ) -> ScrollRegistry<'a> {
-        ScrollRegistry {
-            entries,
-            board_path: "board.json",
-            owner_counter: std::rc::Rc::new(std::cell::Cell::new(0)),
+    /// Standalone registry entry for the tests below, constructed the
+    /// same way `custom_canvas::patch_scroll_handles` constructs
+    /// entries — the registry's only writer since migration phase 3
+    /// deleted the native emitter together with its
+    /// `retained_scroll_handle` helper and the
+    /// `native_emission_clears_the_custom_override_unconditionally`
+    /// test: with a single total engine there is no second writer and
+    /// no fallback frame that skips registry writes, so the old
+    /// override-clearing semantics no longer exist.
+    fn item5_entry() -> FrameScrollEntry {
+        FrameScrollEntry {
+            handle: ScrollHandle::new(),
+            mode: OverflowMode::ScrollY,
+            board_path: "board.json".to_string(),
+            owner: std::rc::Rc::new(std::cell::RefCell::new(OwnerHitState::default())),
+            custom_metrics: None,
         }
     }
 
     #[test]
     fn effective_max_offset_prefers_the_custom_override() {
-        // Item 5: with a custom override the router clamps against the
-        // published custom max (SCREEN px), not the handle's native max
-        // — the native div prepaint never runs for a replaced custom
-        // scroller, so its handle max would be stale.
+        // Item 5: with a published override the router clamps against
+        // the custom max (SCREEN px), not the handle's own max — no
+        // native div prepaint runs anymore, so the handle max is stale.
         let mut entries = std::collections::HashMap::new();
-        let mut registry = item5_registry(&mut entries);
-        let (handle, _) = retained_scroll_handle(&mut registry, "node", OverflowMode::ScrollY);
+        entries.insert(scroll_registry_key("node"), item5_entry());
+        let handle = entries
+            .get(&scroll_registry_key("node"))
+            .unwrap()
+            .handle
+            .clone();
         let entry = entries.get_mut(&scroll_registry_key("node")).unwrap();
-        // No override: the handle's native max is used.
+        // No override: the handle's own max is used (defensive arm).
         assert_eq!(entry.effective_max_offset(), handle.max_offset());
         // With the override: the published custom max wins.
         let metrics = super::super::CustomScrollMetrics::default();
@@ -3334,47 +2707,13 @@ mod tests {
     }
 
     #[test]
-    fn native_emission_clears_the_custom_override_unconditionally() {
-        // Item 5: the eager production build runs every frame even when
-        // the prototype hook replaces the content, so the native
-        // emission must clear a stale custom override on REUSED entries
-        // too (not only at insertion) — otherwise a fallback frame would
-        // leave the router clamping against a dead custom max.
-        let mut entries = std::collections::HashMap::new();
-        let (handle, owner) = {
-            let mut registry = item5_registry(&mut entries);
-            retained_scroll_handle(&mut registry, "node", OverflowMode::ScrollY)
-        };
-        entries
-            .get_mut(&scroll_registry_key("node"))
-            .unwrap()
-            .custom_metrics = Some(super::super::CustomScrollMetrics::default());
-        // Re-emit the same node natively: same retained handle/owner,
-        // override cleared.
-        let (handle2, owner2) = {
-            let mut registry = item5_registry(&mut entries);
-            retained_scroll_handle(&mut registry, "node", OverflowMode::ScrollY)
-        };
-        assert!(
-            entries
-                .get(&scroll_registry_key("node"))
-                .unwrap()
-                .custom_metrics
-                .is_none()
-        );
-        assert_eq!(handle2.offset(), handle.offset());
-        assert!(std::rc::Rc::ptr_eq(&owner2, &owner));
-    }
-
-    #[test]
     fn router_clamps_against_the_effective_max_in_screen_px() {
-        // Item 5: simulates the router's phase 2 for a custom entry —
+        // Item 5: simulates the router's phase 2 for a canvas entry —
         // the wheel delta is SCREEN px and the clamp max is the
-        // effective (custom) max, so an inner scroller at its limit
+        // effective (published) max, so an inner scroller at its limit
         // stops exactly at -max and never drags the board.
         let mut entries = std::collections::HashMap::new();
-        let mut registry = item5_registry(&mut entries);
-        let (handle, _) = retained_scroll_handle(&mut registry, "node", OverflowMode::ScrollY);
+        entries.insert(scroll_registry_key("node"), item5_entry());
         let metrics = super::super::CustomScrollMetrics::default();
         *metrics.max_offset.borrow_mut() = gpui_kit::point(gpui_kit::px(0.0), gpui_kit::px(40.0));
         entries
@@ -3382,6 +2721,7 @@ mod tests {
             .unwrap()
             .custom_metrics = Some(metrics);
         let entry = entries.get(&scroll_registry_key("node")).unwrap();
+        let handle = entry.handle.clone();
         let max = entry.effective_max_offset();
         // Offset -35, wheel delta -10 (screen px): clamps at -40.
         handle.set_offset(gpui_kit::point(gpui_kit::px(0.0), gpui_kit::px(-35.0)));

@@ -343,7 +343,7 @@ impl<'a> EvalContext<'a> {
 
     /// Resolve a `$group.name` token ref to a finite px dimension (layout
     /// props: `gap`, `padding`, `margin`, fixed sizes, min/max, grid tracks).
-    /// Shared with the Wave 9 renderer (`super::frame_render`), which reads
+    /// Shared with the Wave 9 planner (`super::frame_plan`), which reads
     /// layout props as token refs and needs the same parsing rules as style
     /// dimensions. Failures record a diagnostic and yield `None`.
     pub(crate) fn resolve_token_dimension(
