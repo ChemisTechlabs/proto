@@ -1,11 +1,18 @@
 # Chemis Proto
 
-A design tool written in Rust with gpui-kit. Instead of generating HTML as an
-intermediate representation, the core of proto is a versioned UI specification
-(IR): a project is a set of JSON documents describing boards, frames, components
-and token-based styles, rendered on a custom canvas and intended to be
-exportable to any target — Flutter/Dart, SwiftUI, Jetpack Compose, React, Vue,
-Svelte, desktop and native.
+A native design tool written in Rust. Proto renders UI projects directly on a
+custom GPU-accelerated canvas — no browser engine, no DOM, no HTML intermediate
+step. What you see on the canvas is the actual render output, not a web
+approximation of it.
+
+The performance model is deliberate: a closed, typed specification is parsed and
+validated once at load time, resolved into render plans by a pure evaluation
+layer, and painted by a custom engine that emits scaled geometry at paint time.
+There is no runtime interpretation overhead, no layout thrashing, and no
+framework tax between the specification and the pixels.
+
+Projects are versioned JSON documents, intended to be exportable to any target
+from the same single source of truth.
 
 ## Status
 
