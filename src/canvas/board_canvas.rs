@@ -7,7 +7,8 @@
 //! handle.
 //!
 //! The pure core ([`placement_rects`], [`effective_theme_ref`],
-//! [`content_bounds`], [`resolve_color`], [`scale_rect`]) resolves placements
+//! [`placements_bbox`], [`virtual_content_bounds`], [`resolve_color`],
+//! [`scale_rect`]) resolves placements
 //! against the workspace without any display: a placement's effective
 //! viewport is its own `viewport` override when present, else the referenced
 //! frame's viewport; a dangling frame reference yields an unresolved rect
@@ -57,9 +58,6 @@ use gpui_kit::{
 
 /// Default rect size for a placement whose frame reference does not resolve.
 pub const UNRESOLVED_DEFAULT_SIZE: (f32, f32) = (320.0, 240.0);
-
-/// Margin added around the content bounds of a board canvas (px).
-pub const CONTENT_MARGIN: f32 = 64.0;
 
 /// Editor-owned fallback placement surface fill, used when the placement's
 /// `$color.surface` token does not resolve (previously an inline
@@ -207,19 +205,66 @@ pub fn effective_viewport(placement: &Placement, frame: &crate::Frame) -> crate:
         .unwrap_or_else(|| frame.viewport.clone())
 }
 
-/// Content bounds `(width, height)` of a set of rects: the maximum `x + w`
-/// and `y + h` plus a [`CONTENT_MARGIN`], each at least 1px.
-pub fn content_bounds(rects: &[PlacementRect]) -> (f32, f32) {
-    let max_x = rects
-        .iter()
-        .fold(0.0f32, |acc, rect| acc.max(rect.x + rect.w));
-    let max_y = rects
-        .iter()
-        .fold(0.0f32, |acc, rect| acc.max(rect.y + rect.h));
-    (
-        (max_x + CONTENT_MARGIN).max(1.0),
-        (max_y + CONTENT_MARGIN).max(1.0),
-    )
+/// Placements bounding box `(min_x, min_y, max_x, max_y)` in board
+/// coordinates. Empty input yields `(0, 0, 0, 0)`. Negative placement
+/// coordinates are honored: the box can start left of or above the board
+/// origin.
+pub fn placements_bbox(rects: &[PlacementRect]) -> (f32, f32, f32, f32) {
+    if rects.is_empty() {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for rect in rects {
+        min_x = min_x.min(rect.x);
+        min_y = min_y.min(rect.y);
+        max_x = max_x.max(rect.x + rect.w);
+        max_y = max_y.max(rect.y + rect.h);
+    }
+    (min_x, min_y, max_x, max_y)
+}
+
+/// Virtual scroll content of a board canvas (wave B'): the placements
+/// bounding box expanded by a dynamic margin of one viewport per side, so
+/// any placement can be scrolled completely out of view at any zoom.
+///
+/// All values are in unscaled board pixels. `viewport_w`/`viewport_h` are
+/// the scroll container's visible size in screen pixels and `scale` is the
+/// current zoom; the margin in board pixels is `viewport / scale`, so the
+/// margin is constant in screen pixels and is recalculated on zoom and
+/// resize. A non-positive `scale` is treated as 1.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VirtualBounds {
+    /// Board-space x of the virtual content's left edge.
+    pub origin_x: f32,
+    /// Board-space y of the virtual content's top edge.
+    pub origin_y: f32,
+    /// Virtual content width in board pixels.
+    pub width: f32,
+    /// Virtual content height in board pixels.
+    pub height: f32,
+}
+
+/// Compute the [`VirtualBounds`] for `rects` given the visible viewport
+/// size and the zoom `scale`.
+pub fn virtual_content_bounds(
+    rects: &[PlacementRect],
+    viewport_w: f32,
+    viewport_h: f32,
+    scale: f32,
+) -> VirtualBounds {
+    let scale = if scale > 0.0 { scale } else { 1.0 };
+    let (min_x, min_y, max_x, max_y) = placements_bbox(rects);
+    let margin_x = viewport_w.max(0.0) / scale;
+    let margin_y = viewport_h.max(0.0) / scale;
+    VirtualBounds {
+        origin_x: min_x - margin_x,
+        origin_y: min_y - margin_y,
+        width: ((max_x - min_x) + 2.0 * margin_x).max(1.0),
+        height: ((max_y - min_y) + 2.0 * margin_y).max(1.0),
+    }
 }
 
 /// Resolve a color token (`$group.name`) to a gpui color. The token must
@@ -274,15 +319,49 @@ pub(crate) fn board_background(colors: &ColorTokens) -> Hsla {
     colors.background
 }
 
+/// Screen positions of grid lines aligned to board-space multiples of
+/// `cell`: lines sit at `offset + k * cell` for integer `k`, keeping only
+/// positions in `(0, extent)` — a line exactly at 0 or at the far edge is
+/// not drawn, which matches the historical behavior at offset 0.
+/// `offset` is the screen position of board coordinate 0 inside the
+/// content (the wave-B' virtual origin); `cell` and `extent` are in
+/// screen pixels. Pure.
+pub(crate) fn aligned_line_positions(offset: f32, cell: f32, extent: f32) -> Vec<f32> {
+    if cell <= 0.0 || extent <= 0.0 {
+        return Vec::new();
+    }
+    // First integer k with offset + k * cell > 0.
+    let k_min = (-offset / cell).floor() as i64 + 1;
+    let mut positions = Vec::new();
+    let mut k = k_min;
+    loop {
+        let pos = offset + k as f32 * cell;
+        if pos >= extent {
+            break;
+        }
+        if pos > 0.0 {
+            positions.push(pos);
+        }
+        k += 1;
+    }
+    positions
+}
+
 /// Grid line elements every `cell` px across a `width` x `height` content
-/// area: 1px vertical and horizontal lines in the given chrome color.
-/// The lines are 1px hairlines at every zoom; `cell` is the (already
-/// scaled) grid spacing in screen pixels.
-pub(crate) fn grid_lines(cell: f32, width: f32, height: f32, color: Hsla) -> Vec<Div> {
-    let step = cell;
+/// area, aligned to board-space grid multiples: `offset_x`/`offset_y` are
+/// the screen positions of board coordinate (0, 0) inside the content
+/// (wave B' virtual origin). 1px hairlines at every zoom; `cell` is the
+/// (already scaled) grid spacing in screen pixels.
+pub(crate) fn grid_lines(
+    cell: f32,
+    width: f32,
+    height: f32,
+    color: Hsla,
+    offset_x: f32,
+    offset_y: f32,
+) -> Vec<Div> {
     let mut lines = Vec::new();
-    let mut x = step;
-    while x < width {
+    for x in aligned_line_positions(offset_x, cell, width) {
         lines.push(
             div()
                 .absolute()
@@ -292,10 +371,8 @@ pub(crate) fn grid_lines(cell: f32, width: f32, height: f32, color: Hsla) -> Vec
                 .h(px(height))
                 .bg(color),
         );
-        x += step;
     }
-    let mut y = step;
-    while y < height {
+    for y in aligned_line_positions(offset_y, cell, height) {
         lines.push(
             div()
                 .absolute()
@@ -305,7 +382,6 @@ pub(crate) fn grid_lines(cell: f32, width: f32, height: f32, color: Hsla) -> Vec
                 .h(px(1.0))
                 .bg(color),
         );
-        y += step;
     }
     lines
 }
@@ -613,14 +689,14 @@ mod tests {
     }
 
     #[test]
-    fn content_bounds_add_the_margin_and_keep_a_minimum() {
+    fn placements_bbox_honors_negative_coordinates_and_empty_input() {
         let rects = vec![
             PlacementRect {
                 id: "a".into(),
-                x: 0.0,
-                y: 0.0,
-                w: 390.0,
-                h: 844.0,
+                x: -100.0,
+                y: 50.0,
+                w: 200.0,
+                h: 100.0,
                 label: String::new(),
                 resolved: true,
             },
@@ -634,12 +710,94 @@ mod tests {
                 resolved: true,
             },
         ];
-        assert_eq!(
-            content_bounds(&rects),
-            (450.0 + 396.0 + CONTENT_MARGIN, 844.0 + CONTENT_MARGIN)
+        assert_eq!(placements_bbox(&rects), (-100.0, 0.0, 846.0, 484.0));
+        assert_eq!(placements_bbox(&[]), (0.0, 0.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn virtual_content_bounds_expand_the_bbox_by_one_viewport_per_side() {
+        let rects = vec![PlacementRect {
+            id: "a".into(),
+            x: 450.0,
+            y: 0.0,
+            w: 396.0,
+            h: 484.0,
+            label: String::new(),
+            resolved: true,
+        }];
+        // Scale 1: the margin is one viewport per side in board px.
+        let vb = virtual_content_bounds(&rects, 800.0, 600.0, 1.0);
+        assert_eq!(vb.origin_x, 450.0 - 800.0);
+        assert_eq!(vb.origin_y, 0.0 - 600.0);
+        assert_eq!(vb.width, 396.0 + 2.0 * 800.0);
+        assert_eq!(vb.height, 484.0 + 2.0 * 600.0);
+        // Scale 2: the margin halves in board px (constant on screen).
+        let vb2 = virtual_content_bounds(&rects, 800.0, 600.0, 2.0);
+        assert_eq!(vb2.width, 396.0 + 2.0 * 400.0);
+        assert_eq!(vb2.height, 484.0 + 2.0 * 300.0);
+        assert_eq!(vb2.origin_x, 450.0 - 400.0);
+        // Empty board: still a scrollable surplus of two viewports.
+        let empty = virtual_content_bounds(&[], 800.0, 600.0, 1.0);
+        assert_eq!(empty.width, 1600.0);
+        assert_eq!(empty.height, 1200.0);
+        assert_eq!(empty.origin_x, -800.0);
+        assert_eq!(empty.origin_y, -600.0);
+    }
+
+    #[test]
+    fn virtual_content_allows_scrolling_the_bbox_completely_out_of_view() {
+        // D2: at the maximum scroll offset (GPUI clamps to
+        // [-max_offset, 0]) the whole placements bbox is outside the
+        // visible viewport, on both axes.
+        let rects = vec![PlacementRect {
+            id: "a".into(),
+            x: 0.0,
+            y: 0.0,
+            w: 390.0,
+            h: 844.0,
+            label: String::new(),
+            resolved: true,
+        }];
+        let (vw, vh, scale) = (800.0, 600.0, 1.0);
+        let vb = virtual_content_bounds(&rects, vw, vh, scale);
+        // Visible board-coordinate range at offset = -max_offset:
+        // board = (screen - offset) / scale + origin.
+        let max_offset_x = vb.width * scale - vw;
+        let visible_min_x = max_offset_x / scale + vb.origin_x;
+        assert!(
+            visible_min_x >= 390.0,
+            "bbox right edge 390 must be left of the visible range starting at {visible_min_x}"
         );
-        // No rects: the margin alone, still at least 1px.
-        assert_eq!(content_bounds(&[]), (CONTENT_MARGIN, CONTENT_MARGIN));
+        let max_offset_y = vb.height * scale - vh;
+        let visible_min_y = max_offset_y / scale + vb.origin_y;
+        assert!(
+            visible_min_y >= 844.0,
+            "bbox bottom edge 844 must be above the visible range starting at {visible_min_y}"
+        );
+    }
+
+    #[test]
+    fn aligned_line_positions_match_the_historical_grid_at_zero_offset() {
+        // Historical grid_lines: lines at cell, 2*cell, ... < extent.
+        assert_eq!(
+            aligned_line_positions(0.0, 10.0, 35.0),
+            vec![10.0, 20.0, 30.0]
+        );
+        // A positive offset shifts board 0 right inside the content.
+        assert_eq!(
+            aligned_line_positions(5.0, 10.0, 35.0),
+            vec![5.0, 15.0, 25.0]
+        );
+        // A negative offset (virtual origin right of board 0) skips the
+        // lines that would fall at or before 0.
+        assert_eq!(
+            aligned_line_positions(-15.0, 10.0, 35.0),
+            vec![5.0, 15.0, 25.0]
+        );
+        // Degenerate inputs yield no lines.
+        assert!(aligned_line_positions(0.0, 0.0, 35.0).is_empty());
+        assert!(aligned_line_positions(0.0, 10.0, 0.0).is_empty());
+        assert!(aligned_line_positions(0.0, -1.0, 35.0).is_empty());
     }
 
     #[test]
