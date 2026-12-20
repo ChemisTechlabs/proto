@@ -1640,8 +1640,9 @@ fn emit_box(
     // Wave A2: wrap the scrollable node so the router can hit-test its
     // visible region (bounds ∩ ancestor clip masks, paint order). The
     // wrapper shares the registry entry's hitbox state, so each prepaint
-    // refreshes exactly the hitbox the entry reads at event time.
-    OwnerHitbox::new(el, owner, scrolls.owner_counter.clone()).into_any_element()
+    // refreshes exactly the hitbox the entry reads at event time. Inner
+    // scrollers carry no board offset init (wave C': None).
+    OwnerHitbox::new(el, owner, scrolls.owner_counter.clone(), None).into_any_element()
 }
 
 /// Wrap a stack child element in its absolutely-positioned wrapper:

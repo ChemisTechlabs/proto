@@ -1,0 +1,271 @@
+//! Dock panels for the canvas workspace (wave C' of the v5 plan).
+//!
+//! The dock area lives in the content region below the multi-project top
+//! bar: the Boards list panel in the left dock and the Canvas panel in the
+//! center. The Tree (wave D') and Inspector (wave E') panels join the left
+//! and right docks in their own waves. Panels delegate all content and
+//! behavior to [`CanvasView`] through a weak handle, so state, gestures and
+//! scroll routing stay in one place.
+//!
+//! Wiring follows gpui-kit 1.0.0 `gpui_base::dock`: a panel implements
+//! [`BasePanel`] (behavior: name, closability, zoomability), the
+//! presentation [`Panel`] (titles and menus; defaults used here, except the
+//! Canvas panel hides its title bar), [`EventEmitter<PanelEvent>`],
+//! [`Focusable`] and [`Render`], and is handed to the layout with
+//! `DockLayout::tabs().panel(..)`.
+
+use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent};
+use gpui_kit::component::label::Label;
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, div,
+};
+
+use super::CanvasView;
+
+/// One row of the Boards list (wave C'): the board index (passed back to
+/// [`CanvasView::select_board`]), its label and whether it is the active
+/// board. Pure data so the mapping is testable without a window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BoardRow {
+    pub index: usize,
+    pub label: String,
+    pub active: bool,
+}
+
+/// Map a [`CanvasView::boards_model`] to display rows. `None` (no active
+/// project) and an empty label list both yield no rows; the render path
+/// shows the matching empty-state message for each case.
+pub(crate) fn board_rows(model: &Option<(Vec<String>, usize)>) -> Vec<BoardRow> {
+    match model {
+        Some((labels, active)) => labels
+            .iter()
+            .enumerate()
+            .map(|(index, label)| BoardRow {
+                index,
+                label: label.clone(),
+                active: index == *active,
+            })
+            .collect(),
+        None => Vec::new(),
+    }
+}
+
+/// The Boards panel (left dock, wave C'): one row per board of the active
+/// project, in workspace order. The active board is highlighted; clicking a
+/// row selects that board through the production
+/// [`CanvasView::select_board`], so per-board state (viewport, scroll,
+/// gesture) is preserved exactly as with the removed board TabBar
+/// (D4/D8). The first board is active on project open (D7) because
+/// `BoardTabs` resets the active index when a project is opened.
+pub struct BoardsPanel {
+    focus_handle: FocusHandle,
+    view: WeakEntity<CanvasView>,
+}
+
+impl BoardsPanel {
+    pub fn new(view: WeakEntity<CanvasView>, cx: &mut App) -> Entity<Self> {
+        cx.new(|cx| Self {
+            focus_handle: cx.focus_handle(),
+            view,
+        })
+    }
+}
+
+impl BasePanel for BoardsPanel {
+    fn panel_name(&self) -> &'static str {
+        "Boards"
+    }
+
+    fn closable(&self, _cx: &App) -> bool {
+        false // wave C': core panels are not user-closable
+    }
+
+    fn zoomable(&self, _cx: &App) -> bool {
+        false
+    }
+}
+
+impl Panel for BoardsPanel {}
+
+impl EventEmitter<PanelEvent> for BoardsPanel {}
+
+impl Focusable for BoardsPanel {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for BoardsPanel {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = cx.theme().semantic_tokens().colors;
+        let Some(view) = self.view.upgrade() else {
+            return div().into_any_element();
+        };
+        let model = view.read(cx).boards_model();
+        let Some((labels, _active)) = &model else {
+            return div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .p_3()
+                .child(Label::new("No project selected."))
+                .into_any_element();
+        };
+        if labels.is_empty() {
+            return div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .p_3()
+                .child(Label::new("This project has no boards."))
+                .into_any_element();
+        }
+        let mut list = div()
+            .id("boards-list")
+            .flex()
+            .flex_col()
+            .size_full()
+            .overflow_scroll()
+            .py_1();
+        for row in board_rows(&model) {
+            let weak = self.view.clone();
+            let index = row.index;
+            list = list.child(
+                div()
+                    .id(format!("board-row-{index}"))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .mx_1()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .when(row.active, |d| {
+                        d.bg(colors.accent).text_color(colors.accent_foreground)
+                    })
+                    .when(!row.active, |d| d.text_color(colors.foreground))
+                    .on_click(move |_, _, cx| {
+                        if let Some(view) = weak.upgrade() {
+                            view.update(cx, |view, cx| view.select_board(index, cx));
+                        }
+                    })
+                    .child(Label::new(row.label.clone())),
+            );
+        }
+        list.into_any_element()
+    }
+}
+
+/// The Canvas panel (center, wave C'): delegates rendering to
+/// [`CanvasView::board_content`], so the entire production canvas (focus,
+/// zoom, pan, scroll routing, wave-B' virtual margins) is unchanged inside
+/// the dock. The panel hides its own title bar so the canvas keeps the
+/// full center region.
+pub struct CanvasPanel {
+    focus_handle: FocusHandle,
+    view: WeakEntity<CanvasView>,
+}
+
+impl CanvasPanel {
+    pub fn new(view: WeakEntity<CanvasView>, cx: &mut App) -> Entity<Self> {
+        cx.new(|cx| Self {
+            focus_handle: cx.focus_handle(),
+            view,
+        })
+    }
+}
+
+impl BasePanel for CanvasPanel {
+    fn panel_name(&self) -> &'static str {
+        "Canvas"
+    }
+
+    fn closable(&self, _cx: &App) -> bool {
+        false // wave C': core panels are not user-closable
+    }
+
+    fn zoomable(&self, _cx: &App) -> bool {
+        false
+    }
+}
+
+impl Panel for CanvasPanel {
+    fn title_bar(&self, _cx: &App) -> bool {
+        false
+    }
+}
+
+impl EventEmitter<PanelEvent> for CanvasPanel {}
+
+impl Focusable for CanvasPanel {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for CanvasPanel {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = cx.theme().semantic_tokens().colors;
+        match self.view.upgrade() {
+            // The size_full flex column constrains the delegated content
+            // to the panel wrapper: without it the board scroll area would
+            // grow to fit the virtual content (the wave-B' margin is one
+            // viewport per side, so an unconstrained viewport feeds back
+            // into an ever-growing content size).
+            Some(view) => div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .child(view.update(cx, |view, cx| {
+                    view.board_content(window, cx, &colors).into_any_element()
+                }))
+                .into_any_element(),
+            None => div().size_full().into_any_element(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn board_rows_mark_the_active_board_and_keep_workspace_order() {
+        let model = Some((vec!["Hello".to_string(), "List".to_string()], 1));
+        assert_eq!(
+            board_rows(&model),
+            vec![
+                BoardRow {
+                    index: 0,
+                    label: "Hello".into(),
+                    active: false,
+                },
+                BoardRow {
+                    index: 1,
+                    label: "List".into(),
+                    active: true,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn board_rows_are_empty_without_a_project_or_boards() {
+        assert!(board_rows(&None).is_empty());
+        assert!(board_rows(&Some((vec![], 0))).is_empty());
+    }
+
+    #[test]
+    fn board_rows_first_board_active_on_open() {
+        // D7: BoardTabs resets the active index to the first board on
+        // open, so the model's active index is 0 and row 0 is active.
+        let model = Some((vec!["Hello".to_string(), "List".to_string()], 0));
+        let rows = board_rows(&model);
+        assert!(rows[0].active);
+        assert!(!rows[1].active);
+    }
+}

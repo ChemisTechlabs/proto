@@ -144,8 +144,8 @@
 use crate::{IrError, Severity, ThemeSet, Workspace, load_project, validate_workspace};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::button::ButtonVariants as _;
+use gpui_kit::component::dock::{DockArea, DockLayout, DockPlacement, DockSkin, panel_handle};
 use gpui_kit::component::label::Label;
-use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{
     ActiveTheme as _, ColorTokens, Icon, IconName, Sizable as _, Theme, TitleBar, WindowExt as _,
 };
@@ -157,6 +157,7 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, Subscription, TitlebarOptions, Window, WindowOptions, div,
     px,
 };
+use gpui_kit::{Entity, Menu, MenuItem};
 // Element trait types for the ScrollCapture custom element (wave 7).
 use gpui_kit::{
     Bounds, DispatchPhase, Element, ElementId, GlobalElementId, InspectorElementId, LayoutId,
@@ -179,6 +180,7 @@ pub mod viewport;
 // Private on purpose: no new public API.
 #[cfg(feature = "driver")]
 mod custom_canvas;
+mod panels;
 
 use viewport::{Viewport, ViewportStore};
 
@@ -358,6 +360,16 @@ pub(crate) struct OwnerHitState {
     sequence: u64,
 }
 
+/// One-time board scroll offset initialization data (wave C'), carried
+/// by the board scroll area's [`OwnerHitbox`]. Inner frame scrollers
+/// pass `None`: only the board viewport is initialized to the placements
+/// bbox top-left.
+pub(crate) struct BoardOffsetInit {
+    handle: ScrollHandle,
+    board_path: String,
+    initialized: std::rc::Rc<std::cell::RefCell<std::collections::HashSet<String>>>,
+}
+
 /// Wraps a scrollable container and registers a router hitbox for its
 /// visible region at prepaint. Layout, prepaint and paint are forwarded
 /// to the child, so the element tree and rendering are unchanged.
@@ -365,6 +377,7 @@ pub(crate) struct OwnerHitbox {
     child: gpui_kit::AnyElement,
     state: std::rc::Rc<std::cell::RefCell<OwnerHitState>>,
     counter: std::rc::Rc<std::cell::Cell<u64>>,
+    init: Option<BoardOffsetInit>,
 }
 
 impl OwnerHitbox {
@@ -372,11 +385,13 @@ impl OwnerHitbox {
         child: impl IntoElement,
         state: std::rc::Rc<std::cell::RefCell<OwnerHitState>>,
         counter: std::rc::Rc<std::cell::Cell<u64>>,
+        init: Option<BoardOffsetInit>,
     ) -> Self {
         Self {
             child: child.into_any_element(),
             state,
             counter,
+            init,
         }
     }
 }
@@ -426,6 +441,25 @@ impl Element for OwnerHitbox {
             hitbox: Some(hitbox),
             sequence,
         };
+        // Wave C': initialize the board scroll offset once, at the first
+        // prepaint with resolved bounds. Prepaint runs after layout, so
+        // these bounds are always current; render-time bounds can lag one
+        // frame (e.g. right after the project opens), which left the
+        // offset at (0, 0) with the placements outside the viewport.
+        if let Some(init) = &self.init {
+            let w = bounds.size.width.as_f32();
+            let h = bounds.size.height.as_f32();
+            if w > 0.0 && h > 0.0 && !init.initialized.borrow().contains(&init.board_path) {
+                let offset = init.handle.offset();
+                if offset.x.as_f32() == 0.0 && offset.y.as_f32() == 0.0 {
+                    init.handle
+                        .set_offset(gpui_kit::point(gpui_kit::px(-w), gpui_kit::px(-h)));
+                }
+                init.initialized
+                    .borrow_mut()
+                    .insert(init.board_path.clone());
+            }
+        }
         let _ = self.child.prepaint(window, cx);
     }
 
@@ -443,7 +477,7 @@ impl Element for OwnerHitbox {
     }
 }
 
-gpui_kit::actions!(canvas, [ZoomIn, ZoomOut, ZoomReset, ZoomFit]);
+gpui_kit::actions!(canvas, [ZoomIn, ZoomOut, ZoomReset, ZoomFit, OpenProject]);
 
 /// Application and window title of the canvas app.
 pub const APP_TITLE: &str = "Proto";
@@ -495,12 +529,17 @@ pub struct ProjectState {
     /// preserved independently per board when switching tabs.
     pub scroll_handles: std::collections::HashMap<String, ScrollHandle>,
     /// Last resolved scroll-viewport size per board, in screen pixels,
-    /// and first-render initialization marker. Written only by the render
-    /// path (behind a `RefCell` because render holds `&self`): on the
-    /// first render with resolved bounds the board's scroll offset is
-    /// initialized to show the placements bbox top-left (wave B'), and
-    /// later renders only track the size for the zero-bounds fallback.
+    /// Viewport size cache per board, keyed by board path. Written only by
+    /// the render path (behind a `RefCell` because render holds `&self`):
+    /// later renders track the size for the zero-bounds margin fallback.
     pub(crate) viewport_sizes: std::cell::RefCell<std::collections::HashMap<String, (f32, f32)>>,
+    /// Boards whose initial scroll offset was already set (wave C'). The
+    /// first prepaint with resolved bounds positions the viewport at the
+    /// placements bbox top-left; later frames never touch the offset, so
+    /// per-board scrolling is preserved. Shared with the `OwnerHitbox`
+    /// prepaint via `Rc`.
+    pub(crate) offset_initialized:
+        std::rc::Rc<std::cell::RefCell<std::collections::HashSet<String>>>,
     /// Per-frame (inner) scroll registry, keyed by the injectively
     /// namespaced element id. Lives behind a `RefCell` so the `&self`
     /// render path can retain handles.
@@ -527,6 +566,9 @@ impl ProjectState {
             viewports: ViewportStore::new(),
             scroll_handles,
             viewport_sizes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            offset_initialized: std::rc::Rc::new(std::cell::RefCell::new(
+                std::collections::HashSet::new(),
+            )),
             frame_scroll_handles: std::cell::RefCell::new(std::collections::HashMap::new()),
             board_owner: std::rc::Rc::new(std::cell::RefCell::new(OwnerHitState::default())),
         }
@@ -735,9 +777,10 @@ impl BoardTabs {
 ///
 /// Holds the [`TitleBar`] with a home button (LayoutDashboard icon) and
 /// one tab per open project (each with a close button), plus an "Open"
-/// button. Below the title bar, a [`TabBar`] shows one tab per board of
-/// the active project. The content region shows the active board's canvas
-/// (wave 3), or a home/empty state when no project is active.
+/// button. Below the title bar, the wave-C' dock area holds the Boards
+/// panel (left dock) and the Canvas panel (center); the board TabBar was
+/// removed in wave C' (D4). The content region shows the active board's
+/// canvas (wave 3), or a home/empty state when no project is active.
 ///
 /// The app chrome follows the system appearance (wave 5): the view retains
 /// the window-appearance observer registered in [`CanvasView::new`] so the
@@ -795,6 +838,10 @@ pub struct CanvasView {
     /// Retains the window-activation subscription (wave 7). Clears
     /// gesture state when the window is deactivated by the OS.
     _activation_subscription: Subscription,
+    /// Wave C': dock area in the content region below the top bar. The
+    /// area holds the panel entities (Boards in the left dock, Canvas in
+    /// the center) through its layout, so no separate fields are needed.
+    dock_area: Entity<DockArea>,
 }
 
 impl CanvasView {
@@ -841,6 +888,10 @@ impl CanvasView {
             KeyBinding::new("ctrl-0", ZoomReset, Some(CANVAS_KEY_CONTEXT)),
             KeyBinding::new("cmd-shift-0", ZoomFit, Some(CANVAS_KEY_CONTEXT)),
             KeyBinding::new("ctrl-shift-0", ZoomFit, Some(CANVAS_KEY_CONTEXT)),
+            // Wave C' (D12): Open is global (no key context) so it fires
+            // from the home screen and from any panel, like the menu item.
+            KeyBinding::new("cmd-o", OpenProject, None),
+            KeyBinding::new("ctrl-o", OpenProject, None),
         ]);
 
         let canvas_focus = cx.focus_handle().tab_stop(true);
@@ -870,6 +921,38 @@ impl CanvasView {
             })
             .detach();
         }
+        // Wave C' (D12 revised): native File > Open menu alongside the top
+        // bar's Open button. The action dispatches through the focus path
+        // to the root's on_action handler; the key bindings above are global.
+        cx.set_menus([Menu::new("File").items([MenuItem::action("Open", OpenProject)])]);
+
+        // Wave C': dock area in the content region. Panels delegate to this
+        // view through a weak handle created here, before Self exists.
+        // The Canvas panel is wrapped in a `panel_handle` so the skin
+        // recovers its presentation (`Panel::title_bar` false: the center
+        // keeps the full region with no title strip); the Boards panel
+        // stays a bare entity, whose fallback chrome draws its
+        // `panel_name` ("Boards") as the title.
+        let weak_self = cx.weak_entity();
+        let boards_panel = panels::BoardsPanel::new(weak_self.clone(), cx);
+        let canvas_panel = panels::CanvasPanel::new(weak_self, cx);
+        let (dock_area, _skin) = DockSkin::dock_area("canvas-dock", Some(1), window, cx);
+        dock_area.update(cx, |area, cx| {
+            area.set_center(
+                DockLayout::tabs().panel_view(panel_handle(canvas_panel.clone()), cx),
+                window,
+                cx,
+            );
+            area.set_dock(
+                DockPlacement::Left,
+                DockLayout::tabs().panel(boards_panel.clone()),
+                window,
+                cx,
+            );
+            // v5 proposal: the left dock starts at ~280px.
+            area.set_dock_size(DockPlacement::Left, px(280.0), window, cx);
+        });
+
         Self {
             projects: std::collections::HashMap::new(),
             project_order: Vec::new(),
@@ -886,6 +969,7 @@ impl CanvasView {
             _appearance_subscription: appearance_subscription,
             _blur_subscription: blur_subscription,
             _activation_subscription: activation_subscription,
+            dock_area,
         }
     }
 
@@ -1709,7 +1793,7 @@ fn show_error_dialog(window: &mut Window, cx: &mut App, title: &str, message: &s
 }
 
 impl Render for CanvasView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // The app theme's semantic color tokens: every chrome color in this
         // view and in the board canvas reads from here, so the chrome follows
         // the system-following appearance. IR content colors never do.
@@ -1801,12 +1885,25 @@ impl Render for CanvasView {
                     this.handle_mouse_up(event, window, cx);
                 }),
             )
+            // Wave C' (D12): the native menu File > Open and the global
+            // Cmd/Ctrl+O key binding dispatch OpenProject through the
+            // focus path; the root is the common ancestor of every
+            // focusable region, so the action bubbles here.
+            .on_action(cx.listener(|this, _: &OpenProject, window, cx| {
+                this.open_project(window, cx);
+            }))
             .child(title_bar);
 
         if self.active_project.is_some() {
-            root = root
-                .child(self.board_tab_bar(cx))
-                .child(self.board_content(window, cx, &colors));
+            // Wave C' (D4): the board TabBar is removed; the content
+            // region is the dock area — Boards panel in the left dock,
+            // Canvas panel in the center. Board switching happens in the
+            // Boards panel (D8). R1: the docks sit below the top bar, so
+            // the window buttons (in the top bar row) never overlap dock
+            // chrome. R2: window dragging stays with the top bar (the
+            // TitleBar owns the drag region); panel drag-and-drop lives
+            // inside the content region below it.
+            root = root.child(div().flex_1().min_h_0().child(self.dock_area.clone()));
         } else {
             // Home screen: shown when no project is active (all closed or
             // home button clicked).
@@ -1838,25 +1935,15 @@ impl CanvasView {
         cx.notify();
     }
 
-    /// The [`TabBar`] with one tab per board of the active project, in
-    /// `workspace.boards` order. The bar is controlled: `selected_index`
-    /// mirrors [`BoardTabs::active`], and clicks flow back through
-    /// [`CanvasView::select_board`].
-    fn board_tab_bar(&self, cx: &mut Context<Self>) -> TabBar {
-        let labels: Vec<String> = self
-            .active_project_state()
-            .map(|p| p.tabs.labels().to_vec())
-            .unwrap_or_default();
-        let active = self
-            .active_project_state()
-            .map(|p| p.tabs.active())
-            .unwrap_or(0);
-        TabBar::new("board-tabs")
-            .selected_index(active)
-            .children(labels.iter().map(|label| Tab::new().label(label.clone())))
-            .on_click(cx.listener(|this, index, _, cx| {
-                this.select_board(*index, cx);
-            }))
+    /// Boards list model for the Boards dock panel (wave C'): board labels
+    /// in workspace order plus the active index of the active project.
+    /// `None` when no project is active (home screen). The panel renders
+    /// this model and routes clicks back through
+    /// [`CanvasView::select_board`], replacing the removed board TabBar
+    /// (D4/D8).
+    pub(crate) fn boards_model(&self) -> Option<(Vec<String>, usize)> {
+        self.active_project_state()
+            .map(|state| (state.tabs.labels().to_vec(), state.tabs.active()))
     }
 
     /// The active board's canvas: placements as positioned rectangles
@@ -1938,8 +2025,9 @@ impl CanvasView {
         // The viewport size comes from the scroll handle's resolved
         // bounds; before the first layout they are zero, so fall back to
         // the size cached by earlier renders, then to a constant.
-        // Project open, tab switches and gestures all notify, so the
-        // margin self-corrects on the next frame after the bounds resolve.
+        // The initial scroll offset is set once by the OwnerHitbox
+        // prepaint (post-layout bounds, always current); this cache only
+        // tracks the size for the zero-bounds margin fallback.
         let scroll_handle = state
             .scroll_handles
             .get(board_path)
@@ -1949,22 +2037,10 @@ impl CanvasView {
         let bounds_w = bounds.size.width.as_f32();
         let bounds_h = bounds.size.height.as_f32();
         let (viewport_w, viewport_h) = if bounds_w > 0.0 && bounds_h > 0.0 {
-            let mut sizes = state.viewport_sizes.borrow_mut();
-            if !sizes.contains_key(board_path) {
-                // First render with resolved bounds for this board: unless
-                // the offset was already set explicitly (nonzero), show
-                // the placements bbox top-left instead of the empty
-                // top-left margin. Later renders never touch the offset,
-                // so per-board scrolling is preserved.
-                let offset = scroll_handle.offset();
-                if offset.x.as_f32() == 0.0 && offset.y.as_f32() == 0.0 {
-                    scroll_handle.set_offset(gpui_kit::point(
-                        gpui_kit::px(-bounds_w),
-                        gpui_kit::px(-bounds_h),
-                    ));
-                }
-            }
-            sizes.insert(board_path.to_string(), (bounds_w, bounds_h));
+            state
+                .viewport_sizes
+                .borrow_mut()
+                .insert(board_path.to_string(), (bounds_w, bounds_h));
             (bounds_w, bounds_h)
         } else {
             state
@@ -2144,11 +2220,17 @@ impl CanvasView {
                 .unwrap_or(false)
         });
         // Wave A2: the OwnerHitbox wrapper registers the board scroll
-        // area's visible-region hitbox for the router at prepaint.
+        // area's visible-region hitbox for the router at prepaint and
+        // initializes the board scroll offset once (wave C').
         let scroll_capture = OwnerHitbox::new(
             scroll_capture,
             state.board_owner.clone(),
             self.owner_counter.clone(),
+            Some(BoardOffsetInit {
+                handle: scroll_handle.clone(),
+                board_path: board_path.to_string(),
+                initialized: state.offset_initialized.clone(),
+            }),
         );
 
         let mut canvas_region = div()
@@ -2637,6 +2719,34 @@ mod tests {
                 .join("examples/hello_tabs_proto")
                 .to_path_buf();
             open_project_dir(cx, dir).await
+        }
+
+        /// Wave C': the Boards panel model tracks the active project and
+        /// board — labels in workspace order, first board active on open
+        /// (D7), selection routed through select_board (D8), and None on
+        /// the home screen.
+        #[gpui_kit::test]
+        async fn boards_model_tracks_active_project_and_board(cx: &mut TestAppContext) {
+            let (window_handle, view) = open_hello_project(cx).await;
+            cx.update_window(window_handle, |_any_view, window, cx| {
+                window.render_frame(cx);
+                let (labels, active) = view.read(cx).boards_model().expect("active project");
+                assert_eq!(active, 0, "first board active on open (D7)");
+                assert_eq!(labels.len(), 2, "hello project has two boards");
+                view.update(cx, |v, cx| v.select_board(1, cx));
+                assert_eq!(
+                    view.read(cx).boards_model().expect("model").1,
+                    1,
+                    "select_board moves the active index (D8)"
+                );
+                view.update(cx, |v, cx| v.select_home(cx));
+                assert_eq!(
+                    view.read(cx).boards_model(),
+                    None,
+                    "home screen has no boards model"
+                );
+            })
+            .unwrap();
         }
 
         /// Dispatch a key down + key up through a direct KeyDownEvent with
