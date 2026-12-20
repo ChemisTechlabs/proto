@@ -1,0 +1,20 @@
+{
+  "$schema": "../../schemas/ir.schema.json",
+  "Project": {
+    "schema_version": "1.0.0",
+    "meta": {
+      "id": "layout-gallery",
+      "name": "Layout Gallery",
+      "author": "gui",
+      "created": "2026-12-18",
+      "updated": "2026-12-18"
+    },
+    "defaults": {
+      "theme": "gallery",
+      "mode": "light"
+    },
+    "boards": ["gallery.board.json"],
+    "frames": ["gallery.frame.json"],
+    "themes": ["gallery.theme.json"]
+  }
+}

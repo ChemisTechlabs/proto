@@ -9,7 +9,6 @@
       "project": "hello-tabs"
     },
     "layout": "absolute",
-    "background": "$color.canvas",
     "grid": {
       "size": 8,
       "visible": true

@@ -75,7 +75,11 @@ references and patches (state-layer `nodes` keys, frame-state/breakpoint
 `position.anchor`) must point into the same body; the `@`-ref scoping rules
 ([ir-data-events.md](ir-data-events.md) §1); binding targets; `repeat`/
 `visible`/`options` reference shapes; `options` only on `select`; state-var
-kind vocabulary and defaults; `data.source` combinations; frame states set
+kind vocabulary and defaults; **`visible` must be boolean** — a `bool` state
+var, a `bool`-typed `props_schema` declaration, or a statically known
+boolean in inline data (alias/`@data` refs into `mock`/`api` data and
+runtime-only sources stay best-effort, see
+[ir-data-events.md](ir-data-events.md) §1); `data.source` combinations; frame states set
 only declared state paths; radio-group binding exclusivity; spacing props
 referencing `$space.*`; parent-context rules (grid `columns`, stack
 `position`, `wrap` on row/column); semver `schema_version` plus the

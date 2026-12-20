@@ -1,0 +1,1130 @@
+{
+  "$schema": "../../schemas/ir.schema.json",
+  "Frame": {
+    "id": "gallery",
+    "title": "Layout Gallery",
+    "theme": {
+      "name": "gallery",
+      "mode": "light"
+    },
+    "viewport": {
+      "width": 960,
+      "height": 1160
+    },
+    "state": {
+      "ui.hide-cell": {
+        "type": "bool",
+        "default": false
+      }
+    },
+    "classes": {
+      "card": {
+        "style": {
+          "background": "$color.surface-raised",
+          "radius": "$radius.md",
+          "border": "$border.subtle",
+          "shadow": "$shadow.menu"
+        }
+      }
+    },
+    "root": {
+      "id": "root",
+      "type": "page",
+      "props": {
+        "page": {
+          "layout": "column",
+          "padding": "$space.4",
+          "gap": "$space.4"
+        }
+      },
+      "style": {
+        "background": "$color.surface"
+      },
+      "children": [
+        {
+          "id": "title",
+          "type": "text",
+          "props": {
+            "text": {
+              "content": "Layout Gallery",
+              "size": "$text.xl"
+            }
+          },
+          "style": {
+            "color": "$color.on-surface"
+          }
+        },
+        {
+          "id": "subtitle",
+          "type": "text",
+          "props": {
+            "text": {
+              "content": "Wave 9 structural rendering fixture: wrap, grid, stack, scroll, styles.",
+              "size": "$text.md"
+            }
+          },
+          "style": {
+            "color": "$color.on-surface-muted"
+          }
+        },
+        {
+          "id": "wrap-row",
+          "type": "container",
+          "props": {
+            "container": {
+              "layout": "row",
+              "wrap": true,
+              "gap": "$space.2",
+              "width": {
+                "mode": "fill"
+              }
+            }
+          },
+          "children": [
+            {
+              "id": "chip-1",
+              "type": "container",
+              "props": {
+                "container": {
+                  "width": {
+                    "mode": "fixed",
+                    "value": 160
+                  },
+                  "height": {
+                    "mode": "fixed",
+                    "value": 40
+                  },
+                  "align": "center",
+                  "justify": "center"
+                }
+              },
+              "style": {
+                "background": "$color.primary",
+                "radius": "$radius.md"
+              },
+              "children": [
+                {
+                  "id": "chip-1-label",
+                  "type": "text",
+                  "props": {
+                    "text": {
+                      "content": "Chip 1",
+                      "size": "$text.sm"
+                    }
+                  },
+                  "style": {
+                    "color": "$color.on-primary"
+                  }
+                }
+              ]
+            },
+            {
+              "id": "chip-2",
+              "type": "container",
+              "props": {
+                "container": {
+                  "width": {
+                    "mode": "fixed",
+                    "value": 160
+                  },
+                  "height": {
+                    "mode": "fixed",
+                    "value": 40
+                  },
+                  "align": "center",
+                  "justify": "center"
+                }
+              },
+              "style": {
+                "background": "$color.primary",
+                "radius": "$radius.md"
+              },
+              "children": [
+                {
+                  "id": "chip-2-label",
+                  "type": "text",
+                  "props": {
+                    "text": {
+                      "content": "Chip 2",
+                      "size": "$text.sm"
+                    }
+                  },
+                  "style": {
+                    "color": "$color.on-primary"
+                  }
+                }
+              ]
+            },
+            {
+              "id": "chip-3",
+              "type": "container",
+              "props": {
+                "container": {
+                  "width": {
+                    "mode": "fixed",
+                    "value": 160
+                  },
+                  "height": {
+                    "mode": "fixed",
+                    "value": 40
+                  },
+                  "align": "center",
+                  "justify": "center"
+                }
+              },
+              "style": {
+                "background": "$color.primary",
+                "radius": "$radius.md"
+              },
+              "children": [
+                {
+                  "id": "chip-3-label",
+                  "type": "text",
+                  "props": {
+                    "text": {
+                      "content": "Chip 3",
+                      "size": "$text.sm"
+                    }
+                  },
+                  "style": {
+                    "color": "$color.on-primary"
+                  }
+                }
+              ]
+            },
+            {
+              "id": "chip-4",
+              "type": "container",
+              "props": {
+                "container": {
+                  "width": {
+                    "mode": "fixed",
+                    "value": 160
+                  },
+                  "height": {
+                    "mode": "fixed",
+                    "value": 40
+                  },
+                  "align": "center",
+                  "justify": "center"
+                }
+              },
+              "style": {
+                "background": "$color.primary",
+                "radius": "$radius.md"
+              },
+              "children": [
+                {
+                  "id": "chip-4-label",
+                  "type": "text",
+                  "props": {
+                    "text": {
+                      "content": "Chip 4",
+                      "size": "$text.sm"
+                    }
+                  },
+                  "style": {
+                    "color": "$color.on-primary"
+                  }
+                }
+              ]
+            },
+            {
+              "id": "chip-5",
+              "type": "container",
+              "props": {
+                "container": {
+                  "width": {
+                    "mode": "fixed",
+                    "value": 160
+                  },
+                  "height": {
+                    "mode": "fixed",
+                    "value": 40
+                  },
+                  "align": "center",
+                  "justify": "center"
+                }
+              },
+              "style": {
+                "background": "$color.primary",
+                "radius": "$radius.md"
+              },
+              "children": [
+                {
+                  "id": "chip-5-label",
+                  "type": "text",
+                  "props": {
+                    "text": {
+                      "content": "Chip 5",
+                      "size": "$text.sm"
+                    }
+                  },
+                  "style": {
+                    "color": "$color.on-primary"
+                  }
+                }
+              ]
+            },
+            {
+              "id": "chip-6",
+              "type": "container",
+              "props": {
+                "container": {
+                  "width": {
+                    "mode": "fixed",
+                    "value": 160
+                  },
+                  "height": {
+                    "mode": "fixed",
+                    "value": 40
+                  },
+                  "align": "center",
+                  "justify": "center"
+                }
+              },
+              "style": {
+                "background": "$color.primary",
+                "radius": "$radius.md"
+              },
+              "children": [
+                {
+                  "id": "chip-6-label",
+                  "type": "text",
+                  "props": {
+                    "text": {
+                      "content": "Chip 6 (wrapped)",
+                      "size": "$text.sm"
+                    }
+                  },
+                  "style": {
+                    "color": "$color.on-primary"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "grid-box",
+          "type": "container",
+          "props": {
+            "container": {
+              "layout": "grid",
+              "columns": [
+                {
+                  "track": "fixed",
+                  "value": 160
+                },
+                {
+                  "track": "fill"
+                },
+                {
+                  "track": "adaptive",
+                  "min": 120
+                }
+              ],
+              "row_gap": "$space.2",
+              "col_gap": "$space.2",
+              "width": {
+                "mode": "fill"
+              }
+            }
+          },
+          "children": [
+            {
+              "id": "cell-1",
+              "type": "container",
+              "props": {
+                "container": {
+                  "padding": "$space.2"
+                }
+              },
+              "style": {
+                "background": "$color.surface-raised",
+                "radius": "$radius.sm"
+              },
+              "children": [
+                {
+                  "id": "cell-1-label",
+                  "type": "text",
+                  "props": {
+                    "text": {
+                      "content": "Cell 1 (fixed 160)",
+                      "size": "$text.md"
+                    }
+                  },
+                  "style": {
+                    "color": "$color.on-surface"
+                  }
+                }
+              ]
+            },
+            {
+              "id": "cell-2",
+              "type": "container",
+              "props": {
+                "container": {
+                  "padding": "$space.2"
+                }
+              },
+              "style": {
+                "background": "$color.surface-raised",
+                "radius": "$radius.sm"
+              },
+              "children": [
+                {
+                  "id": "cell-2-label",
+                  "type": "text",
+                  "props": {
+                    "text": {
+                      "content": "Cell 2 (fill)",
+                      "size": "$text.md"
+                    }
+                  },
+                  "style": {
+                    "color": "$color.on-surface"
+                  }
+                }
+              ]
+            },
+            {
+              "id": "cell-hidden",
+              "type": "container",
+              "visible": "@ui.hide-cell",
+              "props": {
+                "container": {
+                  "padding": "$space.2"
+                }
+              },
+              "style": {
+                "background": "$color.danger",
+                "radius": "$radius.sm"
+              }
+            },
+            {
+              "id": "cell-3",
+              "type": "container",
+              "props": {
+                "container": {
+                  "padding": "$space.2"
+                }
+              },
+              "style": {
+                "background": "$color.surface-raised",
+                "radius": "$radius.sm"
+              },
+              "children": [
+                {
+                  "id": "cell-3-label",
+                  "type": "text",
+                  "props": {
+                    "text": {
+                      "content": "Cell 3 (adaptive 120)",
+                      "size": "$text.md"
+                    }
+                  },
+                  "style": {
+                    "color": "$color.on-surface"
+                  }
+                }
+              ]
+            },
+            {
+              "id": "cell-4",
+              "type": "container",
+              "props": {
+                "container": {
+                  "padding": "$space.2"
+                }
+              },
+              "style": {
+                "background": "$color.surface-raised",
+                "radius": "$radius.sm"
+              },
+              "children": [
+                {
+                  "id": "cell-4-label",
+                  "type": "text",
+                  "props": {
+                    "text": {
+                      "content": "Cell 4",
+                      "size": "$text.md"
+                    }
+                  },
+                  "style": {
+                    "color": "$color.on-surface"
+                  }
+                }
+              ]
+            },
+            {
+              "id": "cell-5",
+              "type": "container",
+              "props": {
+                "container": {
+                  "padding": "$space.2"
+                }
+              },
+              "style": {
+                "background": "$color.surface-raised",
+                "radius": "$radius.sm"
+              },
+              "children": [
+                {
+                  "id": "cell-5-label",
+                  "type": "text",
+                  "props": {
+                    "text": {
+                      "content": "Cell 5 (second row)",
+                      "size": "$text.md"
+                    }
+                  },
+                  "style": {
+                    "color": "$color.on-surface"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "stack-box",
+          "type": "container",
+          "props": {
+            "container": {
+              "layout": "stack",
+              "width": {
+                "mode": "fixed",
+                "value": 280
+              },
+              "height": {
+                "mode": "fixed",
+                "value": 140
+              }
+            }
+          },
+          "style": {
+            "background": "$color.surface-raised",
+            "radius": "$radius.md",
+            "border": "$border.subtle"
+          },
+          "children": [
+            {
+              "id": "stack-base",
+              "type": "text",
+              "props": {
+                "text": {
+                  "content": "Stack base (center anchor)",
+                  "size": "$text.md"
+                }
+              },
+              "style": {
+                "color": "$color.on-surface"
+              }
+            },
+            {
+              "id": "stack-badge",
+              "type": "container",
+              "props": {
+                "container": {
+                  "width": {
+                    "mode": "fixed",
+                    "value": 64
+                  },
+                  "height": {
+                    "mode": "fixed",
+                    "value": 24
+                  },
+                  "align": "center",
+                  "justify": "center",
+                  "position": {
+                    "offset": {
+                      "x": 8,
+                      "y": 8
+                    }
+                  }
+                }
+              },
+              "style": {
+                "background": "$color.primary",
+                "radius": "$radius.full"
+              },
+              "children": [
+                {
+                  "id": "stack-badge-label",
+                  "type": "text",
+                  "props": {
+                    "text": {
+                      "content": "New",
+                      "size": "$text.sm"
+                    }
+                  },
+                  "style": {
+                    "color": "$color.on-primary"
+                  }
+                }
+              ]
+            },
+            {
+              "id": "stack-corner",
+              "type": "container",
+              "props": {
+                "container": {
+                  "width": {
+                    "mode": "fixed",
+                    "value": 16
+                  },
+                  "height": {
+                    "mode": "fixed",
+                    "value": 16
+                  },
+                  "position": {
+                    "anchor": "stack-box",
+                    "offset": {
+                      "x": 4,
+                      "y": 4
+                    }
+                  }
+                }
+              },
+              "style": {
+                "background": "$color.danger",
+                "radius": "$radius.sm"
+              }
+            },
+            {
+              "id": "stack-tag",
+              "type": "container",
+              "props": {
+                "container": {
+                  "width": {
+                    "mode": "fixed",
+                    "value": 48
+                  },
+                  "height": {
+                    "mode": "fixed",
+                    "value": 16
+                  },
+                  "position": {
+                    "anchor": "stack-box",
+                    "offset": {
+                      "x": 228,
+                      "y": 120
+                    }
+                  }
+                }
+              },
+              "style": {
+                "background": "$color.primary",
+                "radius": "$radius.sm"
+              }
+            }
+          ]
+        },
+        {
+          "id": "scroll-box",
+          "type": "container",
+          "props": {
+            "container": {
+              "scroll": "vertical",
+              "width": {
+                "mode": "fill"
+              },
+              "height": {
+                "mode": "fixed",
+                "value": 220
+              },
+              "padding": "$space.2"
+            }
+          },
+          "style": {
+            "background": "$color.surface-raised",
+            "radius": "$radius.md",
+            "scrollbar": {
+              "thumb": "#71717a",
+              "track": "#f0f0f2",
+              "width": 8,
+              "radius": 4,
+              "visibility": "always"
+            }
+          },
+          "children": [
+            {
+              "id": "scroll-row-1",
+              "type": "container",
+              "props": {
+                "container": {
+                  "width": {
+                    "mode": "fill"
+                  },
+                  "padding": "$space.2"
+                }
+              },
+              "children": [
+                {
+                  "id": "scroll-row-1-label",
+                  "type": "text",
+                  "props": {
+                    "text": {
+                      "content": "Scroll row 1",
+                      "size": "$text.md"
+                    }
+                  },
+                  "style": {
+                    "color": "$color.on-surface"
+                  }
+                }
+              ]
+            },
+            {
+              "id": "scroll-row-2",
+              "type": "container",
+              "props": {
+                "container": {
+                  "width": {
+                    "mode": "fill"
+                  },
+                  "padding": "$space.2"
+                }
+              },
+              "children": [
+                {
+                  "id": "scroll-row-2-label",
+                  "type": "text",
+                  "props": {
+                    "text": {
+                      "content": "Scroll row 2",
+                      "size": "$text.md"
+                    }
+                  },
+                  "style": {
+                    "color": "$color.on-surface"
+                  }
+                }
+              ]
+            },
+            {
+              "id": "scroll-row-3",
+              "type": "container",
+              "props": {
+                "container": {
+                  "width": {
+                    "mode": "fill"
+                  },
+                  "padding": "$space.2"
+                }
+              },
+              "children": [
+                {
+                  "id": "scroll-row-3-label",
+                  "type": "text",
+                  "props": {
+                    "text": {
+                      "content": "Scroll row 3",
+                      "size": "$text.md"
+                    }
+                  },
+                  "style": {
+                    "color": "$color.on-surface"
+                  }
+                }
+              ]
+            },
+            {
+              "id": "scroll-row-4",
+              "type": "container",
+              "props": {
+                "container": {
+                  "width": {
+                    "mode": "fill"
+                  },
+                  "padding": "$space.2"
+                }
+              },
+              "children": [
+                {
+                  "id": "scroll-row-4-label",
+                  "type": "text",
+                  "props": {
+                    "text": {
+                      "content": "Scroll row 4",
+                      "size": "$text.md"
+                    }
+                  },
+                  "style": {
+                    "color": "$color.on-surface"
+                  }
+                }
+              ]
+            },
+            {
+              "id": "scroll-row-5",
+              "type": "container",
+              "props": {
+                "container": {
+                  "width": {
+                    "mode": "fill"
+                  },
+                  "padding": "$space.2"
+                }
+              },
+              "children": [
+                {
+                  "id": "scroll-row-5-label",
+                  "type": "text",
+                  "props": {
+                    "text": {
+                      "content": "Scroll row 5",
+                      "size": "$text.md"
+                    }
+                  },
+                  "style": {
+                    "color": "$color.on-surface"
+                  }
+                }
+              ]
+            },
+            {
+              "id": "scroll-row-6",
+              "type": "container",
+              "props": {
+                "container": {
+                  "width": {
+                    "mode": "fill"
+                  },
+                  "padding": "$space.2"
+                }
+              },
+              "children": [
+                {
+                  "id": "scroll-row-6-label",
+                  "type": "text",
+                  "props": {
+                    "text": {
+                      "content": "Scroll row 6",
+                      "size": "$text.md"
+                    }
+                  },
+                  "style": {
+                    "color": "$color.on-surface"
+                  }
+                }
+              ]
+            },
+            {
+              "id": "scroll-row-7",
+              "type": "container",
+              "props": {
+                "container": {
+                  "width": {
+                    "mode": "fill"
+                  },
+                  "padding": "$space.2"
+                }
+              },
+              "children": [
+                {
+                  "id": "scroll-row-7-label",
+                  "type": "text",
+                  "props": {
+                    "text": {
+                      "content": "Scroll row 7",
+                      "size": "$text.md"
+                    }
+                  },
+                  "style": {
+                    "color": "$color.on-surface"
+                  }
+                }
+              ]
+            },
+            {
+              "id": "scroll-row-8",
+              "type": "container",
+              "props": {
+                "container": {
+                  "width": {
+                    "mode": "fill"
+                  },
+                  "padding": "$space.2"
+                }
+              },
+              "children": [
+                {
+                  "id": "scroll-row-8-label",
+                  "type": "text",
+                  "props": {
+                    "text": {
+                      "content": "Scroll row 8",
+                      "size": "$text.md"
+                    }
+                  },
+                  "style": {
+                    "color": "$color.on-surface"
+                  }
+                }
+              ]
+            },
+            {
+              "id": "scroll-row-9",
+              "type": "container",
+              "props": {
+                "container": {
+                  "width": {
+                    "mode": "fill"
+                  },
+                  "padding": "$space.2"
+                }
+              },
+              "children": [
+                {
+                  "id": "scroll-row-9-label",
+                  "type": "text",
+                  "props": {
+                    "text": {
+                      "content": "Scroll row 9",
+                      "size": "$text.md"
+                    }
+                  },
+                  "style": {
+                    "color": "$color.on-surface"
+                  }
+                }
+              ]
+            },
+            {
+              "id": "scroll-row-10",
+              "type": "container",
+              "props": {
+                "container": {
+                  "width": {
+                    "mode": "fill"
+                  },
+                  "padding": "$space.2"
+                }
+              },
+              "children": [
+                {
+                  "id": "scroll-row-10-label",
+                  "type": "text",
+                  "props": {
+                    "text": {
+                      "content": "Scroll row 10",
+                      "size": "$text.md"
+                    }
+                  },
+                  "style": {
+                    "color": "$color.on-surface"
+                  }
+                }
+              ]
+            },
+            {
+              "id": "scroll-row-11",
+              "type": "container",
+              "props": {
+                "container": {
+                  "width": {
+                    "mode": "fill"
+                  },
+                  "padding": "$space.2"
+                }
+              },
+              "children": [
+                {
+                  "id": "scroll-row-11-label",
+                  "type": "text",
+                  "props": {
+                    "text": {
+                      "content": "Scroll row 11",
+                      "size": "$text.md"
+                    }
+                  },
+                  "style": {
+                    "color": "$color.on-surface"
+                  }
+                }
+              ]
+            },
+            {
+              "id": "scroll-row-12",
+              "type": "container",
+              "props": {
+                "container": {
+                  "width": {
+                    "mode": "fill"
+                  },
+                  "padding": "$space.2"
+                }
+              },
+              "children": [
+                {
+                  "id": "scroll-row-12-label",
+                  "type": "text",
+                  "props": {
+                    "text": {
+                      "content": "Scroll row 12",
+                      "size": "$text.md"
+                    }
+                  },
+                  "style": {
+                    "color": "$color.on-surface"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "style-card",
+          "type": "container",
+          "class": ["card"],
+          "props": {
+            "container": {
+              "width": "$size.card",
+              "min_width": 240,
+              "max_width": 400,
+              "padding": "$space.4",
+              "gap": "$space.2"
+            }
+          },
+          "children": [
+            {
+              "id": "card-title",
+              "type": "text",
+              "props": {
+                "text": {
+                  "content": "Themed card",
+                  "size": "$text.lg"
+                }
+              },
+              "style": {
+                "color": "$color.on-surface"
+              }
+            },
+            {
+              "id": "card-body",
+              "type": "text",
+              "props": {
+                "text": {
+                  "content": "Body text with the $type.body typography composite."
+                }
+              },
+              "style": {
+                "typography": "$type.body",
+                "color": "$color.on-surface"
+              }
+            },
+            {
+              "id": "card-meta",
+              "type": "text",
+              "props": {
+                "text": {
+                  "content": "Muted meta line at 50% opacity.",
+                  "size": "$text.sm"
+                }
+              },
+              "style": {
+                "color": "$color.on-surface-muted",
+                "opacity": "$number.half",
+                "line-height": "$number.lh"
+              }
+            }
+          ]
+        },
+        {
+          "id": "inheritance-probe",
+          "type": "container",
+          "props": {
+            "container": {
+              "width": {
+                "mode": "fill"
+              },
+              "height": {
+                "mode": "fixed",
+                "value": 40
+              },
+              "padding": "$space.2",
+              "gap": "$space.2"
+            }
+          },
+          "style": {
+            "background": "$color.surface-raised",
+            "color": "$color.danger",
+            "radius": "$radius.sm"
+          },
+          "children": [
+            {
+              "id": "probe-label",
+              "type": "text",
+              "props": {
+                "text": {
+                  "content": "Child text without a color: renders in the theme's on-surface color, not the container's danger red.",
+                  "size": "$text.sm"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "id": "gradient-box",
+          "type": "container",
+          "props": {
+            "container": {
+              "width": {
+                "mode": "fill"
+              },
+              "height": {
+                "mode": "fixed",
+                "value": 48
+              }
+            }
+          },
+          "style": {
+            "background": "$gradient.fade",
+            "radius": "$radius.md"
+          }
+        },
+        {
+          "id": "margin-box",
+          "type": "container",
+          "props": {
+            "container": {
+              "width": {
+                "mode": "fixed",
+                "value": 200
+              },
+              "height": {
+                "mode": "fixed",
+                "value": 60
+              },
+              "align": "center",
+              "justify": "center",
+              "margin": "$space.4"
+            }
+          },
+          "style": {
+            "background": "$color.primary",
+            "radius": "$radius.md"
+          },
+          "children": [
+            {
+              "id": "margin-box-label",
+              "type": "text",
+              "props": {
+                "text": {
+                  "content": "Margin 16px",
+                  "size": "$text.sm"
+                }
+              },
+              "style": {
+                "color": "$color.on-primary"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

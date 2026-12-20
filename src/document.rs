@@ -197,9 +197,6 @@ pub struct Board {
     /// Board canvas; defaults to `"absolute"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout: Option<String>,
-    /// Canvas background token ref.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub background: Option<String>,
     /// Snap grid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grid: Option<GridConfig>,
@@ -500,7 +497,7 @@ mod tests {
     }
 
     const PROJECT_JSON: &str = r##"{"Project":{"schema_version":"1.0.0","meta":{"id":"app","name":"App","author":"gui","created":"2025-12-14","updated":"2025-12-14"},"defaults":{"theme":"brand","mode":"light"},"boards":["boards/main.json"],"components_dir":"components","design_system":"design_system.json","assets_root":"assets"}}"##;
-    const BOARD_JSON: &str = r##"{"Board":{"schema_version":"1.0.0","meta":{"id":"main","title":"Main"},"parent":{"project":"app"},"layout":"absolute","background":"$color.canvas","grid":{"size":8,"visible":true},"frames":[{"id":"login-desktop","frame":"frames/login.json","position":{"x":0,"y":0}},{"id":"login-amoled-mobile","frame":"frames/login.json","position":{"x":1500,"y":0},"viewport":{"preset":"mobile"},"mode":"amoled"},{"id":"login-email-invalid","frame":"frames/login.json","position":{"x":0,"y":950},"state":"email-invalid"}]}}"##;
+    const BOARD_JSON: &str = r##"{"Board":{"schema_version":"1.0.0","meta":{"id":"main","title":"Main"},"parent":{"project":"app"},"layout":"absolute","grid":{"size":8,"visible":true},"frames":[{"id":"login-desktop","frame":"frames/login.json","position":{"x":0,"y":0}},{"id":"login-amoled-mobile","frame":"frames/login.json","position":{"x":1500,"y":0},"viewport":{"preset":"mobile"},"mode":"amoled"},{"id":"login-email-invalid","frame":"frames/login.json","position":{"x":0,"y":950},"state":"email-invalid"}]}}"##;
     const LOGIN_JSON: &str = r##"{"Frame":{"schema_version":"1.0.0","id":"login","title":"Login","theme":{"name":"brand","mode":"light"},"viewport":{"preset":"desktop"},"state":{"form.email":{"type":"string","default":""},"form.email_error":{"type":"string","default":""}},"classes":{"btn":{"style":{"background":"$color.primary","color":"$color.on-primary","radius":"$radius.md"}},"screen":{"style":{"background":"$color.surface"}}},"states":{"email-invalid":{"state":{"form.email_error":"invalid"},"overrides":{"email":{"style":{"border-color":"$color.error"}}}}},"root":{"id":"root","type":"page","props":{"page":{"gap":"$space.2","layout":"column","padding":"$space.4","scroll":"none"}},"class":["screen"],"children":[{"id":"title","type":"text","props":{"text":{"content":"Welcome back","size":"$text.lg"}},"style":{"color":"$color.on-surface"}},{"id":"email","type":"text_input","props":{"text_input":{"input_type":"email","placeholder":"Email"}},"bindings":{"value":"@form.email"},"events":{"on_change":"on_email_change"},"a11y":{"label":"Email","role":"textbox"}},{"id":"submit","type":"custom_button","props":{"label":"Sign in","margin":"$space.4","variant":"primary"},"events":{"on_press":"submit_form"}}]}}}"##;
     const SETTINGS_JSON: &str = r##"{"Frame":{"schema_version":"1.0.0","id":"settings","title":"Settings","theme":{"name":"brand","mode":"light"},"viewport":{"preset":"desktop"},"data":{"source":"inline","value":[{"code":"br","flag":"asset:flag-br","name":"Brazil"},{"code":"pt","flag":"asset:flag-pt","name":"Portugal"},{"code":"us","flag":"asset:flag-us","name":"United States"}]},"state":{"form.country":{"type":"string","default":"br"}},"root":{"id":"root","type":"page","props":{"page":{"gap":"$space.4","layout":"column","padding":"$space.4"}},"children":[{"id":"country","type":"select","props":{"select":{"placeholder":"Select country","width":{"mode":"fill"}}},"bindings":{"value":"@form.country"},"events":{"on_select":"on_country_select"},"options":{"over":"@data","as":"c","value":"@c.code","label":"@c.name","template":[{"id":"opt-row","type":"container","props":{"container":{"align":"center","gap":"$space.2","layout":"row","padding":"$space.2"}},"children":[{"id":"opt-flag","type":"image","props":{"image":{"fit":"cover","height":{"mode":"fixed","value":14},"src":"@c.flag","width":{"mode":"fixed","value":20}}}},{"id":"opt-label","type":"text","props":{"text":{"content":"@c.name"}},"style":{"typography":"$type.body"}}]}]},"a11y":{"label":"Country","role":"combobox"}}]}}}"##;
     const SIGNUP_JSON: &str = r##"{"Frame":{"schema_version":"1.0.0","id":"signup","title":"Sign up","theme":{"name":"brand","mode":"light"},"viewport":{"preset":"desktop"},"state":{"form.plan":{"type":"string","default":"free"}},"root":{"id":"root","type":"page","props":{"page":{"gap":"$space.4","layout":"column","padding":"$space.4"}},"children":[{"id":"plan-group","type":"container","props":{"container":{"gap":"$space.1","layout":"column"}},"a11y":{"label":"Choose your plan","role":"radiogroup"},"children":[{"id":"plan-title","type":"text","props":{"text":{"content":"Choose your plan"}},"style":{"typography":"$type.heading-3"}},{"id":"plan-free","type":"radio_option","props":{"group":"plan","label":"Free","value":"free"},"bindings":{"value":"@form.plan"},"events":{"on_change":"on_plan_change"}},{"id":"plan-pro","type":"radio_option","props":{"group":"plan","label":"Pro","value":"pro"},"bindings":{"value":"@form.plan"},"events":{"on_change":"on_plan_change"}},{"id":"plan-team","type":"radio_option","props":{"group":"plan","label":"Team","value":"team"},"bindings":{"value":"@form.plan"},"events":{"on_change":"on_plan_change"}}]}]}}}"##;
@@ -554,6 +551,22 @@ mod tests {
             .unwrap();
         assert_eq!(invalid.state.as_deref(), Some("email-invalid"));
         assert_eq!(invalid.viewport, None);
+    }
+
+    #[test]
+    fn board_rejects_the_removed_background_key_at_parse_time() {
+        // Regression: `Board` used to carry a `background` token ref. The
+        // field is removed totally (the board canvas background is
+        // editor-owned app chrome now), and `deny_unknown_fields` must
+        // reject the old key at parse time instead of silently accepting
+        // or ignoring it.
+        let source = r##"{"Board":{"schema_version":"1.0.0","meta":{"id":"main"},"parent":{"project":"app"},"layout":"absolute","background":"$color.canvas","frames":[]}}"##;
+        let err = Document::from_json(source).unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("background"),
+            "expected the unknown-field error to name `background`, got: {message}"
+        );
     }
 
     #[test]

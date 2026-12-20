@@ -5,9 +5,12 @@
 test:
     cargo test
 
-# Run the full test suite, including the canvas GUI tests.
+# Run the full test suite, including the canvas GUI tests and the
+# production UI integration tests (gated on the `driver` feature, which
+# enables gpui-kit's test-support module).
 test-gui:
     cargo test --features gui
+    cargo test --features driver
 
 # Compile every target under each feature set.
 check:
@@ -15,7 +18,7 @@ check:
     cargo build --features gui
     cargo build --features driver
 
-# schemas/ir.schema.json is a generated artifact — regenerate it with `just schema`.
+# schemas/ir.schema.json is a generated artifact — regenerate and format it with `just schema`; never edit it manually.
 # Format all supported files (Rust via cargo fmt; JSON/Markdown/JS/TS via oxfmt).
 fmt:
     cargo fmt
@@ -26,9 +29,11 @@ fmt-check:
     cargo fmt --check
     oxfmt --check .
 
-# Regenerate the committed JSON Schema from the structs.
+# Regenerate the committed JSON Schema from the structs and format the
+# generated artifact with oxfmt. Never edit the schema manually.
 schema:
     cargo run --bin proto -- schema schemas/ir.schema.json
+    oxfmt schemas/ir.schema.json
 
 # Drift gate: the committed schema must match the generated one.
 schema-check:
@@ -38,6 +43,7 @@ schema-check:
 validate:
     cargo run --bin proto -- validate examples/hello_tabs_proto
     cargo run --bin proto -- validate examples/component_catalog_proto
+    cargo run --bin proto -- validate examples/layout_gallery_proto
 
 # Describe one IR document: just describe path/to/document.json
 describe path:

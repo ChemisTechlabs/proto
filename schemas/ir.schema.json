@@ -120,10 +120,6 @@
       "description": "A board: absolute canvas (`layout: \"absolute\"`, the only value in v1).\nFrames are referenced through placements, never copied; frame documents\ncarry no `parent` back-reference.",
       "type": "object",
       "properties": {
-        "background": {
-          "description": "Canvas background token ref.",
-          "type": ["string", "null"]
-        },
         "frames": {
           "description": "Placements: the only frame references in the workspace.",
           "type": "array",

@@ -1,0 +1,3268 @@
+//! Wave 9: structural GPUI rendering of one frame placement.
+//!
+//! Consumes the Wave 8 foundation — static evaluation ([`super::eval`],
+//! [`super::eval_nodes`]), token/style presentation
+//! ([`super::presentation`]) and structured diagnostics
+//! ([`super::diagnostics`]) — and renders the frame root inside each board
+//! placement as real structural content: `page`/`container` boxes with
+//! row/column/grid/stack layout, fixed/fill/hug sizing, min/max sizes,
+//! gap/padding/margin, align/justify, stack anchor/offset, and
+//! none/vertical/horizontal/both scrolling with clipping and resolved
+//! `style.scrollbar` presentation; `text` leaves with real content and
+//! resolved paint. Every IR geometry/metric (sizes, spacing, offsets,
+//! border widths, radii, shadows, font sizes, scrollbar metrics) is scaled
+//! by the canvas zoom; app chrome and the global theme font size are not
+//! touched.
+//!
+//! # Architecture: plan, then emit
+//!
+//! The renderer is split in two so every decision is unit-testable without
+//! a window:
+//!
+//! - **Plan** ([`plan_frame`]): a pure walk of the node tree producing a
+//!   [`NodePlan`] tree. Repeats expand through
+//!   [`EvalContext::expand_repeat`] with the documented caller contract
+//!   (`node.repeat.is_none()` means render once; the typed, escaped repeat
+//!   paths from Wave 8 key every instance). Visibility, the resolved style
+//!   cascade, layout props (evaluated through `Prop` refs and `$` tokens)
+//!   and every fallback decision land in the plan, scaled by the zoom.
+//! - **Emit** ([`emit_node`]): a thin mapping of the plan onto GPUI
+//!   elements (`div()` flexbox, `Label`, the gpui-base `Scrollbar`
+//!   overlay). It holds no decisions.
+//!
+//! # Fallback policy
+//!
+//! Unsupported or unresolved input never panics and never silently turns
+//! supported structural content into a rect-only label:
+//!
+//! - unsupported node types (interactive primitives, `image`, `overlay`,
+//!   component instances — Waves 11-13) render an identified placeholder
+//!   and record [`DiagnosticKind::UnsupportedNodeType`];
+//! - `visible: "fn:..."` renders an identified placeholder (Wave 8);
+//! - a failed repeat expansion renders an identified placeholder (the
+//!   diagnostics recorded by `expand_repeat` explain why);
+//! - a stack `position.anchor` naming the stack node itself positions
+//!   from the parent's corner; any other anchor (a sibling, an unknown
+//!   id, a non-sibling node) keeps an identified
+//!   [`DiagnosticKind::UnsupportedStackAnchor`] and the default center
+//!   anchor — sibling anchoring is not implemented;
+//! - `dotted` borders render dashed ([`DiagnosticKind::UnsupportedBorderStyle`]);
+//! - `linear` gradient backgrounds with exactly two stops and both stop
+//!   positions inside 0..=1 paint a real GPUI linear gradient (angle and
+//!   stop positions preserved); any other stop count or an out-of-range
+//!   position keeps the identified
+//!   [`DiagnosticKind::UnsupportedGradientPaint`] fallback to the first
+//!   stop color — GPUI's gradient constructor has exactly two stops and
+//!   declared positions are never clamped.
+//!
+//! Wave A2 (single-owner scroll routing), Wave 11 (frame
+//! states/breakpoints/component expansion), Wave 12 (interactive
+//! primitives/select options) and Wave 13 (images/overlay/assets) are out
+//! of scope; the fallbacks above identify exactly that.
+
+use super::diagnostics::{DiagnosticKind, RenderDiagnostic, RenderDiagnostics, join_node_path};
+use super::eval::{EvalContext, EvalScope, child_path, repeat_item_path};
+use super::eval_nodes::Visibility;
+use super::presentation::{
+    Background, BorderLineStyle, ResolvedGradient, ResolvedStyle, ScrollbarVisibility,
+};
+use crate::primitives::{
+    Align, ContainerProps, GridTrack, Justify, Layout, Measure, Number, Scroll, Size, Sizing,
+    Spacing, StackPosition, Token,
+};
+use crate::primitives::{PrimitiveProps, Props};
+use crate::{Node, NodeType, Prop};
+use gpui_kit::base::{Scrollbar, ScrollbarAxis, ScrollbarMode};
+use gpui_kit::component::label::Label;
+use gpui_kit::{
+    AnyElement, BorderStyle, BoxShadow, Div, ElementId, FontWeight, Hsla, InteractiveElement,
+    IntoElement, ParentElement, Rgba, ScrollHandle, Stateful, StatefulInteractiveElement, Styled,
+    div, point, px, rgb,
+};
+
+use super::{OwnerHitState, OwnerHitbox};
+
+// ------------------------------------------------------------------
+// Pure geometry helpers (unit-tested without a window)
+// ------------------------------------------------------------------
+
+/// Scale one IR px metric by the canvas zoom factor.
+pub fn scaled(px: f32, scale: f32) -> f32 {
+    px * scale
+}
+
+/// Resolve CSS-shorthand spacing values to `[top, right, bottom, left]`.
+///
+/// 1 value applies to every edge, 2 values are vertical/horizontal, 3 are
+/// top/horizontal/bottom, 4 are top/right/bottom/left. Anything else (the
+/// parser rejects it) yields zero edges.
+pub fn spacing_edges(values: &[f32]) -> [f32; 4] {
+    match values {
+        [a] => [*a; 4],
+        [a, b] => [*a, *b, *a, *b],
+        [a, b, c] => [*a, *b, *c, *b],
+        [a, b, c, d] => [*a, *b, *c, *d],
+        _ => [0.0; 4],
+    }
+}
+
+/// Own sizing of a node after resolution: a fixed scaled px measurement,
+/// fill (expand to what the parent gives), or hug (intrinsic).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SizeSpec {
+    Fixed(f32),
+    Fill,
+    Hug,
+}
+
+/// One resolved grid track, scaled: a fixed px measurement, a fill track,
+/// or an adaptive track with a scaled minimum.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TrackSpec {
+    Fixed(f32),
+    Fill,
+    AdaptiveMin(f32),
+}
+
+/// Where a child sits inside a `layout: "stack"` parent (pure decision).
+#[derive(Debug, Clone, PartialEq)]
+pub enum StackPlacement {
+    /// Default center anchor, optionally shifted by a scaled offset.
+    Center { offset: (f32, f32) },
+    /// Positioned relative to the stack parent's top-left corner (the
+    /// `position.anchor` names the stack node itself).
+    Parent { offset: (f32, f32) },
+}
+
+/// The last path segment of a node path is the node's own id (repeat
+/// instances carry typed suffixes and therefore never match a plain id).
+pub fn node_id(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// Resolve a stack child's placement.
+///
+/// - no `position` prop, or `anchor: None` -> the default center anchor,
+///   shifted by the optional `offset` (scaled);
+/// - `anchor` naming the stack node itself -> positioned relative to the
+///   parent's top-left corner at the scaled offset;
+/// - any other anchor -> the default center anchor. `plan_box` records
+///   the identified [`DiagnosticKind::UnsupportedStackAnchor`] for those:
+///   sibling anchoring is not implemented (maintainer decision), so an
+///   anchor naming a sibling, an unknown id or a non-sibling node is
+///   diagnosed rather than resolved.
+pub fn resolve_stack_placement(
+    position: Option<&StackPosition>,
+    stack_node_id: &str,
+    scale: f32,
+) -> StackPlacement {
+    let offset = position
+        .and_then(|p| p.offset)
+        .map(|o| (scaled(o.x as f32, scale), scaled(o.y as f32, scale)))
+        .unwrap_or((0.0, 0.0));
+    match position.and_then(|p| p.anchor.as_deref()) {
+        Some(anchor) if anchor == stack_node_id => StackPlacement::Parent { offset },
+        _ => StackPlacement::Center { offset },
+    }
+}
+
+/// Which overflow behavior a `scroll` mode maps to (pure, testable).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverflowMode {
+    /// Clip on both axes, no scrolling.
+    ClipBoth,
+    /// Scroll vertically, clip horizontally.
+    ScrollY,
+    /// Scroll horizontally, clip vertically.
+    ScrollX,
+    /// Scroll on both axes.
+    ScrollBoth,
+}
+
+/// Map an IR `scroll` prop to the canvas overflow behavior. `none` clips
+/// both axes (a frame is a viewport; content never escapes it).
+pub fn overflow_mode(scroll: Scroll) -> OverflowMode {
+    match scroll {
+        Scroll::None => OverflowMode::ClipBoth,
+        Scroll::Vertical => OverflowMode::ScrollY,
+        Scroll::Horizontal => OverflowMode::ScrollX,
+        Scroll::Both => OverflowMode::ScrollBoth,
+    }
+}
+
+/// Map a resolved scrollbar `visibility` to the gpui-base scrollbar show
+/// mode; `None` means no scrollbar element is rendered at all. The IR
+/// contract (docs/ir-styles.md): `auto` appears while scrolling / on hover
+/// — gpui-base `Hover` shows on hover OR recent scrolling, which satisfies
+/// both; `Scrolling` does not show on initial hover. The no-composite
+/// default in [`make_scrollbar`] is `Hover`, consistent with `auto`.
+pub fn scrollbar_mode(visibility: ScrollbarVisibility) -> Option<ScrollbarMode> {
+    match visibility {
+        ScrollbarVisibility::Auto => Some(ScrollbarMode::Hover),
+        ScrollbarVisibility::Always => Some(ScrollbarMode::Always),
+        ScrollbarVisibility::None => None,
+    }
+}
+
+/// Map a resolved border line style to the GPUI border style. GPUI paints
+/// solid and dashed only; `dotted` falls back to dashed and reports `true`
+/// so the caller records [`DiagnosticKind::UnsupportedBorderStyle`].
+pub fn border_paint(style: BorderLineStyle) -> (BorderStyle, bool) {
+    match style {
+        BorderLineStyle::Solid => (BorderStyle::Solid, false),
+        BorderLineStyle::Dashed => (BorderStyle::Dashed, false),
+        BorderLineStyle::Dotted => (BorderStyle::Dashed, true),
+    }
+}
+
+/// The paint color of a resolved gradient background, used as the
+/// diagnosed fallback when the gradient shape GPUI cannot represent (any
+/// stop count other than exactly two, or a stop position outside 0..=1).
+pub fn gradient_fallback_color(gradient: &ResolvedGradient) -> Rgba {
+    gradient
+        .stops
+        .first()
+        .map(|stop| stop.color)
+        .unwrap_or_else(|| rgb(0x000000))
+}
+
+/// Whether GPUI can paint a resolved gradient: exactly two stops, both
+/// positions inside 0..=1. Out-of-range positions are NOT clamped
+/// (maintainer decision): declared values are never altered silently —
+/// [`plan_paint`] diagnoses them and substitutes the flat fallback color.
+pub fn gradient_is_paintable(gradient: &ResolvedGradient) -> bool {
+    matches!(&gradient.stops[..], [first, second]
+        if (0.0..=1.0).contains(&first.position) && (0.0..=1.0).contains(&second.position))
+}
+
+/// Map a resolved, paintable `linear` gradient to a GPUI gradient
+/// background; `None` for any shape GPUI cannot represent (see
+/// [`gradient_is_paintable`]). The plan layer diagnoses unsupported
+/// shapes and substitutes [`gradient_fallback_color`], so this helper
+/// never clamps or otherwise alters declared values.
+///
+/// The IR angle uses the CSS convention (0 = top, increasing clockwise,
+/// degrees — the same convention GPUI documents), normalized into
+/// 0..=360; valid stop positions are preserved exactly.
+pub fn gradient_background(gradient: &ResolvedGradient) -> Option<gpui_kit::Background> {
+    if !gradient_is_paintable(gradient) {
+        return None;
+    }
+    let angle = gradient.angle.rem_euclid(360.0);
+    let [first, second] = &gradient.stops[..] else {
+        return None;
+    };
+    Some(gpui_kit::linear_gradient(
+        angle,
+        gpui_kit::linear_color_stop(first.color, first.position),
+        gpui_kit::linear_color_stop(second.color, second.position),
+    ))
+}
+
+/// Chunk `len` children into grid rows of `columns` cells: `(start, count)`
+/// per row. The last row may be short.
+pub fn grid_row_chunks(len: usize, columns: usize) -> Vec<(usize, usize)> {
+    if columns == 0 {
+        return Vec::new();
+    }
+    (0..len)
+        .step_by(columns)
+        .map(|start| (start, (len - start).min(columns)))
+        .collect()
+}
+
+// ------------------------------------------------------------------
+// Plan types
+// ------------------------------------------------------------------
+
+/// Resolved typography of one node, metrics scaled px.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TypographyPaint {
+    pub font_family: Option<String>,
+    pub font_size: Option<f32>,
+    pub font_weight: Option<f32>,
+    pub line_height: Option<f32>,
+}
+
+/// Resolved paint of one node, geometry scaled by the zoom.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PaintPlan {
+    pub background: Option<Background>,
+    pub border: Option<BorderPaint>,
+    pub border_color: Option<Rgba>,
+    pub color: Option<Rgba>,
+    /// Corner radius, scaled px.
+    pub radius: Option<f32>,
+    pub opacity: Option<f32>,
+    pub shadow: Option<ShadowPaint>,
+    pub scrollbar: Option<ScrollbarPaint>,
+    pub typography: Option<TypographyPaint>,
+    /// `line-height` style key, scaled px.
+    pub line_height: Option<f32>,
+}
+
+/// A resolved border, width scaled px.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BorderPaint {
+    pub color: Rgba,
+    pub width: f32,
+    pub style: BorderLineStyle,
+}
+
+/// A resolved shadow, offsets/blur/spread scaled px.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShadowPaint {
+    pub offset: (f32, f32),
+    pub blur: f32,
+    pub spread: f32,
+    pub color: Rgba,
+}
+
+/// A resolved scrollbar composite, width/radius scaled px.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScrollbarPaint {
+    pub thumb: Option<Rgba>,
+    pub track: Option<Rgba>,
+    pub width: Option<f32>,
+    pub radius: Option<f32>,
+    pub visibility: ScrollbarVisibility,
+}
+
+/// Resolved text content of a `text` node, metrics scaled px.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextRender {
+    pub content: String,
+    pub font_size: Option<f32>,
+    pub font_weight: Option<f32>,
+    /// Line height in scaled px.
+    pub line_height: Option<f32>,
+    pub font_family: Option<String>,
+}
+
+/// Resolved box layout of a `page`/`container` node, metrics scaled px.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoxRender {
+    pub layout: Layout,
+    pub scroll: Scroll,
+    /// Spacing between children, scaled px.
+    pub gap: Option<f32>,
+    /// Inside spacing `[top, right, bottom, left]`, scaled px.
+    pub padding: [f32; 4],
+    /// Outer spacing `[top, right, bottom, left]`, scaled px.
+    pub margin: [f32; 4],
+    pub align: Align,
+    pub justify: Justify,
+    pub wrap: bool,
+    pub columns: Vec<TrackSpec>,
+    /// Grid row gap, scaled px.
+    pub row_gap: Option<f32>,
+    /// Grid column gap, scaled px.
+    pub col_gap: Option<f32>,
+}
+
+/// One renderable node of the plan.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NodeRender {
+    /// Stable node path (slash-joined ids, typed repeat keys in brackets).
+    pub node_path: String,
+    /// Stable domain-derived element id (the node path, namespaced by
+    /// project generation, board path and placement id when a prefix is
+    /// given).
+    pub element_id: String,
+    pub kind: RenderKind,
+    pub paint: PaintPlan,
+    pub width: SizeSpec,
+    pub height: SizeSpec,
+    pub min_width: Option<f32>,
+    pub max_width: Option<f32>,
+    pub min_height: Option<f32>,
+    pub max_height: Option<f32>,
+    pub text: Option<TextRender>,
+    pub layout: Option<BoxRender>,
+    /// Stack placement when the parent is a `layout: "stack"` box.
+    pub stack: Option<StackPlacement>,
+    pub children: Vec<NodePlan>,
+}
+
+/// The renderable node kinds of Wave 9.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenderKind {
+    Page,
+    Container,
+    Text,
+}
+
+/// The plan of one node position: either a renderable node, an identified
+/// placeholder, or nothing (strict `false` visibility).
+#[derive(Debug, Clone, PartialEq)]
+pub enum NodePlan {
+    /// Render nothing (strict `false` visibility).
+    Hidden,
+    /// An identified placeholder (fn visibility, unsupported type, failed
+    /// repeat expansion). `element_id` is the namespaced stable id
+    /// (id prefix + node path); `label` names the reason on screen.
+    Placeholder {
+        element_id: String,
+        label: String,
+    },
+    Node(NodeRender),
+}
+
+/// The parent context of a node, needed to interpret `fill` sizing and
+/// stack/grid placement at emit time.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ParentCtx {
+    /// The frame root inside the placement viewport.
+    Viewport,
+    /// A flex child: main axis horizontal (row) or vertical (column).
+    Flex { main_horizontal: bool },
+    /// A grid cell.
+    Grid,
+    /// A stack child; carries the stack node's id for anchor resolution
+    /// (plan time only — emit time passes an empty id; the placement is
+    /// already resolved into the child's plan).
+    Stack { stack_id: String },
+    /// A leaf parent (children of a `text` node — invalid IR that
+    /// validation rejects; the renderer stays total).
+    Leaf,
+}
+
+// ------------------------------------------------------------------
+// Planner
+// ------------------------------------------------------------------
+
+/// Length-prefix one id component (`len:component`) so that joining
+/// components with `::` is injective even when a component itself contains
+/// the `::` separator — board paths and placement ids are free-form
+/// strings and may contain any characters.
+fn id_component(component: &str) -> String {
+    format!("{}:{}", component.len(), component)
+}
+
+/// Combine an id prefix and a frame-relative node path into one injective
+/// element id: both components are length-prefixed, so no two distinct
+/// (prefix, path) pairs can produce the same id, regardless of separator
+/// characters inside either component.
+pub fn namespaced_element_id(id_prefix: &str, path: &str) -> String {
+    if id_prefix.is_empty() {
+        path.to_string()
+    } else {
+        format!("{}::{}", id_component(id_prefix), id_component(path))
+    }
+}
+
+/// Stable, collision-free element id prefix for one frame placement:
+/// project generation (the project-open boundary) + stable board path +
+/// placement id, each component length-prefixed so separator characters
+/// inside a component can never cause a collision. Placement ids are only
+/// unique within a board and board paths can repeat across projects, so
+/// every emitted frame element id, placeholder id, scrollbar id and
+/// retained scroll handle is namespaced by this prefix; a successful
+/// project open bumps the generation so no inner scroll state can be
+/// inherited by a newly opened project.
+pub fn placement_id_prefix(generation: u64, board_path: &str, placement_id: &str) -> String {
+    format!(
+        "g{generation}::{}::{}",
+        id_component(board_path),
+        id_component(placement_id)
+    )
+}
+
+/// Injective element id of the outer per-board scroll area: project
+/// generation + board path (length-prefixed), so boards with
+/// separator-containing paths and project reopens cannot collide.
+pub fn board_scroll_element_id(generation: u64, board_path: &str) -> String {
+    format!(
+        "board-canvas-scroll::g{generation}::{}",
+        id_component(board_path)
+    )
+}
+
+/// Registry key of one retained inner scroll handle: the namespaced
+/// element id of the scrollable node plus a fixed suffix, combined
+/// injectively like every other emitted id.
+pub fn scroll_registry_key(element_id: &str) -> String {
+    namespaced_element_id(element_id, "scroll")
+}
+
+/// Plan the whole frame: the root node tree of `ctx`, scaled by `scale`.
+///
+/// `id_prefix` namespaces every element id by project generation, board
+/// path and placement id, so placements of the same frame never share
+/// element ids across boards or project opens. Diagnostics are collected
+/// into the caller's [`RenderDiagnostics`]. The root renders once (a root
+/// `repeat` is not expanded).
+pub fn plan_frame(
+    ctx: &EvalContext,
+    scale: f32,
+    id_prefix: &str,
+    diags: &mut RenderDiagnostics,
+) -> NodePlan {
+    let root = ctx.frame().root.clone();
+    let path = join_node_path("", &root.id);
+    plan_node_once(
+        ctx,
+        &root,
+        &EvalScope::new(),
+        &path,
+        &ParentCtx::Viewport,
+        scale,
+        id_prefix,
+        diags,
+    )
+}
+
+/// Plan one child position of a parent: a node with `repeat` expands into
+/// one plan per stable item (typed, escaped repeat paths); without
+/// `repeat` the node renders exactly once. A failed expansion yields an
+/// identified placeholder; a repeat over an empty list yields no plans
+/// (documented repeat semantics).
+#[allow(clippy::too_many_arguments)]
+fn plan_node_multi(
+    ctx: &EvalContext,
+    node: &Node,
+    scope: &EvalScope,
+    path: &str,
+    parent: &ParentCtx,
+    scale: f32,
+    id_prefix: &str,
+    diags: &mut RenderDiagnostics,
+) -> Vec<NodePlan> {
+    if node.repeat.is_some() {
+        match ctx.expand_repeat(node, scope, path, diags) {
+            Some(items) => items
+                .iter()
+                .map(|item| {
+                    let item_path = repeat_item_path(path, item);
+                    plan_node_once(
+                        ctx,
+                        node,
+                        item.scope(),
+                        &item_path,
+                        parent,
+                        scale,
+                        id_prefix,
+                        diags,
+                    )
+                })
+                .collect(),
+            None => vec![NodePlan::Placeholder {
+                element_id: namespaced_element_id(id_prefix, path),
+                label: format!("repeat failed: {}", node.id),
+            }],
+        }
+    } else {
+        // Caller contract: no repeat means render the node once as-is.
+        vec![plan_node_once(
+            ctx, node, scope, path, parent, scale, id_prefix, diags,
+        )]
+    }
+}
+
+/// Plan one node instance (one repeat item, or the node itself).
+#[allow(clippy::too_many_arguments)]
+fn plan_node_once(
+    ctx: &EvalContext,
+    node: &Node,
+    scope: &EvalScope,
+    path: &str,
+    parent: &ParentCtx,
+    scale: f32,
+    id_prefix: &str,
+    diags: &mut RenderDiagnostics,
+) -> NodePlan {
+    let element_id = namespaced_element_id(id_prefix, path);
+    let presentation = ctx.present_node(node, scope, path, diags);
+    match presentation.visibility() {
+        Visibility::Hidden => return NodePlan::Hidden,
+        Visibility::FnPlaceholder { function } => {
+            return NodePlan::Placeholder {
+                element_id: element_id.clone(),
+                label: format!("fn visibility: {function}"),
+            };
+        }
+        Visibility::Visible => {}
+    }
+
+    let style = presentation.style().clone();
+    let mut paint = plan_paint(&style, scale, path, diags);
+    if node.kind == "text" && paint.color.is_none() {
+        // No implicit inheritance (docs/ir-styles.md §2): a text node
+        // that declares no `color` renders in the IR theme's
+        // `color.on-surface` token when it resolves, otherwise the fixed
+        // neutral [`super::presentation::FALLBACK_TEXT_COLOR`] — IR
+        // content colors never follow the system appearance and never
+        // fall through to the GPUI/system Label default.
+        paint.color = Some(ctx.default_text_color());
+    }
+
+    let Ok(node_type) = NodeType::try_from(node.kind.as_str()) else {
+        // A component instance: expansion is Wave 11.
+        diags.push(RenderDiagnostic::new(
+            path,
+            Some(node.kind.clone()),
+            DiagnosticKind::UnsupportedNodeType,
+            format!(
+                "`{}` is a component instance; instance expansion is Wave 11",
+                node.kind
+            ),
+        ));
+        return NodePlan::Placeholder {
+            element_id: element_id.clone(),
+            label: format!("component: {} (Wave 11)", node.kind),
+        };
+    };
+
+    match node_type {
+        NodeType::Page | NodeType::Container => plan_box(
+            ctx,
+            node,
+            scope,
+            path,
+            &element_id,
+            parent,
+            scale,
+            node_type,
+            &style,
+            paint,
+            id_prefix,
+            diags,
+        ),
+        NodeType::Text => plan_text(
+            ctx,
+            node,
+            scope,
+            path,
+            &element_id,
+            parent,
+            scale,
+            &style,
+            paint,
+            id_prefix,
+            diags,
+        ),
+        _ => {
+            diags.push(RenderDiagnostic::new(
+                path,
+                Some(node.kind.clone()),
+                DiagnosticKind::UnsupportedNodeType,
+                format!(
+                    "`{}` has no Wave 9 renderer (interactive primitives, image and overlay are \
+                     Waves 12-13)",
+                    node.kind
+                ),
+            ));
+            NodePlan::Placeholder {
+                element_id: element_id.clone(),
+                label: format!("unsupported: {}", node.kind),
+            }
+        }
+    }
+}
+
+/// Convert the resolved style cascade into a scaled [`PaintPlan`],
+/// recording the identified fallbacks (gradient paint, dotted border).
+fn plan_paint(
+    style: &ResolvedStyle,
+    scale: f32,
+    node_path: &str,
+    diags: &mut RenderDiagnostics,
+) -> PaintPlan {
+    let background = style.background.clone().map(|bg| match bg {
+        Background::Color(_) => bg,
+        Background::Gradient(gradient) => {
+            if gradient_is_paintable(&gradient) {
+                // GPUI's `linear_gradient` constructor has exactly two
+                // stops with positions inside 0..=1: paint the real
+                // gradient, preserving angle and stop positions.
+                Background::Gradient(gradient)
+            } else {
+                // Maintainer decision: declared stop positions are never
+                // clamped. Any unsupported shape (stop count other than
+                // two, or a position outside 0..=1) is identified and
+                // falls back to the first stop color.
+                let reason = if gradient.stops.len() != 2 {
+                    format!(
+                        "GPUI linear gradients support exactly two stops; this gradient has {} \
+                         stops",
+                        gradient.stops.len()
+                    )
+                } else {
+                    "GPUI gradient stop positions must lie inside 0..=1; declared positions are \
+                     never clamped"
+                        .to_string()
+                };
+                diags.push(RenderDiagnostic::new(
+                    node_path,
+                    None,
+                    DiagnosticKind::UnsupportedGradientPaint,
+                    format!("{reason}; painting the first stop color"),
+                ));
+                Background::Color(gradient_fallback_color(&gradient))
+            }
+        }
+    });
+    let border = style.border.as_ref().map(|border| {
+        let (_, dotted_fallback) = border_paint(border.style);
+        if dotted_fallback {
+            diags.push(RenderDiagnostic::new(
+                node_path,
+                None,
+                DiagnosticKind::UnsupportedBorderStyle,
+                "GPUI paints solid and dashed borders only; rendering the dotted border dashed",
+            ));
+        }
+        BorderPaint {
+            color: border.color,
+            width: scaled(border.width, scale),
+            style: border.style,
+        }
+    });
+    let shadow = style.shadow.as_ref().map(|shadow| ShadowPaint {
+        offset: (
+            scaled(shadow.offset_x, scale),
+            scaled(shadow.offset_y, scale),
+        ),
+        blur: scaled(shadow.blur, scale),
+        spread: scaled(shadow.spread, scale),
+        color: shadow.color,
+    });
+    let scrollbar = style.scrollbar.as_ref().map(|scrollbar| ScrollbarPaint {
+        thumb: scrollbar.thumb,
+        track: scrollbar.track,
+        width: scrollbar.width.map(|w| scaled(w, scale)),
+        radius: scrollbar.radius.map(|r| scaled(r, scale)),
+        visibility: scrollbar.visibility,
+    });
+    let typography = style.typography.as_ref().map(|typo| TypographyPaint {
+        font_family: Some(typo.font_family.clone()),
+        font_size: Some(scaled(typo.font_size, scale)),
+        font_weight: Some(typo.font_weight),
+        line_height: Some(scaled(typo.line_height, scale)),
+    });
+    PaintPlan {
+        background,
+        border,
+        border_color: style.border_color,
+        color: style.color,
+        radius: style.radius.map(|r| scaled(r, scale)),
+        opacity: style.opacity,
+        shadow,
+        scrollbar,
+        typography,
+        line_height: style.line_height.map(|lh| scaled(lh, scale)),
+    }
+}
+
+/// Resolve one optional typed prop; `None` when absent, with unresolved
+/// holes/refs recorded by `eval_prop`.
+fn eval_opt_prop<T: serde::de::DeserializeOwned + Clone>(
+    ctx: &EvalContext,
+    prop: &Option<Prop<T>>,
+    scope: &EvalScope,
+    path: &str,
+    diags: &mut RenderDiagnostics,
+) -> Option<T> {
+    prop.as_ref()
+        .and_then(|p| ctx.eval_prop(scope, p, path, diags))
+}
+
+/// Resolve a spacing prop (`padding`/`margin`) to scaled edges.
+fn plan_spacing(
+    ctx: &EvalContext,
+    prop: &Option<Prop<Spacing>>,
+    scope: &EvalScope,
+    path: &str,
+    scale: f32,
+    diags: &mut RenderDiagnostics,
+) -> [f32; 4] {
+    let Some(spacing) = eval_opt_prop(ctx, prop, scope, path, diags) else {
+        return [0.0; 4];
+    };
+    let mut resolve = |token: &Token| -> Option<f32> {
+        ctx.resolve_token_dimension(token.as_str(), path, diags)
+            .map(|v| scaled(v, scale))
+    };
+    match &spacing {
+        Spacing::All(token) => resolve(token).map(|v| [v; 4]).unwrap_or([0.0; 4]),
+        Spacing::Edges(tokens) => {
+            // A token that fails to resolve keeps its diagnostic and a
+            // zero edge; the remaining edges still apply.
+            let values: Vec<f32> = tokens.iter().map(|t| resolve(t).unwrap_or(0.0)).collect();
+            spacing_edges(&values)
+        }
+    }
+}
+
+/// Resolve a token prop (`gap`, `row_gap`, `col_gap`) to a scaled px value.
+fn plan_token_dimension(
+    ctx: &EvalContext,
+    prop: &Option<Prop<Token>>,
+    scope: &EvalScope,
+    path: &str,
+    scale: f32,
+    diags: &mut RenderDiagnostics,
+) -> Option<f32> {
+    let token = eval_opt_prop(ctx, prop, scope, path, diags)?;
+    ctx.resolve_token_dimension(token.as_str(), path, diags)
+        .map(|v| scaled(v, scale))
+}
+
+/// Resolve an own-sizing prop (`width`/`height`) to a [`SizeSpec`]. The
+/// frame root (a viewport child) defaults to fill when no sizing prop is
+/// declared — a page fills its viewport.
+fn plan_size(
+    ctx: &EvalContext,
+    prop: &Option<Prop<Size>>,
+    scope: &EvalScope,
+    path: &str,
+    scale: f32,
+    fill_root: bool,
+    diags: &mut RenderDiagnostics,
+) -> SizeSpec {
+    let Some(size) = eval_opt_prop(ctx, prop, scope, path, diags) else {
+        return if fill_root {
+            SizeSpec::Fill
+        } else {
+            SizeSpec::Hug
+        };
+    };
+    match size {
+        Size::Token(token) => ctx
+            .resolve_token_dimension(token.as_str(), path, diags)
+            .map(|v| SizeSpec::Fixed(scaled(v, scale)))
+            .unwrap_or(SizeSpec::Hug),
+        Size::Sizing(sizing) => match sizing {
+            Sizing::Fixed { value } => SizeSpec::Fixed(scaled(number_f32(value), scale)),
+            Sizing::Fill => SizeSpec::Fill,
+            Sizing::Hug => SizeSpec::Hug,
+        },
+    }
+}
+
+/// Resolve a min/max measure prop to a scaled px value.
+fn plan_measure(
+    ctx: &EvalContext,
+    prop: &Option<Prop<Measure>>,
+    scope: &EvalScope,
+    path: &str,
+    scale: f32,
+    diags: &mut RenderDiagnostics,
+) -> Option<f32> {
+    let measure = eval_opt_prop(ctx, prop, scope, path, diags)?;
+    match measure {
+        Measure::Number(number) => Some(scaled(number_f32(number), scale)),
+        Measure::Token(token) => ctx
+            .resolve_token_dimension(token.as_str(), path, diags)
+            .map(|v| scaled(v, scale)),
+    }
+}
+
+/// `Number` to f32 (ints and finite floats; non-finite floats cannot
+/// arrive from JSON and are treated as zero here — validation rejects them).
+fn number_f32(number: Number) -> f32 {
+    match number {
+        Number::Int(i) => i as f32,
+        Number::Float(f) if f.is_finite() => f as f32,
+        Number::Float(_) => 0.0,
+    }
+}
+
+/// Resolve grid tracks to scaled [`TrackSpec`]s.
+fn plan_tracks(
+    ctx: &EvalContext,
+    prop: &Option<Prop<Vec<GridTrack>>>,
+    scope: &EvalScope,
+    path: &str,
+    scale: f32,
+    diags: &mut RenderDiagnostics,
+) -> Vec<TrackSpec> {
+    let Some(tracks) = eval_opt_prop(ctx, prop, scope, path, diags) else {
+        return Vec::new();
+    };
+    tracks
+        .iter()
+        .map(|track| match track {
+            GridTrack::Fixed { value } => TrackSpec::Fixed(scaled(number_f32(*value), scale)),
+            GridTrack::Fill => TrackSpec::Fill,
+            GridTrack::Adaptive { min } => TrackSpec::AdaptiveMin(scaled(number_f32(*min), scale)),
+        })
+        .collect()
+}
+
+/// A container props struct with every field absent: a box node with no
+/// `props` key parses as the empty-map sentinel and renders with all
+/// documented defaults.
+fn empty_container_props() -> ContainerProps {
+    serde_json::from_str("{}").expect("all container props fields are optional")
+}
+
+/// Plan a `page`/`container` box node.
+#[allow(clippy::too_many_arguments)]
+fn plan_box(
+    ctx: &EvalContext,
+    node: &Node,
+    scope: &EvalScope,
+    path: &str,
+    element_id: &str,
+    parent: &ParentCtx,
+    scale: f32,
+    node_type: NodeType,
+    style: &ResolvedStyle,
+    paint: PaintPlan,
+    id_prefix: &str,
+    diags: &mut RenderDiagnostics,
+) -> NodePlan {
+    // Absent props parse as the empty-map sentinel (`Props::Component({})`,
+    // docs/ir.md §3); a box with no props is all-defaults.
+    let default_container: ContainerProps;
+    let container: &ContainerProps = match &node.props {
+        Props::Primitive(PrimitiveProps::Page(p))
+        | Props::Primitive(PrimitiveProps::Container(p)) => p,
+        Props::Component(map) if map.is_empty() => {
+            default_container = empty_container_props();
+            &default_container
+        }
+        _ => {
+            diags.push(RenderDiagnostic::new(
+                path,
+                Some(node.kind.clone()),
+                DiagnosticKind::UnsupportedNodeType,
+                format!("`{}` carries mismatched props", node.kind),
+            ));
+            return NodePlan::Placeholder {
+                element_id: element_id.to_string(),
+                label: format!("unsupported: {}", node.kind),
+            };
+        }
+    };
+
+    let layout =
+        eval_opt_prop(ctx, &container.layout, scope, path, diags).unwrap_or(Layout::Column);
+    let scroll = eval_opt_prop(ctx, &container.scroll, scope, path, diags).unwrap_or(Scroll::None);
+    let wrap = eval_opt_prop(ctx, &container.wrap, scope, path, diags).unwrap_or(false);
+    // `style.align`/`style.justify` override the box props (the style
+    // cascade is the later paint layer, docs/ir-styles.md §2). On a grid
+    // they are identified below instead of silently ignoring them.
+    let align_prop = style
+        .align
+        .or(eval_opt_prop(ctx, &container.align, scope, path, diags));
+    let justify_prop = style
+        .justify
+        .or(eval_opt_prop(ctx, &container.justify, scope, path, diags));
+    let align = align_prop.unwrap_or(Align::Stretch);
+    let justify = justify_prop.unwrap_or(Justify::Start);
+
+    // `position` is only meaningful inside a stack parent (validation
+    // enforces this); outside one it is identified and ignored.
+    let position = eval_opt_prop(ctx, &container.position, scope, path, diags);
+    let stack = match parent {
+        ParentCtx::Stack { stack_id } => {
+            // Maintainer decision: only the stack node itself (Parent
+            // anchor) and the default center anchor are supported. Any
+            // other anchor — a sibling, an unknown id, a non-sibling
+            // node — is identified and falls back to center; sibling
+            // anchoring is not implemented.
+            if let Some(anchor) = position.as_ref().and_then(|p| p.anchor.as_deref())
+                && anchor != stack_id
+            {
+                diags.push(RenderDiagnostic::new(
+                    path,
+                    Some(anchor.to_string()),
+                    DiagnosticKind::UnsupportedStackAnchor,
+                    "stack `position.anchor` names anything other than the stack node itself; \
+                     sibling anchoring is not implemented — falling back to the default center \
+                     anchor",
+                ));
+            }
+            Some(resolve_stack_placement(position.as_ref(), stack_id, scale))
+        }
+        _ => {
+            if position.is_some() {
+                diags.push(RenderDiagnostic::new(
+                    path,
+                    None,
+                    DiagnosticKind::MisplacedPosition,
+                    "`position` is only valid inside a `layout: \"stack\"` parent; ignoring it",
+                ));
+            }
+            None
+        }
+    };
+
+    let gap = plan_token_dimension(ctx, &container.gap, scope, path, scale, diags);
+    let padding = plan_spacing(ctx, &container.padding, scope, path, scale, diags);
+    let margin = plan_spacing(ctx, &container.margin, scope, path, scale, diags);
+    let columns = plan_tracks(ctx, &container.columns, scope, path, scale, diags);
+    let mut row_gap = plan_token_dimension(ctx, &container.row_gap, scope, path, scale, diags);
+    let mut col_gap = plan_token_dimension(ctx, &container.col_gap, scope, path, scale, diags);
+
+    let mut layout = layout;
+    if layout == Layout::Grid {
+        // The documented `gap` meaning is "between children"
+        // (docs/ir-primitives.md): on a grid it maps to the row and column
+        // spacing, with the specific `row_gap`/`col_gap` props taking
+        // precedence when present.
+        if row_gap.is_none() {
+            row_gap = gap;
+        }
+        if col_gap.is_none() {
+            col_gap = gap;
+        }
+        // `align`/`justify` are flex cross/main-axis props; on a grid the
+        // canvas identifies them (UnsupportedLayoutProp) instead of
+        // silently ignoring them.
+        if align_prop.is_some() || justify_prop.is_some() {
+            diags.push(RenderDiagnostic::new(
+                path,
+                None,
+                DiagnosticKind::UnsupportedLayoutProp,
+                "`align`/`justify` are flex cross/main-axis props; on a `layout: \"grid\"` \
+                 container they are identified rather than silently ignored",
+            ));
+        }
+    }
+    if layout == Layout::Grid && columns.is_empty() {
+        diags.push(RenderDiagnostic::new(
+            path,
+            None,
+            DiagnosticKind::InvalidComposite,
+            "`layout: \"grid\"` requires a non-empty `columns` track list; rendering as a column",
+        ));
+        layout = Layout::Column;
+    }
+
+    let fill_root = matches!(parent, ParentCtx::Viewport);
+    let width = plan_size(ctx, &container.width, scope, path, scale, fill_root, diags);
+    let height = plan_size(ctx, &container.height, scope, path, scale, fill_root, diags);
+    let min_width = plan_measure(ctx, &container.min_width, scope, path, scale, diags);
+    let max_width = plan_measure(ctx, &container.max_width, scope, path, scale, diags);
+    let min_height = plan_measure(ctx, &container.min_height, scope, path, scale, diags);
+    let max_height = plan_measure(ctx, &container.max_height, scope, path, scale, diags);
+
+    let child_parent = match layout {
+        Layout::Row => ParentCtx::Flex {
+            main_horizontal: true,
+        },
+        Layout::Column => ParentCtx::Flex {
+            main_horizontal: false,
+        },
+        Layout::Grid => ParentCtx::Grid,
+        Layout::Stack => ParentCtx::Stack {
+            stack_id: node.id.clone(),
+        },
+    };
+    // Hidden plans render nothing in any layout; filtering them here (not
+    // at emit time) keeps them out of grid row chunking and cell creation,
+    // so a `visible: false` child consumes no grid cell and following
+    // children shift correctly. Placeholders stay: they are real fallback
+    // content.
+    let children: Vec<NodePlan> = node
+        .children
+        .iter()
+        .flat_map(|child| {
+            let child_path = child_path(path, child);
+            plan_node_multi(
+                ctx,
+                child,
+                scope,
+                &child_path,
+                &child_parent,
+                scale,
+                id_prefix,
+                diags,
+            )
+        })
+        .filter(|plan| !matches!(plan, NodePlan::Hidden))
+        .collect();
+
+    NodePlan::Node(NodeRender {
+        node_path: path.to_string(),
+        element_id: element_id.to_string(),
+        kind: match node_type {
+            NodeType::Page => RenderKind::Page,
+            _ => RenderKind::Container,
+        },
+        paint,
+        width,
+        height,
+        min_width,
+        max_width,
+        min_height,
+        max_height,
+        text: None,
+        layout: Some(BoxRender {
+            layout,
+            scroll,
+            gap,
+            padding,
+            margin,
+            align,
+            justify,
+            wrap,
+            columns,
+            row_gap,
+            col_gap,
+        }),
+        stack,
+        children,
+    })
+}
+
+/// Plan a `text` leaf node.
+#[allow(clippy::too_many_arguments)]
+fn plan_text(
+    ctx: &EvalContext,
+    node: &Node,
+    scope: &EvalScope,
+    path: &str,
+    element_id: &str,
+    parent: &ParentCtx,
+    scale: f32,
+    style: &ResolvedStyle,
+    paint: PaintPlan,
+    id_prefix: &str,
+    diags: &mut RenderDiagnostics,
+) -> NodePlan {
+    let Props::Primitive(PrimitiveProps::Text(props)) = &node.props else {
+        diags.push(RenderDiagnostic::new(
+            path,
+            Some(node.kind.clone()),
+            DiagnosticKind::UnsupportedNodeType,
+            format!("`{}` carries no typed text props", node.kind),
+        ));
+        return NodePlan::Placeholder {
+            element_id: element_id.to_string(),
+            label: format!("unsupported: {}", node.kind),
+        };
+    };
+    let content = ctx
+        .eval_prop(scope, &props.content, path, diags)
+        .unwrap_or_else(|| "[unresolved]".to_string());
+
+    // Typography: the `size` prop (`$text.*`) and the `typography`
+    // composite both carry a font size; the style composite wins when both
+    // are set. The `line-height` style key wins over the composite's
+    // `lineHeight`.
+    let size_px = eval_opt_prop(ctx, &props.size, scope, path, diags).and_then(|token| {
+        ctx.resolve_token_dimension(token.as_str(), path, diags)
+            .map(|v| scaled(v, scale))
+    });
+    let typo = paint.typography.clone().unwrap_or_default();
+    let font_size = typo.font_size.or(size_px);
+    let line_height = paint.line_height.or(typo.line_height);
+    let _ = style;
+
+    let fill_root = matches!(parent, ParentCtx::Viewport);
+    let width = plan_size(ctx, &props.width, scope, path, scale, fill_root, diags);
+    let height = plan_size(ctx, &props.height, scope, path, scale, fill_root, diags);
+    let min_width = plan_measure(ctx, &props.min_width, scope, path, scale, diags);
+    let max_width = plan_measure(ctx, &props.max_width, scope, path, scale, diags);
+    let min_height = plan_measure(ctx, &props.min_height, scope, path, scale, diags);
+    let max_height = plan_measure(ctx, &props.max_height, scope, path, scale, diags);
+
+    // A text leaf cannot declare a `position` prop (box props are box-only,
+    // enforced at parse), so inside a stack it takes the default center
+    // anchor.
+    let stack = match parent {
+        ParentCtx::Stack { stack_id } => Some(resolve_stack_placement(None, stack_id, scale)),
+        _ => None,
+    };
+
+    let children = node
+        .children
+        .iter()
+        .flat_map(|child| {
+            let child_path = child_path(path, child);
+            plan_node_multi(
+                ctx,
+                child,
+                scope,
+                &child_path,
+                &ParentCtx::Leaf,
+                scale,
+                id_prefix,
+                diags,
+            )
+        })
+        .collect();
+
+    NodePlan::Node(NodeRender {
+        node_path: path.to_string(),
+        element_id: element_id.to_string(),
+        kind: RenderKind::Text,
+        paint,
+        width,
+        height,
+        min_width,
+        max_width,
+        min_height,
+        max_height,
+        text: Some(TextRender {
+            content,
+            font_size,
+            font_weight: typo.font_weight,
+            line_height,
+            font_family: typo.font_family,
+        }),
+        layout: None,
+        stack,
+        children,
+    })
+}
+
+// ------------------------------------------------------------------
+// Emitter (thin plan -> GPUI mapping; holds no decisions)
+// ------------------------------------------------------------------
+
+/// One retained inner scroll handle plus the metadata the canvas scroll
+/// router (Wave A2) needs for visible owner hit-testing: the node's
+/// overflow axis, the owning board path, and the shared [`OwnerHitState`]
+/// whose hitbox is registered at prepaint (visible region = bounds ∩
+/// ancestor clip masks; paint order via its sequence).
+#[derive(Clone)]
+pub struct FrameScrollEntry {
+    /// The retained `ScrollHandle` tracked by the emitted node.
+    pub handle: ScrollHandle,
+    /// The node's overflow axis (`overflow_mode` of its `scroll` prop).
+    pub mode: OverflowMode,
+    /// Stable board path this entry belongs to.
+    pub board_path: String,
+    /// Shared hitbox state filled at prepaint by the node's
+    /// [`OwnerHitbox`] wrapper and read by the router at event time.
+    pub(crate) owner: std::rc::Rc<std::cell::RefCell<OwnerHitState>>,
+}
+
+/// The view-owned inner scroll registry, passed through the emit
+/// recursion. Wraps the retained-handle map with the board path of the
+/// frame currently being emitted and the shared owner-hitbox sequence
+/// counter, so [`retained_scroll_handle`] can record the owning board and
+/// each [`OwnerHitbox`] wrapper can allocate paint-order sequences.
+pub struct ScrollRegistry<'a> {
+    /// Retained entries keyed by [`scroll_registry_key`].
+    pub entries: &'a mut std::collections::HashMap<String, FrameScrollEntry>,
+    /// Stable board path of the frame placement being emitted.
+    pub board_path: &'a str,
+    /// Shared prepaint sequence counter for owner hitboxes.
+    pub owner_counter: std::rc::Rc<std::cell::Cell<u64>>,
+}
+
+/// Emit a plan node as a GPUI element. `None` for [`NodePlan::Hidden`].
+///
+/// `parent` mirrors the planner's context so `fill` sizing resolves the
+/// same way at emit time. Scroll handles are retained per element id through
+/// the view-owned scroll registry, so inner scroll positions survive
+/// re-renders and tab switches while a successful project open resets them.
+///
+/// Elements carry stable domain-derived ids (`div().id(...)` yields a
+/// [`Stateful`]). The emitted type is `AnyElement`: most nodes are
+/// `Stateful<Div>`, but scrollable nodes are wrapped in an [`OwnerHitbox`]
+/// (Wave A2) that registers the node's visible-region hitbox at prepaint
+/// for the scroll router, so the wrapper — not the `Div` — is what the
+/// caller receives for those nodes.
+pub fn emit_node(
+    plan: &NodePlan,
+    parent: &ParentCtx,
+    scrolls: &mut ScrollRegistry<'_>,
+) -> Option<AnyElement> {
+    match plan {
+        NodePlan::Hidden => None,
+        NodePlan::Placeholder { element_id, label } => Some(
+            div()
+                .id(ElementId::Name(element_id.clone().into()))
+                .flex()
+                .flex_col()
+                .flex_shrink(0.0)
+                .items_center()
+                .justify_center()
+                .gap(px(4.0))
+                .p_2()
+                .border(px(1.0))
+                .border_dashed()
+                .child(Label::new(label.clone()).id(ElementId::Name(
+                    namespaced_element_id(element_id, "label").into(),
+                )))
+                .into_any_element(),
+        ),
+        NodePlan::Node(render) => Some(emit_render(render, parent, scrolls)),
+    }
+}
+
+fn emit_render(
+    render: &NodeRender,
+    parent: &ParentCtx,
+    scrolls: &mut ScrollRegistry<'_>,
+) -> AnyElement {
+    let mut el = div().id(ElementId::Name(render.element_id.clone().into()));
+    el = apply_paint(el, &render.paint);
+    el = apply_sizing(el, render, parent);
+    el = apply_margins(el, render);
+
+    // IR sizing modes are exact (fixed/fill/hug): flex shrinking is
+    // disabled on every emitted node (gpui's default is flex_shrink 1.0)
+    // so overflowing content clips or scrolls instead of collapsing
+    // nested layouts. `emit_box` applies it before wrapping scrollable
+    // nodes in an [`OwnerHitbox`]; the other arms apply it here.
+    match (&render.kind, &render.layout, &render.text) {
+        (RenderKind::Text, _, Some(text)) => {
+            let label = make_label(text, &render.element_id, &render.paint);
+            let mut column = div().flex().flex_col().flex_shrink(0.0);
+            column = column.child(label);
+            // A text node with children (invalid IR, rejected at load)
+            // stays total: the label renders, children render below it.
+            for child in &render.children {
+                if let Some(emitted) = emit_node(child, &ParentCtx::Leaf, scrolls) {
+                    column = column.child(emitted);
+                }
+            }
+            el.child(column).flex_shrink(0.0).into_any_element()
+        }
+        (_, Some(layout), _) => emit_box(el, render, layout, scrolls),
+        _ => {
+            for child in &render.children {
+                if let Some(emitted) = emit_node(child, parent, scrolls) {
+                    el = el.child(emitted);
+                }
+            }
+            el.flex_shrink(0.0).into_any_element()
+        }
+    }
+}
+
+fn apply_paint(mut el: Stateful<Div>, paint: &PaintPlan) -> Stateful<Div> {
+    if let Some(background) = &paint.background {
+        match background {
+            Background::Color(color) => el = el.bg(*color),
+            Background::Gradient(gradient) => {
+                // plan_paint keeps only paintable gradients; stay total
+                // if a hand-built plan reaches emit with an unsupported
+                // shape (diagnosed at plan time, flat fallback here).
+                match gradient_background(gradient) {
+                    Some(background) => el = el.bg(background),
+                    None => el = el.bg(gradient_fallback_color(gradient)),
+                }
+            }
+        }
+    }
+    if let Some(border) = &paint.border {
+        el = el.border(px(border.width)).border_color(border.color);
+        let (style, _) = border_paint(border.style);
+        if style == BorderStyle::Dashed {
+            el = el.border_dashed();
+        }
+    } else if let Some(color) = paint.border_color {
+        el = el.border_color(color);
+    }
+    if let Some(radius) = paint.radius {
+        el = el.rounded(px(radius));
+    }
+    if let Some(opacity) = paint.opacity {
+        el = el.opacity(opacity);
+    }
+    if let Some(shadow) = &paint.shadow {
+        el = el.shadow(vec![BoxShadow {
+            color: Hsla::from(shadow.color),
+            offset: point(px(shadow.offset.0), px(shadow.offset.1)),
+            blur_radius: px(shadow.blur),
+            spread_radius: px(shadow.spread),
+            inset: false,
+        }]);
+    }
+    // No implicit inheritance (docs/ir-styles.md §2): a container's
+    // `color` never recolors descendant text. Each text node uses its own
+    // resolved paint or the GPUI default.
+    el
+}
+
+fn apply_margins(mut el: Stateful<Div>, render: &NodeRender) -> Stateful<Div> {
+    let [top, right, bottom, left] = render.layout.as_ref().map(|l| l.margin).unwrap_or([0.0; 4]);
+    if top != 0.0 {
+        el = el.mt(px(top));
+    }
+    if right != 0.0 {
+        el = el.mr(px(right));
+    }
+    if bottom != 0.0 {
+        el = el.mb(px(bottom));
+    }
+    if left != 0.0 {
+        el = el.ml(px(left));
+    }
+    el
+}
+
+/// Apply own sizing, min/max constraints, and box padding to an element.
+fn apply_sizing(mut el: Stateful<Div>, render: &NodeRender, parent: &ParentCtx) -> Stateful<Div> {
+    el = apply_one_size(el, &render.width, true, parent);
+    el = apply_one_size(el, &render.height, false, parent);
+    if let Some(v) = render.min_width {
+        el = el.min_w(px(v));
+    }
+    if let Some(v) = render.max_width {
+        el = el.max_w(px(v));
+    }
+    if let Some(v) = render.min_height {
+        el = el.min_h(px(v));
+    }
+    if let Some(v) = render.max_height {
+        el = el.max_h(px(v));
+    }
+    if let Some(layout) = &render.layout {
+        let [top, right, bottom, left] = layout.padding;
+        if top != 0.0 {
+            el = el.pt(px(top));
+        }
+        if right != 0.0 {
+            el = el.pr(px(right));
+        }
+        if bottom != 0.0 {
+            el = el.pb(px(bottom));
+        }
+        if left != 0.0 {
+            el = el.pl(px(left));
+        }
+    }
+    el
+}
+
+fn apply_one_size(
+    mut el: Stateful<Div>,
+    spec: &SizeSpec,
+    horizontal: bool,
+    parent: &ParentCtx,
+) -> Stateful<Div> {
+    match spec {
+        SizeSpec::Fixed(v) => {
+            if horizontal {
+                el = el.w(px(*v));
+            } else {
+                el = el.h(px(*v));
+            }
+        }
+        SizeSpec::Hug => {}
+        SizeSpec::Fill => match parent {
+            ParentCtx::Viewport => {
+                if horizontal {
+                    el = el.w_full();
+                } else {
+                    el = el.h_full();
+                }
+            }
+            ParentCtx::Flex { main_horizontal } => {
+                let is_main =
+                    (horizontal && *main_horizontal) || (!horizontal && !*main_horizontal);
+                if is_main {
+                    el = el.flex_1();
+                } else {
+                    el = el.self_stretch();
+                }
+            }
+            ParentCtx::Grid => {
+                // The grid row emission applies the track sizing to the
+                // cell width; a fill height stretches across the row.
+                if !horizontal {
+                    el = el.self_stretch();
+                }
+            }
+            ParentCtx::Stack { .. } => {
+                el = el.size_full();
+            }
+            ParentCtx::Leaf => {}
+        },
+    }
+    el
+}
+
+fn make_label(text: &TextRender, element_id: &str, paint: &PaintPlan) -> Label {
+    let mut label = Label::new(text.content.clone()).id(ElementId::Name(
+        namespaced_element_id(element_id, "text").into(),
+    ));
+    if let Some(color) = paint.color {
+        label = label.text_color(color);
+    }
+    if let Some(size) = text.font_size {
+        label = label.text_size(px(size));
+    }
+    if let Some(weight) = text.font_weight {
+        label = label.font_weight(FontWeight::from(weight));
+    }
+    if let Some(line_height) = text.line_height {
+        label = label.line_height(px(line_height));
+    }
+    if let Some(family) = &text.font_family {
+        label = label.font_family(family.clone());
+    }
+    label
+}
+
+fn emit_box(
+    mut el: Stateful<Div>,
+    render: &NodeRender,
+    layout: &BoxRender,
+    scrolls: &mut ScrollRegistry<'_>,
+) -> AnyElement {
+    let children: Vec<&NodePlan> = render.children.iter().collect();
+    match layout.layout {
+        Layout::Row | Layout::Column => {
+            el = if layout.layout == Layout::Row {
+                el.flex().flex_row()
+            } else {
+                el.flex().flex_col()
+            };
+            if layout.wrap {
+                el = el.flex_wrap();
+            }
+            el = match layout.align {
+                Align::Start => el.items_start(),
+                Align::Center => el.items_center(),
+                Align::End => el.items_end(),
+                Align::Stretch => el.items_stretch(),
+            };
+            el = match layout.justify {
+                Justify::Start => el.justify_start(),
+                Justify::Center => el.justify_center(),
+                Justify::End => el.justify_end(),
+                Justify::Between => el.justify_between(),
+                Justify::Around => el.justify_around(),
+            };
+            if let Some(gap) = layout.gap {
+                el = el.gap(px(gap));
+            }
+            for child in children {
+                let child_parent = if layout.layout == Layout::Row {
+                    ParentCtx::Flex {
+                        main_horizontal: true,
+                    }
+                } else {
+                    ParentCtx::Flex {
+                        main_horizontal: false,
+                    }
+                };
+                if let Some(emitted) = emit_node(child, &child_parent, scrolls) {
+                    el = el.child(emitted);
+                }
+            }
+        }
+        Layout::Grid => {
+            el = el.flex().flex_col();
+            if let Some(row_gap) = layout.row_gap {
+                el = el.gap_y(px(row_gap));
+            }
+            let columns = layout.columns.len().max(1);
+            for (start, count) in grid_row_chunks(children.len(), columns) {
+                let mut row = div().flex().flex_row().flex_shrink(0.0);
+                if let Some(col_gap) = layout.col_gap {
+                    row = row.gap_x(px(col_gap));
+                }
+                for (offset, child) in children[start..start + count].iter().enumerate() {
+                    let track = layout
+                        .columns
+                        .get(offset)
+                        .copied()
+                        .unwrap_or(TrackSpec::Fill);
+                    let mut cell = div().flex().flex_col();
+                    cell = match track {
+                        TrackSpec::Fixed(v) => cell.w(px(v)),
+                        TrackSpec::Fill => cell.flex_1(),
+                        TrackSpec::AdaptiveMin(min) => cell.min_w(px(min)).flex_1(),
+                    };
+                    // Track sizing is exact: never let the row shrink cells.
+                    cell = cell.flex_shrink(0.0);
+                    if let Some(emitted) = emit_node(child, &ParentCtx::Grid, scrolls) {
+                        cell = cell.child(emitted);
+                    }
+                    row = row.child(cell);
+                }
+                el = el.child(row);
+            }
+        }
+        Layout::Stack => {
+            el = el.relative();
+            // Single phase: every child is emitted and wrapped per its
+            // resolved placement (center by default, or the parent's
+            // top-left corner when the anchor names the stack itself).
+            // Sibling anchoring is not implemented (maintainer decision);
+            // plan time diagnoses any other anchor and falls back to
+            // center. The stack id is empty here — the placement is
+            // already resolved in the child's plan.
+            let stack_ctx = ParentCtx::Stack {
+                stack_id: String::new(),
+            };
+            for child in children {
+                let child_parent = if matches!(child, NodePlan::Node(_)) {
+                    &stack_ctx
+                } else {
+                    &ParentCtx::Leaf
+                };
+                let Some(element) = emit_node(child, child_parent, scrolls) else {
+                    continue;
+                };
+                let NodePlan::Node(render) = child else {
+                    // Placeholders render in flow (existing behavior).
+                    el = el.child(element);
+                    continue;
+                };
+                let placement = render
+                    .stack
+                    .clone()
+                    .unwrap_or(StackPlacement::Center { offset: (0.0, 0.0) });
+                el = el.child(wrap_stack_child(render, element, &placement));
+            }
+        }
+    }
+
+    // Scroll behavior: overflow + clipping + the resolved scrollbar
+    // presentation. Wave A2 routes wheel/trackpad gestures to a single
+    // owner by visible hit-testing; scrollable nodes are wrapped in an
+    // [`OwnerHitbox`] that registers the node's visible-region hitbox at
+    // prepaint, and the retained handle registered here is the router's
+    // scroll target.
+    let scroll_mode = overflow_mode(layout.scroll);
+    // IR sizing is exact: disable flex shrinking on the node div before
+    // any wrapper is applied (emit_render relies on this for layout arms).
+    el = el.flex_shrink(0.0);
+    if scroll_mode == OverflowMode::ClipBoth {
+        return el.overflow_hidden().into_any_element();
+    }
+    let (handle, owner) = retained_scroll_handle(scrolls, &render.element_id, scroll_mode);
+    el = match scroll_mode {
+        OverflowMode::ScrollY => el.overflow_y_scroll().overflow_x_hidden(),
+        OverflowMode::ScrollX => el.overflow_x_scroll().overflow_y_hidden(),
+        OverflowMode::ScrollBoth => el.overflow_scroll(),
+        OverflowMode::ClipBoth => unreachable!(),
+    };
+    el = el.track_scroll(&handle);
+    if let Some(scrollbar) =
+        make_scrollbar(&render.paint, &render.element_id, &handle, layout.scroll)
+    {
+        el = el.child(scrollbar);
+    }
+    // Wave A2: wrap the scrollable node so the router can hit-test its
+    // visible region (bounds ∩ ancestor clip masks, paint order). The
+    // wrapper shares the registry entry's hitbox state, so each prepaint
+    // refreshes exactly the hitbox the entry reads at event time.
+    OwnerHitbox::new(el, owner, scrolls.owner_counter.clone()).into_any_element()
+}
+
+/// Wrap a stack child element in its absolutely-positioned wrapper:
+/// center anchor (optionally shifted by an exact offset through relative
+/// positioning — margins would shift by half) or the parent's top-left
+/// corner anchor. The wrapper id is stable, namespaced like every other
+/// emitted element, and combined injectively with the node's element id.
+fn wrap_stack_child(
+    render: &NodeRender,
+    element: AnyElement,
+    placement: &StackPlacement,
+) -> Stateful<Div> {
+    let wrapper_id =
+        || ElementId::Name(namespaced_element_id(&render.element_id, "stack-wrap").into());
+    match placement {
+        StackPlacement::Parent { offset } => div()
+            .absolute()
+            .left(px(offset.0))
+            .top(px(offset.1))
+            .child(element)
+            .id(wrapper_id()),
+        StackPlacement::Center { offset } => {
+            let mut wrapper = div()
+                .absolute()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center();
+            if *offset != (0.0, 0.0) {
+                wrapper = wrapper.child(
+                    div()
+                        .relative()
+                        .flex_shrink(0.0)
+                        .left(px(offset.0))
+                        .top(px(offset.1))
+                        .child(element),
+                );
+            } else {
+                wrapper = wrapper.child(element);
+            }
+            wrapper.id(wrapper_id())
+        }
+    }
+}
+
+/// Retain one scroll handle per scrollable element id in the view-owned
+/// registry. The registry lives in `CanvasView`, so inner scroll positions
+/// survive re-renders and tab switches, and a successful project open
+/// clears it (the project-generation boundary) instead of leaking state
+/// into a newly opened project with colliding ids. Each entry also records
+/// the node's overflow axis, the owning board path and the shared
+/// [`OwnerHitState`] used by the Wave A2 router's visible hit-testing.
+///
+/// Returns the handle and the entry's shared hitbox state. The state Rc is
+/// created once per element id and REUSED across renders: the entry and the
+/// node's [`OwnerHitbox`] wrapper must share it, so the wrapper's prepaint
+/// always refreshes the hitbox the registry entry reads at event time.
+fn retained_scroll_handle(
+    scrolls: &mut ScrollRegistry<'_>,
+    element_id: &str,
+    mode: OverflowMode,
+) -> (ScrollHandle, std::rc::Rc<std::cell::RefCell<OwnerHitState>>) {
+    let board_path = scrolls.board_path.to_string();
+    let entry = scrolls
+        .entries
+        .entry(scroll_registry_key(element_id))
+        .or_insert_with(|| FrameScrollEntry {
+            handle: ScrollHandle::new(),
+            mode,
+            board_path,
+            owner: std::rc::Rc::new(std::cell::RefCell::new(OwnerHitState::default())),
+        });
+    (entry.handle.clone(), entry.owner.clone())
+}
+
+/// Build the gpui-base scrollbar overlay from the resolved scrollbar
+/// composite. `None` when the container does not scroll. A container with
+/// no resolved scrollbar composite gets a default hover-mode scrollbar so
+/// it stays draggable; wheel routing over it is owned by the scroll
+/// router (Wave A2).
+fn make_scrollbar(
+    paint: &PaintPlan,
+    element_id: &str,
+    handle: &ScrollHandle,
+    scroll: Scroll,
+) -> Option<Scrollbar> {
+    if matches!(scroll, Scroll::None) {
+        return None;
+    }
+    let axis = match scroll {
+        Scroll::Vertical => ScrollbarAxis::Vertical,
+        Scroll::Horizontal => ScrollbarAxis::Horizontal,
+        _ => ScrollbarAxis::Both,
+    };
+    let mut bar = match axis {
+        ScrollbarAxis::Vertical => Scrollbar::vertical(handle),
+        ScrollbarAxis::Horizontal => Scrollbar::horizontal(handle),
+        ScrollbarAxis::Both => Scrollbar::new(handle),
+    };
+    bar = bar.id(ElementId::Name(
+        namespaced_element_id(element_id, "scrollbar").into(),
+    ));
+    match &paint.scrollbar {
+        Some(scrollbar) => {
+            let mode = scrollbar_mode(scrollbar.visibility)?;
+            bar = bar.mode(mode);
+            bar = bar.styles(|styles| {
+                let mut styles = styles;
+                if let Some(thumb) = scrollbar.thumb {
+                    styles = styles.thumb(|t| t.bg(thumb));
+                }
+                if let Some(track) = scrollbar.track {
+                    styles = styles.track(|t| t.bg(Hsla::from(track)));
+                }
+                if let Some(width) = scrollbar.width {
+                    styles = styles
+                        .thumb(|t| t.width(px(width)))
+                        .track(|t| t.width(px(width)));
+                }
+                if let Some(radius) = scrollbar.radius {
+                    styles = styles.thumb(|t| t.radius(px(radius)));
+                }
+                styles
+            });
+        }
+        None => {
+            bar = bar.mode(ScrollbarMode::Hover);
+        }
+    }
+    Some(bar)
+}
+
+// ------------------------------------------------------------------
+// Tests
+// ------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::super::eval::support::*;
+    use super::super::presentation::{FALLBACK_TEXT_COLOR, GradientStop};
+    use super::*;
+    use crate::IrValue;
+    use crate::values::Position;
+    use gpui_kit::{rgb, rgba};
+
+    // -- pure geometry helpers -------------------------------------------
+
+    #[test]
+    fn spacing_edges_follow_css_shorthand() {
+        assert_eq!(spacing_edges(&[4.0]), [4.0; 4]);
+        assert_eq!(spacing_edges(&[4.0, 8.0]), [4.0, 8.0, 4.0, 8.0]);
+        assert_eq!(spacing_edges(&[1.0, 2.0, 3.0]), [1.0, 2.0, 3.0, 2.0]);
+        assert_eq!(spacing_edges(&[1.0, 2.0, 3.0, 4.0]), [1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(spacing_edges(&[]), [0.0; 4]);
+        assert_eq!(spacing_edges(&[1.0, 2.0, 3.0, 4.0, 5.0]), [0.0; 4]);
+    }
+
+    #[test]
+    fn scaled_multiplies_ir_px_by_the_zoom() {
+        assert_eq!(scaled(16.0, 1.0), 16.0);
+        assert_eq!(scaled(16.0, 2.0), 32.0);
+        assert_eq!(scaled(16.0, 0.25), 4.0);
+        assert_eq!(scaled(16.0, 4.0), 64.0);
+    }
+
+    #[test]
+    fn overflow_mode_maps_every_scroll_variant() {
+        assert_eq!(overflow_mode(Scroll::None), OverflowMode::ClipBoth);
+        assert_eq!(overflow_mode(Scroll::Vertical), OverflowMode::ScrollY);
+        assert_eq!(overflow_mode(Scroll::Horizontal), OverflowMode::ScrollX);
+        assert_eq!(overflow_mode(Scroll::Both), OverflowMode::ScrollBoth);
+    }
+
+    #[test]
+    fn scrollbar_visibility_maps_to_show_modes() {
+        // docs/ir-styles.md: `auto` appears while scrolling / on hover;
+        // gpui-base `Hover` shows on hover OR recent scrolling.
+        assert_eq!(
+            scrollbar_mode(ScrollbarVisibility::Auto),
+            Some(ScrollbarMode::Hover)
+        );
+        assert_eq!(
+            scrollbar_mode(ScrollbarVisibility::Always),
+            Some(ScrollbarMode::Always)
+        );
+        assert_eq!(scrollbar_mode(ScrollbarVisibility::None), None);
+    }
+
+    #[test]
+    fn border_paint_maps_solid_dashed_and_dotted_fallback() {
+        assert_eq!(
+            border_paint(BorderLineStyle::Solid),
+            (BorderStyle::Solid, false)
+        );
+        assert_eq!(
+            border_paint(BorderLineStyle::Dashed),
+            (BorderStyle::Dashed, false)
+        );
+        // GPUI has no dotted border: dashed fallback, flagged.
+        assert_eq!(
+            border_paint(BorderLineStyle::Dotted),
+            (BorderStyle::Dashed, true)
+        );
+    }
+
+    #[test]
+    fn gradient_fallback_uses_the_first_stop_color() {
+        let gradient = ResolvedGradient {
+            angle: 90.0,
+            stops: vec![
+                GradientStop {
+                    color: rgb(0x112233),
+                    position: 0.0,
+                },
+                GradientStop {
+                    color: rgb(0xffffff),
+                    position: 1.0,
+                },
+            ],
+        };
+        assert_eq!(gradient_fallback_color(&gradient), rgb(0x112233));
+        let empty = ResolvedGradient {
+            angle: 0.0,
+            stops: vec![],
+        };
+        assert_eq!(gradient_fallback_color(&empty), rgb(0x000000));
+    }
+
+    #[test]
+    fn grid_row_chunks_split_children_into_rows() {
+        assert_eq!(grid_row_chunks(5, 2), vec![(0, 2), (2, 2), (4, 1)]);
+        assert_eq!(grid_row_chunks(4, 4), vec![(0, 4)]);
+        assert_eq!(grid_row_chunks(0, 3), vec![]);
+        assert_eq!(grid_row_chunks(3, 0), vec![]);
+        assert_eq!(grid_row_chunks(7, 3), vec![(0, 3), (3, 3), (6, 1)]);
+    }
+
+    // -- stack placement ---------------------------------------------------
+
+    fn stack_position(anchor: Option<&str>, offset: Option<(i64, i64)>) -> StackPosition {
+        StackPosition {
+            anchor: anchor.map(str::to_string),
+            offset: offset.map(|(x, y)| Position { x, y }),
+        }
+    }
+
+    #[test]
+    fn stack_default_anchor_centers_with_scaled_offset() {
+        let placement = resolve_stack_placement(None, "stack", 2.0);
+        assert_eq!(placement, StackPlacement::Center { offset: (0.0, 0.0) });
+
+        let position = stack_position(None, Some((4, 8)));
+        let placement = resolve_stack_placement(Some(&position), "stack", 2.0);
+        assert_eq!(
+            placement,
+            StackPlacement::Center {
+                offset: (8.0, 16.0)
+            }
+        );
+    }
+
+    #[test]
+    fn stack_anchor_naming_the_stack_itself_positions_from_its_corner() {
+        let position = stack_position(Some("stack"), Some((10, 20)));
+        let placement = resolve_stack_placement(Some(&position), "stack", 0.5);
+        assert_eq!(
+            placement,
+            StackPlacement::Parent {
+                offset: (5.0, 10.0)
+            }
+        );
+    }
+
+    #[test]
+    fn stack_anchor_naming_anything_but_the_stack_falls_back_to_center() {
+        // Maintainer decision: sibling anchoring is not implemented. The
+        // pure resolver maps every anchor other than the stack node itself
+        // (sibling, unknown id, non-sibling node) to the default center
+        // anchor; `plan_box` records the UnsupportedStackAnchor diagnostic.
+        let position = stack_position(Some("sibling"), Some((2, 2)));
+        let placement = resolve_stack_placement(Some(&position), "stack", 1.0);
+        assert_eq!(placement, StackPlacement::Center { offset: (2.0, 2.0) });
+        let position = stack_position(Some("unknown"), None);
+        assert_eq!(
+            resolve_stack_placement(Some(&position), "stack", 1.0),
+            StackPlacement::Center { offset: (0.0, 0.0) }
+        );
+    }
+
+    // -- planning against the real fixtures --------------------------------
+
+    fn hello_ctx<'a>(
+        workspace: &'a crate::Workspace,
+        themes: &'a crate::ThemeSet,
+    ) -> EvalContext<'a> {
+        let frame = frame_of(workspace, "hello.frame.json");
+        EvalContext::new(workspace, themes, "hello.frame.json", frame, None)
+    }
+
+    #[test]
+    fn hello_frame_plans_real_structural_content() {
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let ctx = hello_ctx(&workspace, &themes);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "hello-mobile", &mut diags);
+
+        let NodePlan::Node(root) = &plan else {
+            panic!("expected the root page to plan, got {plan:?}");
+        };
+        assert_eq!(root.kind, RenderKind::Page);
+        assert_eq!(root.node_path, "root");
+        // Length-prefixed injective encoding: "12:hello-mobile::4:root".
+        assert_eq!(root.element_id, "12:hello-mobile::4:root");
+        // The root page fills the placement viewport by default.
+        assert_eq!(root.width, SizeSpec::Fill);
+        assert_eq!(root.height, SizeSpec::Fill);
+        let layout = root.layout.as_ref().expect("root is a box");
+        assert_eq!(layout.layout, Layout::Column);
+        // Resolved paint: the root's `$color.surface` background.
+        assert_eq!(
+            root.paint.background,
+            Some(Background::Color(rgb(0xffffff)))
+        );
+        // Three children: content, divider, tabbar.
+        assert_eq!(root.children.len(), 3);
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+    }
+
+    #[test]
+    fn hello_text_node_plans_real_content_and_resolved_paint() {
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let ctx = hello_ctx(&workspace, &themes);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "p", &mut diags);
+        let NodePlan::Node(root) = &plan else {
+            panic!();
+        };
+        // Find the hello-text node: root/content/hello-text.
+        let NodePlan::Node(content) = &root.children[0] else {
+            panic!();
+        };
+        let NodePlan::Node(text) = &content.children[0] else {
+            panic!();
+        };
+        assert_eq!(text.kind, RenderKind::Text);
+        assert_eq!(text.node_path, "root/content/hello-text");
+        let text_render = text.text.as_ref().expect("text render");
+        assert_eq!(text_render.content, "Hello, world!");
+        // `$text.xl` = 28px in the brand theme.
+        assert_eq!(text_render.font_size, Some(28.0));
+        // style.color = $color.on-surface = #1a1a1a.
+        assert_eq!(text.paint.color, Some(rgb(0x1a1a1a)));
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+    }
+
+    #[test]
+    fn zoom_scales_layout_metrics_but_not_colors() {
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let ctx = hello_ctx(&workspace, &themes);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 2.0, "p", &mut diags);
+        let NodePlan::Node(root) = &plan else {
+            panic!();
+        };
+        // The tabbar has `padding: $space.2` = 8px -> 16px at 200%.
+        let NodePlan::Node(tabbar) = &root.children[2] else {
+            panic!();
+        };
+        let layout = tabbar.layout.as_ref().expect("tabbar is a box");
+        assert_eq!(layout.padding, [16.0, 16.0, 16.0, 16.0]);
+        assert_eq!(layout.layout, Layout::Row);
+        // The tabbar height is fixed 56 -> 112 at 200%.
+        assert_eq!(tabbar.height, SizeSpec::Fixed(112.0));
+        // Colors are not geometry: unchanged by zoom.
+        assert_eq!(
+            tabbar.paint.background,
+            Some(Background::Color(rgb(0xfafafa)))
+        );
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+    }
+
+    #[test]
+    fn list_frame_repeat_expands_with_stable_typed_paths() {
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let frame = frame_of(&workspace, "list.frame.json");
+        let ctx = EvalContext::new(&workspace, &themes, "list.frame.json", frame, None);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "list-mobile", &mut diags);
+        let NodePlan::Node(root) = &plan else {
+            panic!();
+        };
+        // root/list is the scroll container; its repeated `item` child
+        // expands into 8 instances with typed domain-key paths.
+        let NodePlan::Node(list) = &root.children[0] else {
+            panic!();
+        };
+        let list_layout = list.layout.as_ref().expect("list is a box");
+        assert_eq!(list_layout.scroll, Scroll::Vertical);
+        assert_eq!(list.children.len(), 8);
+        let paths: Vec<&str> = list
+            .children
+            .iter()
+            .map(|c| match c {
+                NodePlan::Node(n) => n.node_path.as_str(),
+                other => panic!("expected item node, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(paths[0], "root/list/item[int:1]");
+        assert_eq!(paths[7], "root/list/item[int:8]");
+        // Each item renders its label text from the repeat alias.
+        let NodePlan::Node(item) = &list.children[0] else {
+            panic!();
+        };
+        let NodePlan::Node(body) = &item.children[0] else {
+            panic!();
+        };
+        let NodePlan::Node(label) = &body.children[0] else {
+            panic!();
+        };
+        let text = label.text.as_ref().expect("label text");
+        assert_eq!(text.content, "First item");
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+    }
+
+    #[test]
+    fn unsupported_node_types_plan_identified_placeholders() {
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let mut frame = constructed_frame();
+        let mut root = frame.root.clone();
+        root.children = vec![parse_node(
+            r#"{ "id": "save", "type": "button",
+                 "props": { "button": { "label": "Save" } } }"#,
+        )];
+        frame.root = root;
+        let ctx = EvalContext::new(&workspace, &themes, "constructed.frame.json", &frame, None);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "p", &mut diags);
+        let NodePlan::Node(root) = &plan else {
+            panic!();
+        };
+        let NodePlan::Placeholder { label, .. } = &root.children[0] else {
+            panic!("expected a placeholder, got {:?}", root.children[0]);
+        };
+        assert_eq!(label, "unsupported: button");
+        assert_eq!(diags.items()[0].kind(), DiagnosticKind::UnsupportedNodeType);
+    }
+
+    #[test]
+    fn component_instances_plan_wave11_placeholders() {
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let mut frame = constructed_frame();
+        let mut root = frame.root.clone();
+        root.children = vec![parse_node(
+            r#"{ "id": "custom", "type": "my_button", "props": { "label": "Hi" } }"#,
+        )];
+        frame.root = root;
+        let ctx = EvalContext::new(&workspace, &themes, "constructed.frame.json", &frame, None);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "p", &mut diags);
+        let NodePlan::Node(root) = &plan else {
+            panic!();
+        };
+        let NodePlan::Placeholder { label, .. } = &root.children[0] else {
+            panic!();
+        };
+        assert_eq!(label, "component: my_button (Wave 11)");
+        assert_eq!(diags.items()[0].kind(), DiagnosticKind::UnsupportedNodeType);
+    }
+
+    #[test]
+    fn fn_visibility_plans_an_identified_placeholder() {
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let mut frame = constructed_frame();
+        let mut root = frame.root.clone();
+        root.children = vec![parse_node(
+            r#"{ "id": "dyn", "type": "container", "visible": "fn:has_error" }"#,
+        )];
+        frame.root = root;
+        let ctx = EvalContext::new(&workspace, &themes, "constructed.frame.json", &frame, None);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "p", &mut diags);
+        let NodePlan::Node(root) = &plan else {
+            panic!();
+        };
+        let NodePlan::Placeholder { label, .. } = &root.children[0] else {
+            panic!();
+        };
+        assert_eq!(label, "fn visibility: has_error");
+        assert_eq!(
+            diags.of_kind(DiagnosticKind::FnVisibilityPlaceholder).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn strict_false_visibility_plans_hidden() {
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let mut frame = constructed_frame();
+        frame.state.insert(
+            "ui.closed".to_string(),
+            crate::StateVar {
+                kind: "bool".into(),
+                default: IrValue::Bool(false),
+            },
+        );
+        let mut root = frame.root.clone();
+        root.children = vec![
+            parse_node(r#"{ "id": "shown", "type": "container" }"#),
+            parse_node(r#"{ "id": "hidden", "type": "container", "visible": "@ui.closed" }"#),
+        ];
+        frame.root = root;
+        let ctx = EvalContext::new(&workspace, &themes, "constructed.frame.json", &frame, None);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "p", &mut diags);
+        let NodePlan::Node(root) = &plan else {
+            panic!();
+        };
+        // Hidden plans are filtered at plan time: the hidden child
+        // consumes no position in any layout (grid row chunking included).
+        assert_eq!(root.children.len(), 1);
+        assert!(matches!(root.children[0], NodePlan::Node(_)));
+    }
+
+    #[test]
+    fn failed_repeat_expansion_plans_a_placeholder_not_nothing() {
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let mut frame = constructed_frame();
+        frame.data = Some(crate::FrameData {
+            source: "mock".into(),
+            fixtures: None,
+            schema: None,
+            value: None,
+            endpoint: None,
+        });
+        let mut root = frame.root.clone();
+        root.children = vec![parse_node(
+            r#"{ "id": "items", "type": "container",
+                 "repeat": { "over": "@data", "as": "row", "key": "id" } }"#,
+        )];
+        frame.root = root;
+        let ctx = EvalContext::new(&workspace, &themes, "constructed.frame.json", &frame, None);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "p", &mut diags);
+        let NodePlan::Node(root) = &plan else {
+            panic!();
+        };
+        // The repeat source cannot be read (mock data): an identified
+        // placeholder, never a silent empty render and never a panic.
+        let NodePlan::Placeholder { label, .. } = &root.children[0] else {
+            panic!("expected placeholder, got {:?}", root.children[0]);
+        };
+        assert!(label.starts_with("repeat failed"));
+        assert!(diags.of_kind(DiagnosticKind::UnsupportedDataSource).len() >= 1);
+    }
+
+    #[test]
+    fn node_without_repeat_renders_exactly_once() {
+        // Caller contract: `node.repeat.is_none()` means render once; the
+        // empty expansion of `expand_repeat` must not render nothing.
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let frame = constructed_frame();
+        let ctx = constructed_ctx(&workspace, &themes, &frame);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "p", &mut diags);
+        let NodePlan::Node(root) = &plan else {
+            panic!();
+        };
+        assert_eq!(root.children.len(), 0);
+        assert!(diags.is_empty());
+    }
+
+    #[test]
+    fn gradient_background_plans_first_stop_fallback_with_diagnostic() {
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let frame = constructed_frame();
+        let ctx = constructed_ctx(&workspace, &themes, &frame);
+        // Two stops: GPUI's `linear_gradient` constructor has exactly two
+        // stops, so the real gradient is kept and nothing is diagnosed.
+        let node: Node = parse_node(
+            r##"{ "id": "n", "type": "container",
+                 "style": { "background": { "type": "linear", "angle": 90,
+                             "stops": [ { "color": "#112233", "position": 0 },
+                                        { "color": "#ffffff", "position": 1 } ] } } }"##,
+        );
+        let mut diags = RenderDiagnostics::new();
+        let scope = EvalScope::new();
+        let style = ctx.resolve_style(&node, &scope, "root/n", &mut diags);
+        let paint = plan_paint(&style, 1.0, "root/n", &mut diags);
+        let Some(Background::Gradient(gradient)) = &paint.background else {
+            panic!(
+                "expected the two-stop gradient to be kept, got {:?}",
+                paint.background
+            );
+        };
+        assert_eq!(gradient.angle, 90.0);
+        assert_eq!(gradient.stops.len(), 2);
+        assert!(
+            diags
+                .of_kind(DiagnosticKind::UnsupportedGradientPaint)
+                .is_empty()
+        );
+
+        // Three stops: GPUI cannot represent them; the first stop color
+        // paints with an identified diagnostic stating the exact boundary.
+        let node: Node = parse_node(
+            r##"{ "id": "n", "type": "container",
+                 "style": { "background": { "type": "linear", "angle": 90,
+                             "stops": [ { "color": "#112233", "position": 0 },
+                                        { "color": "#445566", "position": 0.5 },
+                                        { "color": "#ffffff", "position": 1 } ] } } }"##,
+        );
+        let mut diags = RenderDiagnostics::new();
+        let style = ctx.resolve_style(&node, &scope, "root/n", &mut diags);
+        let paint = plan_paint(&style, 1.0, "root/n", &mut diags);
+        assert_eq!(paint.background, Some(Background::Color(rgb(0x112233))));
+        assert_eq!(
+            diags
+                .of_kind(DiagnosticKind::UnsupportedGradientPaint)
+                .len(),
+            1
+        );
+
+        // Out-of-range stop positions (maintainer decision: never
+        // silently clamped): a negative position and a position above 1
+        // each produce the identified diagnostic and the first-stop
+        // fallback, with the declared values untouched.
+        for stops in [
+            r##"[ { "color": "#112233", "position": -0.5 },
+                { "color": "#ffffff", "position": 1 } ]"##,
+            r##"[ { "color": "#112233", "position": 0 },
+                { "color": "#ffffff", "position": 1.5 } ]"##,
+        ] {
+            let template = r##"{ "id": "n", "type": "container",
+                 "style": { "background": { "type": "linear", "angle": 90,
+                             "stops": STOPS } } }"##;
+            let node: Node = parse_node(&template.replace("STOPS", stops));
+            let mut diags = RenderDiagnostics::new();
+            let style = ctx.resolve_style(&node, &scope, "root/n", &mut diags);
+            let paint = plan_paint(&style, 1.0, "root/n", &mut diags);
+            assert_eq!(paint.background, Some(Background::Color(rgb(0x112233))));
+            let findings = diags.of_kind(DiagnosticKind::UnsupportedGradientPaint);
+            assert_eq!(findings.len(), 1);
+            assert!(
+                findings[0].message().contains("0..=1"),
+                "the diagnostic must state the out-of-range boundary: {}",
+                findings[0].message()
+            );
+        }
+    }
+
+    #[test]
+    fn gradient_background_preserves_angle_and_valid_positions() {
+        let gradient = ResolvedGradient {
+            angle: 450.0, // normalized into 0..=360
+            stops: vec![
+                GradientStop {
+                    color: rgb(0x112233),
+                    position: 0.25,
+                },
+                GradientStop {
+                    color: rgb(0xffffff),
+                    position: 0.75,
+                },
+            ],
+        };
+        // Background is PartialEq: compare against the independently
+        // constructed GPUI gradient (angle normalized 450 -> 90, stop
+        // positions preserved exactly).
+        assert_eq!(
+            gradient_background(&gradient),
+            Some(gpui_kit::linear_gradient(
+                90.0,
+                gpui_kit::linear_color_stop(rgb(0x112233), 0.25),
+                gpui_kit::linear_color_stop(rgb(0xffffff), 0.75),
+            ))
+        );
+    }
+
+    #[test]
+    fn gradient_background_never_clamps_out_of_range_positions() {
+        // Maintainer decision: declared positions outside 0..=1 are not
+        // silently clamped — the shape is unsupported (`None`) and the
+        // plan layer diagnoses the first-stop fallback instead.
+        for position in [-0.5, 1.5] {
+            let gradient = ResolvedGradient {
+                angle: 90.0,
+                stops: vec![
+                    GradientStop {
+                        color: rgb(0x112233),
+                        position,
+                    },
+                    GradientStop {
+                        color: rgb(0xffffff),
+                        position: 0.5,
+                    },
+                ],
+            };
+            assert_eq!(gradient_background(&gradient), None);
+        }
+        // A stop count other than two is unsupported as well.
+        let gradient = ResolvedGradient {
+            angle: 90.0,
+            stops: vec![GradientStop {
+                color: rgb(0x112233),
+                position: 0.0,
+            }],
+        };
+        assert_eq!(gradient_background(&gradient), None);
+    }
+
+    #[test]
+    fn dotted_border_plans_dashed_fallback_with_diagnostic() {
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let frame = constructed_frame();
+        let ctx = constructed_ctx(&workspace, &themes, &frame);
+        let node: Node = parse_node(
+            r##"{ "id": "n", "type": "container",
+                 "style": { "border": { "color": "#e4e4e7", "width": "2px", "style": "dotted" } } }"##,
+        );
+        let mut diags = RenderDiagnostics::new();
+        let scope = EvalScope::new();
+        let style = ctx.resolve_style(&node, &scope, "root/n", &mut diags);
+        let paint = plan_paint(&style, 2.0, "root/n", &mut diags);
+        let border = paint.border.expect("border planned");
+        assert_eq!(border.style, BorderLineStyle::Dotted);
+        assert_eq!(border.width, 4.0); // 2px at 200%
+        assert_eq!(
+            diags.of_kind(DiagnosticKind::UnsupportedBorderStyle).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn shadow_radius_opacity_and_scrollbar_composites_are_scaled() {
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let frame = constructed_frame();
+        let ctx = constructed_ctx(&workspace, &themes, &frame);
+        let node: Node = parse_node(
+            r##"{ "id": "n", "type": "container",
+                 "style": {
+                     "radius": "8px",
+                     "opacity": 0.5,
+                     "shadow": { "offsetX": "0px", "offsetY": "8px", "blur": "24px",
+                                 "spread": "0px", "color": "#00000033" },
+                     "scrollbar": { "thumb": "#888888", "track": "#eeeeee",
+                                    "width": 8, "radius": 4, "visibility": "always" }
+                 } }"##,
+        );
+        let mut diags = RenderDiagnostics::new();
+        let scope = EvalScope::new();
+        let style = ctx.resolve_style(&node, &scope, "root/n", &mut diags);
+        let paint = plan_paint(&style, 2.0, "root/n", &mut diags);
+        assert_eq!(paint.radius, Some(16.0));
+        assert_eq!(paint.opacity, Some(0.5));
+        let shadow = paint.shadow.expect("shadow planned");
+        assert_eq!(shadow.offset, (0.0, 16.0));
+        assert_eq!(shadow.blur, 48.0);
+        assert_eq!(shadow.color, rgba(0x00000033));
+        let scrollbar = paint.scrollbar.expect("scrollbar planned");
+        assert_eq!(scrollbar.thumb, Some(rgb(0x888888)));
+        assert_eq!(scrollbar.track, Some(rgb(0xeeeeee)));
+        assert_eq!(scrollbar.width, Some(16.0));
+        assert_eq!(scrollbar.radius, Some(8.0));
+        assert_eq!(scrollbar.visibility, ScrollbarVisibility::Always);
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+    }
+
+    #[test]
+    fn box_layout_props_resolve_tokens_refs_and_defaults() {
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let frame = constructed_frame();
+        let ctx = constructed_ctx(&workspace, &themes, &frame);
+        // gap/padding/margin are `$space.*` token refs; the constructed
+        // frame uses the hello brand theme (space.1 = 4px, space.2 = 8px,
+        // space.4 = 16px).
+        let node: Node = parse_node(
+            r#"{ "id": "box", "type": "container",
+                 "props": { "container": {
+                     "layout": "row", "wrap": true, "scroll": "both",
+                     "gap": "$space.2", "padding": ["$space.1", "$space.2"],
+                     "margin": "$space.4", "align": "center", "justify": "between",
+                     "width": { "mode": "fixed", "value": 250 },
+                     "height": { "mode": "fill" },
+                     "min_width": 100, "max_width": "$space.4"
+                 } } }"#,
+        );
+        let mut diags = RenderDiagnostics::new();
+        let scope = EvalScope::new();
+        let plan = plan_node_multi(
+            &ctx,
+            &node,
+            &scope,
+            "root/box",
+            &ParentCtx::Viewport,
+            2.0,
+            "p",
+            &mut diags,
+        );
+        assert_eq!(plan.len(), 1);
+        let NodePlan::Node(render) = &plan[0] else {
+            panic!();
+        };
+        let layout = render.layout.as_ref().expect("box layout");
+        assert_eq!(layout.layout, Layout::Row);
+        assert!(layout.wrap);
+        assert_eq!(layout.scroll, Scroll::Both);
+        assert_eq!(layout.gap, Some(16.0)); // 8px at 200%
+        assert_eq!(layout.padding, [8.0, 16.0, 8.0, 16.0]); // 4px/8px at 200%
+        assert_eq!(layout.margin, [32.0; 4]); // 16px at 200%
+        assert_eq!(layout.align, Align::Center);
+        assert_eq!(layout.justify, Justify::Between);
+        assert_eq!(render.width, SizeSpec::Fixed(500.0));
+        assert_eq!(render.height, SizeSpec::Fill);
+        assert_eq!(render.min_width, Some(200.0));
+        assert_eq!(render.max_width, Some(32.0));
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+    }
+
+    #[test]
+    fn style_align_and_justify_override_the_box_props() {
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let frame = constructed_frame();
+        let ctx = constructed_ctx(&workspace, &themes, &frame);
+        let node: Node = parse_node(
+            r#"{ "id": "box", "type": "container",
+                 "props": { "container": { "layout": "row", "align": "start", "justify": "start" } },
+                 "style": { "align": "center", "justify": "between" } }"#,
+        );
+        let mut diags = RenderDiagnostics::new();
+        let scope = EvalScope::new();
+        let plan = plan_node_multi(
+            &ctx,
+            &node,
+            &scope,
+            "root/box",
+            &ParentCtx::Viewport,
+            1.0,
+            "p",
+            &mut diags,
+        );
+        let NodePlan::Node(render) = &plan[0] else {
+            panic!();
+        };
+        let layout = render.layout.as_ref().unwrap();
+        assert_eq!(layout.align, Align::Center);
+        assert_eq!(layout.justify, Justify::Between);
+        assert!(diags.is_empty());
+    }
+
+    #[test]
+    fn grid_layout_plans_tracks_and_falls_back_without_columns() {
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let frame = constructed_frame();
+        let ctx = constructed_ctx(&workspace, &themes, &frame);
+        let node: Node = parse_node(
+            r#"{ "id": "grid", "type": "container",
+                 "props": { "container": {
+                     "layout": "grid",
+                     "columns": [ { "track": "fixed", "value": 120 },
+                                  { "track": "fill" },
+                                  { "track": "adaptive", "min": 140 } ],
+                     "row_gap": "$space.2", "col_gap": "$space.1"
+                 } },
+                 "children": [
+                     { "id": "a", "type": "text", "props": { "text": { "content": "A" } } },
+                     { "id": "b", "type": "text", "props": { "text": { "content": "B" } } },
+                     { "id": "c", "type": "text", "props": { "text": { "content": "C" } } },
+                     { "id": "d", "type": "text", "props": { "text": { "content": "D" } } },
+                     { "id": "e", "type": "text", "props": { "text": { "content": "E" } } }
+                 ] }"#,
+        );
+        let mut diags = RenderDiagnostics::new();
+        let scope = EvalScope::new();
+        let plan = plan_node_multi(
+            &ctx,
+            &node,
+            &scope,
+            "root/grid",
+            &ParentCtx::Viewport,
+            1.0,
+            "p",
+            &mut diags,
+        );
+        let NodePlan::Node(render) = &plan[0] else {
+            panic!();
+        };
+        let layout = render.layout.as_ref().expect("grid layout");
+        assert_eq!(layout.layout, Layout::Grid);
+        assert_eq!(
+            layout.columns,
+            vec![
+                TrackSpec::Fixed(120.0),
+                TrackSpec::Fill,
+                TrackSpec::AdaptiveMin(140.0)
+            ]
+        );
+        assert_eq!(layout.row_gap, Some(8.0));
+        assert_eq!(layout.col_gap, Some(4.0));
+        assert_eq!(render.children.len(), 5);
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+
+        // Grid without columns: identified diagnostic, column fallback.
+        let no_columns: Node = parse_node(
+            r#"{ "id": "g2", "type": "container", "props": { "container": { "layout": "grid" } } }"#,
+        );
+        let before = diags.len();
+        let plan = plan_node_multi(
+            &ctx,
+            &no_columns,
+            &scope,
+            "root/g2",
+            &ParentCtx::Viewport,
+            1.0,
+            "p",
+            &mut diags,
+        );
+        let NodePlan::Node(render) = &plan[0] else {
+            panic!();
+        };
+        assert_eq!(render.layout.as_ref().unwrap().layout, Layout::Column);
+        assert_eq!(diags.len(), before + 1);
+        assert_eq!(
+            diags.items().last().unwrap().kind(),
+            DiagnosticKind::InvalidComposite
+        );
+    }
+
+    #[test]
+    fn stack_children_plan_center_and_parent_placements() {
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let frame = constructed_frame();
+        let ctx = constructed_ctx(&workspace, &themes, &frame);
+        let node: Node = parse_node(
+            r#"{ "id": "stack", "type": "container",
+                 "props": { "container": { "layout": "stack" } },
+                 "children": [
+                     { "id": "base", "type": "text", "props": { "text": { "content": "base" } } },
+                     { "id": "badge", "type": "container",
+                       "props": { "container": { "position": { "offset": { "x": 4, "y": 8 } } } } },
+                     { "id": "corner", "type": "container",
+                       "props": { "container": { "position": { "anchor": "stack", "offset": { "x": 1, "y": 2 } } } } },
+                     { "id": "anchored", "type": "container",
+                       "props": { "container": { "position": { "anchor": "base" } } } }
+                 ] }"#,
+        );
+        let mut diags = RenderDiagnostics::new();
+        let scope = EvalScope::new();
+        let plan = plan_node_multi(
+            &ctx,
+            &node,
+            &scope,
+            "root/stack",
+            &ParentCtx::Viewport,
+            1.0,
+            "p",
+            &mut diags,
+        );
+        let NodePlan::Node(render) = &plan[0] else {
+            panic!();
+        };
+        assert_eq!(render.layout.as_ref().unwrap().layout, Layout::Stack);
+        let NodePlan::Node(base) = &render.children[0] else {
+            panic!();
+        };
+        assert_eq!(
+            base.stack,
+            Some(StackPlacement::Center { offset: (0.0, 0.0) })
+        );
+        let NodePlan::Node(badge) = &render.children[1] else {
+            panic!();
+        };
+        assert_eq!(
+            badge.stack,
+            Some(StackPlacement::Center { offset: (4.0, 8.0) })
+        );
+        let NodePlan::Node(corner) = &render.children[2] else {
+            panic!();
+        };
+        assert_eq!(
+            corner.stack,
+            Some(StackPlacement::Parent { offset: (1.0, 2.0) })
+        );
+        let NodePlan::Node(anchored) = &render.children[3] else {
+            panic!();
+        };
+        // `base` is a sibling stack child, but sibling anchoring is not
+        // implemented (maintainer decision): the anchor is identified and
+        // the child falls back to the default center anchor.
+        assert_eq!(
+            anchored.stack,
+            Some(StackPlacement::Center { offset: (0.0, 0.0) })
+        );
+        let findings = diags.of_kind(DiagnosticKind::UnsupportedStackAnchor);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].node_path(), "root/stack/anchored");
+        assert_eq!(findings[0].reference(), Some("base"));
+    }
+
+    #[test]
+    fn stack_anchor_naming_a_non_sibling_node_falls_back_to_center_with_diagnostic() {
+        // The anchor names a node that exists in the frame but is not the
+        // stack node itself (here: the stack's own parent id): every
+        // non-self anchor gets the same diagnosed center fallback.
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let frame = constructed_frame();
+        let ctx = constructed_ctx(&workspace, &themes, &frame);
+        let node: Node = parse_node(
+            r#"{ "id": "stack", "type": "container",
+                 "props": { "container": { "layout": "stack" } },
+                 "children": [
+                     { "id": "lost", "type": "container",
+                       "props": { "container": { "position": { "anchor": "root" } } } }
+                 ] }"#,
+        );
+        let mut diags = RenderDiagnostics::new();
+        let scope = EvalScope::new();
+        let plan = plan_node_multi(
+            &ctx,
+            &node,
+            &scope,
+            "root/stack",
+            &ParentCtx::Viewport,
+            1.0,
+            "p",
+            &mut diags,
+        );
+        let NodePlan::Node(render) = &plan[0] else {
+            panic!();
+        };
+        let NodePlan::Node(lost) = &render.children[0] else {
+            panic!();
+        };
+        assert_eq!(
+            lost.stack,
+            Some(StackPlacement::Center { offset: (0.0, 0.0) })
+        );
+        let findings = diags.of_kind(DiagnosticKind::UnsupportedStackAnchor);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].node_path(), "root/stack/lost");
+        assert_eq!(findings[0].reference(), Some("root"));
+    }
+
+    #[test]
+    fn stack_anchor_naming_no_sibling_falls_back_to_center_with_diagnostic() {
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let frame = constructed_frame();
+        let ctx = constructed_ctx(&workspace, &themes, &frame);
+        let node: Node = parse_node(
+            r#"{ "id": "stack", "type": "container",
+                 "props": { "container": { "layout": "stack" } },
+                 "children": [
+                     { "id": "base", "type": "text", "props": { "text": { "content": "base" } } },
+                     { "id": "lost", "type": "container",
+                       "props": { "container": { "position": { "anchor": "missing" } } } }
+                 ] }"#,
+        );
+        let mut diags = RenderDiagnostics::new();
+        let scope = EvalScope::new();
+        let plan = plan_node_multi(
+            &ctx,
+            &node,
+            &scope,
+            "root/stack",
+            &ParentCtx::Viewport,
+            1.0,
+            "p",
+            &mut diags,
+        );
+        let NodePlan::Node(render) = &plan[0] else {
+            panic!();
+        };
+        let NodePlan::Node(lost) = &render.children[1] else {
+            panic!();
+        };
+        assert_eq!(
+            lost.stack,
+            Some(StackPlacement::Center { offset: (0.0, 0.0) })
+        );
+        let findings = diags.of_kind(DiagnosticKind::UnsupportedStackAnchor);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].node_path(), "root/stack/lost");
+        assert_eq!(findings[0].reference(), Some("missing"));
+    }
+
+    #[test]
+    fn position_outside_a_stack_parent_is_identified_and_ignored() {
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let frame = constructed_frame();
+        let ctx = constructed_ctx(&workspace, &themes, &frame);
+        let node: Node = parse_node(
+            r#"{ "id": "c", "type": "container",
+                 "props": { "container": { "position": { "offset": { "x": 1, "y": 1 } } } } }"#,
+        );
+        let mut diags = RenderDiagnostics::new();
+        let scope = EvalScope::new();
+        let plan = plan_node_multi(
+            &ctx,
+            &node,
+            &scope,
+            "root/c",
+            &ParentCtx::Flex {
+                main_horizontal: false,
+            },
+            1.0,
+            "p",
+            &mut diags,
+        );
+        let NodePlan::Node(render) = &plan[0] else {
+            panic!();
+        };
+        assert_eq!(render.stack, None);
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags.items()[0].kind(), DiagnosticKind::MisplacedPosition);
+    }
+
+    #[test]
+    fn text_content_refs_resolve_and_unresolved_content_is_marked() {
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let mut frame = constructed_frame();
+        frame.data = Some(crate::FrameData {
+            source: "inline".into(),
+            fixtures: None,
+            schema: None,
+            value: Some(IrValue::Map(
+                [("title".to_string(), IrValue::Str("Hello ref".to_string()))]
+                    .into_iter()
+                    .collect(),
+            )),
+            endpoint: None,
+        });
+        let ctx = constructed_ctx(&workspace, &themes, &frame);
+        let resolved: Node = parse_node(
+            r#"{ "id": "t", "type": "text", "props": { "text": { "content": "@data.title" } } }"#,
+        );
+        let mut diags = RenderDiagnostics::new();
+        let scope = EvalScope::new();
+        let plan = plan_node_multi(
+            &ctx,
+            &resolved,
+            &scope,
+            "root/t",
+            &ParentCtx::Viewport,
+            1.0,
+            "p",
+            &mut diags,
+        );
+        let NodePlan::Node(render) = &plan[0] else {
+            panic!();
+        };
+        assert_eq!(render.text.as_ref().unwrap().content, "Hello ref");
+        assert!(diags.is_empty());
+
+        let unresolved: Node = parse_node(
+            r#"{ "id": "t2", "type": "text", "props": { "text": { "content": "@data.missing" } } }"#,
+        );
+        let plan = plan_node_multi(
+            &ctx,
+            &unresolved,
+            &scope,
+            "root/t2",
+            &ParentCtx::Viewport,
+            1.0,
+            "p",
+            &mut diags,
+        );
+        let NodePlan::Node(render) = &plan[0] else {
+            panic!();
+        };
+        assert_eq!(render.text.as_ref().unwrap().content, "[unresolved]");
+        assert!(!diags.is_empty());
+    }
+
+    #[test]
+    fn typography_composite_drives_text_metrics_and_is_scaled() {
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let frame = constructed_frame();
+        let ctx = constructed_ctx(&workspace, &themes, &frame);
+        // A literal typography composite wins over the `size` prop.
+        let node: Node = parse_node(
+            r##"{ "id": "t", "type": "text",
+                 "props": { "text": { "content": "Styled", "size": "$text.md" } },
+                 "style": { "typography": { "fontFamily": "Inter", "fontSize": "20px",
+                                            "fontWeight": 700, "lineHeight": "28px" } } }"##,
+        );
+        let mut diags = RenderDiagnostics::new();
+        let scope = EvalScope::new();
+        let plan = plan_node_multi(
+            &ctx,
+            &node,
+            &scope,
+            "root/t",
+            &ParentCtx::Viewport,
+            2.0,
+            "p",
+            &mut diags,
+        );
+        let NodePlan::Node(render) = &plan[0] else {
+            panic!();
+        };
+        let text = render.text.as_ref().expect("text render");
+        assert_eq!(text.content, "Styled");
+        // The composite wins over `$text.md` (15px): 20px at 200% = 40.
+        assert_eq!(text.font_size, Some(40.0));
+        assert_eq!(text.font_weight, Some(700.0));
+        assert_eq!(text.line_height, Some(56.0));
+        assert_eq!(text.font_family, Some("Inter".to_string()));
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+    }
+
+    #[test]
+    fn text_size_prop_applies_when_no_typography_composite() {
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let frame = constructed_frame();
+        let ctx = constructed_ctx(&workspace, &themes, &frame);
+        let node: Node = parse_node(
+            r#"{ "id": "t", "type": "text",
+                 "props": { "text": { "content": "Sized", "size": "$text.xl" } } }"#,
+        );
+        let mut diags = RenderDiagnostics::new();
+        let scope = EvalScope::new();
+        let plan = plan_node_multi(
+            &ctx,
+            &node,
+            &scope,
+            "root/t",
+            &ParentCtx::Viewport,
+            1.0,
+            "p",
+            &mut diags,
+        );
+        let NodePlan::Node(render) = &plan[0] else {
+            panic!();
+        };
+        let text = render.text.as_ref().expect("text render");
+        assert_eq!(text.font_size, Some(28.0)); // $text.xl = 28px
+        assert_eq!(text.font_weight, None);
+        assert_eq!(text.line_height, None);
+        assert!(diags.is_empty());
+    }
+
+    #[test]
+    fn element_ids_are_namespaced_by_placement_and_stable() {
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let ctx = hello_ctx(&workspace, &themes);
+        let mut diags = RenderDiagnostics::new();
+        let plan_a = plan_frame(&ctx, 1.0, "hello-mobile", &mut diags);
+        let plan_b = plan_frame(&ctx, 1.0, "hello-watch", &mut diags);
+        let (NodePlan::Node(a), NodePlan::Node(b)) = (&plan_a, &plan_b) else {
+            panic!();
+        };
+        assert_eq!(a.element_id, "12:hello-mobile::4:root");
+        assert_eq!(b.element_id, "11:hello-watch::4:root");
+        assert_ne!(a.element_id, b.element_id);
+        // The node paths themselves are placement-independent and stable.
+        assert_eq!(a.node_path, b.node_path);
+    }
+
+    // -- review round: namespacing, hidden grid cells, grid props, cascade --
+
+    #[test]
+    fn placement_id_prefix_namespaces_generation_board_and_placement() {
+        // Length-prefixed components: "g{gen}::{len}:{board}::{len}:{placement}".
+        assert_eq!(
+            placement_id_prefix(0, "hello.board.json", "hello-mobile"),
+            "g0::16:hello.board.json::12:hello-mobile"
+        );
+        // The generation separates project opens; the board path separates
+        // boards that reuse a placement id.
+        assert_ne!(
+            placement_id_prefix(0, "a.board.json", "shared"),
+            placement_id_prefix(0, "b.board.json", "shared")
+        );
+        assert_ne!(
+            placement_id_prefix(0, "a.board.json", "shared"),
+            placement_id_prefix(1, "a.board.json", "shared")
+        );
+    }
+
+    #[test]
+    fn id_encoding_is_injective_with_separators_in_components() {
+        // Raw `::` joining would collide: ("a::b", "c") vs ("a", "b::c")
+        // both produce "g0::a::b::c". Length-prefixing makes every
+        // component self-delimiting, so no two distinct triples collide.
+        assert_ne!(
+            placement_id_prefix(0, "a::b", "c"),
+            placement_id_prefix(0, "a", "b::c")
+        );
+        assert_ne!(
+            placement_id_prefix(0, "a", "b::c"),
+            placement_id_prefix(0, "a::b::c", "")
+        );
+        // The generation boundary holds for separator-containing paths.
+        assert_ne!(
+            placement_id_prefix(0, "a::b.json", "p::q"),
+            placement_id_prefix(1, "a::b.json", "p::q")
+        );
+        // namespaced_element_id: (prefix, path) pairs are injective too.
+        assert_ne!(
+            namespaced_element_id("p::x", "root"),
+            namespaced_element_id("p", "x::root")
+        );
+        // The outer board scroll id carries the project generation and an
+        // escaped (length-prefixed) board path.
+        assert_eq!(
+            board_scroll_element_id(0, "a.board.json"),
+            "board-canvas-scroll::g0::12:a.board.json"
+        );
+        assert_ne!(
+            board_scroll_element_id(0, "a::b"),
+            board_scroll_element_id(0, "a")
+        );
+        assert_ne!(
+            board_scroll_element_id(0, "a.board.json"),
+            board_scroll_element_id(1, "a.board.json")
+        );
+    }
+
+    #[test]
+    fn placeholder_element_ids_are_namespaced() {
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let frame = constructed_frame();
+        let ctx = constructed_ctx(&workspace, &themes, &frame);
+        let node: Node = parse_node(r#"{ "id": "bad", "type": "button" }"#);
+        let mut diags = RenderDiagnostics::new();
+        let scope = EvalScope::new();
+        let prefix = placement_id_prefix(0, "hello.board.json", "hello-mobile");
+        let plans = plan_node_multi(
+            &ctx,
+            &node,
+            &scope,
+            "root/bad",
+            &ParentCtx::Viewport,
+            1.0,
+            &prefix,
+            &mut diags,
+        );
+        let NodePlan::Placeholder { element_id, .. } = &plans[0] else {
+            panic!("expected a placeholder for the unsupported node type");
+        };
+        assert_eq!(element_id, &namespaced_element_id(&prefix, "root/bad"));
+        // Not the raw `::` join: the combiner is injective.
+        assert_ne!(element_id, &format!("{prefix}::root/bad"));
+    }
+
+    #[test]
+    fn hidden_grid_children_consume_no_cells() {
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let mut frame = constructed_frame();
+        frame.state.insert(
+            "ui.closed".to_string(),
+            crate::StateVar {
+                kind: "bool".into(),
+                default: IrValue::Bool(false),
+            },
+        );
+        let mut root = frame.root.clone();
+        root.children = vec![parse_node(
+            r#"{ "id": "grid", "type": "container",
+                 "props": { "container": { "layout": "grid",
+                     "columns": [ { "track": "fixed", "value": 100 },
+                                  { "track": "fill" } ] } },
+                 "children": [
+                     { "id": "a", "type": "container" },
+                     { "id": "gone", "type": "container", "visible": "@ui.closed" },
+                     { "id": "b", "type": "container" },
+                     { "id": "c", "type": "container" }
+                 ] }"#,
+        )];
+        frame.root = root;
+        let ctx = EvalContext::new(&workspace, &themes, "constructed.frame.json", &frame, None);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "p", &mut diags);
+        let NodePlan::Node(root) = &plan else {
+            panic!();
+        };
+        let NodePlan::Node(grid) = &root.children[0] else {
+            panic!();
+        };
+        let layout = grid.layout.as_ref().expect("grid is a box");
+        assert_eq!(layout.layout, Layout::Grid);
+        // The hidden child is filtered at plan time: three visible cells
+        // over two tracks chunk into rows of (2, 1) — the hidden child
+        // would otherwise have occupied the second cell of row one.
+        assert_eq!(grid.children.len(), 3);
+        let ids: Vec<&str> = grid
+            .children
+            .iter()
+            .map(|plan| match plan {
+                NodePlan::Node(render) => node_id(&render.node_path),
+                _ => panic!("expected node plans"),
+            })
+            .collect();
+        assert_eq!(ids, ["a", "b", "c"]);
+        assert_eq!(grid_row_chunks(grid.children.len(), 2), [(0, 2), (2, 1)]);
+    }
+
+    #[test]
+    fn grid_gap_is_the_shorthand_and_align_is_diagnosed() {
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let frame = constructed_frame();
+        let ctx = constructed_ctx(&workspace, &themes, &frame);
+        // `gap` alone on a grid fills both row_gap and col_gap.
+        let node: Node = parse_node(
+            r#"{ "id": "g", "type": "container",
+                 "props": { "container": { "layout": "grid", "gap": "$space.2",
+                     "columns": [ { "track": "fill" } ] } } }"#,
+        );
+        let mut diags = RenderDiagnostics::new();
+        let scope = EvalScope::new();
+        let plans = plan_node_multi(
+            &ctx,
+            &node,
+            &scope,
+            "root/g",
+            &ParentCtx::Viewport,
+            1.0,
+            "p",
+            &mut diags,
+        );
+        let NodePlan::Node(render) = &plans[0] else {
+            panic!();
+        };
+        let layout = render.layout.as_ref().unwrap();
+        assert_eq!(layout.row_gap, Some(8.0));
+        assert_eq!(layout.col_gap, Some(8.0));
+        assert!(diags.is_empty());
+
+        // `align` on a grid has no documented meaning: identified, citing
+        // the docs restriction, instead of silently ignored.
+        let node: Node = parse_node(
+            r#"{ "id": "g", "type": "container",
+                 "props": { "container": { "layout": "grid", "align": "center",
+                     "columns": [ { "track": "fill" } ] } } }"#,
+        );
+        let mut diags = RenderDiagnostics::new();
+        let plans = plan_node_multi(
+            &ctx,
+            &node,
+            &scope,
+            "root/g",
+            &ParentCtx::Viewport,
+            1.0,
+            "p",
+            &mut diags,
+        );
+        let NodePlan::Node(render) = &plans[0] else {
+            panic!();
+        };
+        // The prop is still planned (the flex value is harmless) but the
+        // diagnostic records that it has no grid meaning.
+        assert!(render.layout.is_some());
+        let findings = diags.of_kind(DiagnosticKind::UnsupportedLayoutProp);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].node_path(), "root/g");
+    }
+
+    #[test]
+    fn container_paint_does_not_cascade_text_color() {
+        // docs/ir-styles.md §2: no implicit inheritance. A container's
+        // `color` must not set a text color on its element (GPUI text
+        // styles would otherwise cascade to descendant text).
+        let paint = PaintPlan {
+            background: None,
+            border: None,
+            border_color: None,
+            radius: None,
+            opacity: None,
+            shadow: None,
+            color: Some(rgb(0xff0000)),
+            scrollbar: None,
+            line_height: None,
+            typography: None,
+        };
+        let mut el = apply_paint(div().id("probe"), &paint);
+        assert!(
+            el.style().text.color.is_none(),
+            "a container's color must not set a text color (no implicit inheritance)"
+        );
+    }
+
+    #[test]
+    fn uncolored_text_uses_the_ir_theme_default_text_color() {
+        // docs/ir-styles.md §2: no implicit inheritance, and IR content
+        // colors never follow the system appearance. A text node without
+        // `style.color` renders in the theme's `color.on-surface` token
+        // (the hello_tabs_proto brand theme defines #1a1a1a), not the
+        // app/system foreground.
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let frame = constructed_frame();
+        let ctx = constructed_ctx(&workspace, &themes, &frame);
+        let node: Node = parse_node(
+            r#"{ "id": "t", "type": "text",
+                 "props": { "text": { "content": "plain" } } }"#,
+        );
+        let mut diags = RenderDiagnostics::new();
+        let scope = EvalScope::new();
+        let plans = plan_node_multi(
+            &ctx,
+            &node,
+            &scope,
+            "root/t",
+            &ParentCtx::Viewport,
+            1.0,
+            "p",
+            &mut diags,
+        );
+        let NodePlan::Node(render) = &plans[0] else {
+            panic!();
+        };
+        assert_eq!(render.paint.color, Some(rgb(0x1a1a1a)));
+
+        // A declared color wins over the default.
+        let node: Node = parse_node(
+            r##"{ "id": "t", "type": "text",
+                 "props": { "text": { "content": "plain" } },
+                 "style": { "color": "#ff0000" } }"##,
+        );
+        let mut diags = RenderDiagnostics::new();
+        let plans = plan_node_multi(
+            &ctx,
+            &node,
+            &scope,
+            "root/t",
+            &ParentCtx::Viewport,
+            1.0,
+            "p",
+            &mut diags,
+        );
+        let NodePlan::Node(render) = &plans[0] else {
+            panic!();
+        };
+        assert_eq!(render.paint.color, Some(rgb(0xff0000)));
+    }
+
+    /// A `brand` theme set whose documents do NOT define
+    /// `color.on-surface` (light base + dark mode extending it).
+    fn themes_without_on_surface() -> crate::ThemeSet {
+        let base: crate::Theme = serde_json::from_str(
+            r##"{ "name": "brand", "mode": "light",
+                  "groups": { "color": { "$type": "color",
+                      "tokens": { "surface": { "$value": "#ffffff" } } } } }"##,
+        )
+        .unwrap();
+        let dark: crate::Theme = serde_json::from_str(
+            r##"{ "name": "brand", "mode": "dark", "extends": "brand",
+                  "groups": { "color": { "$type": "color",
+                      "tokens": { "surface": { "$value": "#000000" } } } } }"##,
+        )
+        .unwrap();
+        crate::ThemeSet::new(&[base, dark]).unwrap()
+    }
+
+    fn plan_uncolored_text(ctx: &EvalContext) -> PaintPlan {
+        let node: Node = parse_node(
+            r#"{ "id": "t", "type": "text",
+                 "props": { "text": { "content": "plain" } } }"#,
+        );
+        let mut diags = RenderDiagnostics::new();
+        let scope = EvalScope::new();
+        let plans = plan_node_multi(
+            ctx,
+            &node,
+            &scope,
+            "root/t",
+            &ParentCtx::Viewport,
+            1.0,
+            "p",
+            &mut diags,
+        );
+        let NodePlan::Node(render) = &plans[0] else {
+            panic!();
+        };
+        render.paint.clone()
+    }
+
+    #[test]
+    fn uncolored_text_falls_back_to_the_fixed_neutral_when_the_token_is_missing() {
+        // Maintainer decision (docs/ir-styles.md §2): when the theme does
+        // not resolve `color.on-surface`, uncolored text renders in the
+        // named fixed neutral FALLBACK_TEXT_COLOR — never the GPUI /
+        // system Label default.
+        let (workspace, _themes) = example_project("hello_tabs_proto");
+        let themes = themes_without_on_surface();
+        let frame = constructed_frame();
+        let ctx = EvalContext::new(&workspace, &themes, "constructed.frame.json", &frame, None);
+        let paint = plan_uncolored_text(&ctx);
+        assert_eq!(paint.color, Some(FALLBACK_TEXT_COLOR));
+        // The constant is the fixed mid-gray #6b7280.
+        assert_eq!(FALLBACK_TEXT_COLOR, rgb(0x6b7280));
+    }
+
+    #[test]
+    fn text_fallback_is_independent_of_light_and_dark_modes() {
+        // The same missing-token theme set in both modes: the fallback
+        // color is identical in light and dark — no system-appearance
+        // dependency (the dark mode extends the light base, which also
+        // lacks the token, so the cascade misses it too).
+        let (workspace, _themes) = example_project("hello_tabs_proto");
+        let themes = themes_without_on_surface();
+        let light_frame = constructed_frame();
+        let doc: crate::Document = serde_json::from_str(
+            r#"{ "Frame": { "id": "dark", "theme": { "name": "brand", "mode": "dark" },
+                   "viewport": { "width": 800, "height": 600 },
+                   "root": { "id": "root", "type": "page" } } }"#,
+        )
+        .unwrap();
+        let crate::Document::Frame(dark_frame) = doc else {
+            panic!("expected Frame");
+        };
+        let light_ctx = EvalContext::new(
+            &workspace,
+            &themes,
+            "constructed.frame.json",
+            &light_frame,
+            None,
+        );
+        let dark_ctx = EvalContext::new(&workspace, &themes, "dark.frame.json", &dark_frame, None);
+        let light = plan_uncolored_text(&light_ctx);
+        let dark = plan_uncolored_text(&dark_ctx);
+        assert_eq!(light.color, Some(FALLBACK_TEXT_COLOR));
+        assert_eq!(dark.color, Some(FALLBACK_TEXT_COLOR));
+        assert_eq!(light.color, dark.color);
+    }
+}

@@ -1,0 +1,27 @@
+{
+  "$schema": "../../schemas/ir.schema.json",
+  "Board": {
+    "meta": {
+      "id": "gallery",
+      "title": "Layout Gallery"
+    },
+    "parent": {
+      "project": "layout-gallery"
+    },
+    "layout": "absolute",
+    "grid": {
+      "size": 8,
+      "visible": true
+    },
+    "frames": [
+      {
+        "id": "gallery-desktop",
+        "frame": "gallery.frame.json",
+        "position": {
+          "x": 0,
+          "y": 0
+        }
+      }
+    ]
+  }
+}

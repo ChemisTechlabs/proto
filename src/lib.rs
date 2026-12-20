@@ -91,6 +91,10 @@ pub(crate) const EXAMPLE_DOCUMENTS: &[(&str, &str)] = &[
     ("component_catalog_proto/catalog.board.json", "Board"),
     ("component_catalog_proto/catalog.frame.json", "Frame"),
     ("component_catalog_proto/catalog.theme.json", "Theme"),
+    ("layout_gallery_proto/project.json", "Project"),
+    ("layout_gallery_proto/gallery.board.json", "Board"),
+    ("layout_gallery_proto/gallery.frame.json", "Frame"),
+    ("layout_gallery_proto/gallery.theme.json", "Theme"),
 ];
 
 #[cfg(test)]

@@ -215,7 +215,6 @@ Validated example: [../examples/hello_tabs_proto/hello.board.json](../examples/h
 | `meta`           | yes                       | `( id, title? )`     | e.g. `"main"`                                                                           |
 | `parent`         | yes                       | `( project: "app" )` |                                                                                         |
 | `layout`         | no (default `"absolute"`) | `"absolute"`         | board canvas; frames positioned freely; only value supported in v1                      |
-| `background`     | no                        | token ref            | canvas background, e.g. `"$color.canvas"`                                               |
 | `grid`           | no                        | `( size, visible )`  | snap grid                                                                               |
 | `frames`         | yes                       | list of placements   | references, never copies                                                                |
 

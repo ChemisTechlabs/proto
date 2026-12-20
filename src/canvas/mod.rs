@@ -19,8 +19,8 @@
 //! Wave 3 ([`board_canvas`]) replaces the wave-2 placeholder with the real
 //! board canvas: the active board renders in a scrollable container with
 //! each placement as a positioned rectangle (effective viewport size and
-//! label), the board background resolved through the project's default
-//! theme, and an optional grid overlay. The canvas is read-only.
+//! label), an editor-owned semantic background, and an optional grid
+//! overlay. The canvas is read-only.
 //!
 //! Wave 4 (verification) adds two dev/test affordances and one fix: the
 //! [`AUTO_OPEN_ENV`] environment variable opens a project directory at
@@ -33,6 +33,109 @@
 //! unit-tested without a window. The native picker and dialogs themselves
 //! stay untested.
 //!
+//! Wave 5 makes the app chrome follow the system appearance: no manual
+//! Light/Dark control and no persistence. [`CanvasView::new`] syncs the
+//! gpui-component theme with the window appearance once at construction
+//! ([`Theme::sync_system_appearance`]) and registers a window-appearance
+//! observer ([`Context::observe_window_appearance`]) whose [`Subscription`]
+//! is retained in the view for its lifetime; every appearance change
+//! re-syncs the theme and refreshes the window. All chrome colors — the
+//! root and empty-state surfaces, the TitleBar/tab surroundings and dialogs
+//! (component-owned), the board viewport surround, the board canvas content
+//! background and the editor-owned grid, and the placement outlines/labels
+//! and unresolved indicators — read GPUI Component semantic tokens from
+//! `cx.theme()`. Because IR fills are independent of the app theme, the board
+//! canvas chooses that chrome contrast-aware against the actual IR content
+//! ([`board_canvas`]'s [`placement_chrome`] and [`grid_color`]): labels sit on
+//! opaque semantic chips, borders and unresolved indicators pick tokens that
+//! contrast with the fill, and the grid applies a named restrained opacity
+//! against the semantic board background. IR-derived content colors
+//! (placement surface fills and the rendered frame content) stay controlled
+//! by the project IR theme/mode and never switch with the system
+//! appearance; only the board canvas content background and grid moved to
+//! semantic app chrome. The editor-owned fallback color is documented
+//! separately in [`board_canvas`].
+//!
+//! Wave 6 adds canvas-only keyboard zoom. The pure viewport model
+//! ([`viewport`]) holds a per-board zoom scale clamped to 25–400% with a
+//! named stop list for deterministic keyboard steps, anchor-preserving
+//! zoom math, coordinate conversion and fit-to-content. The canvas view
+//! owns a [`ViewportStore`] keyed by stable board path (preserved across
+//! tab switches, reset on a new project open; failed opens leave state
+//! untouched), a [`FocusHandle`] and a [`ScrollHandle`]. The canvas region
+//! carries a `key_context` and `on_action` handlers for `ZoomIn`
+//! (Cmd/Ctrl+= or Cmd/Ctrl+Shift+=), `ZoomOut` (Cmd/Ctrl+-),
+//! `ZoomReset` (Cmd/Ctrl+0) and `ZoomFit` (Cmd/Ctrl+Shift+0); clicking the
+//! canvas focuses it and a semantic ring shows focus. Only board geometry
+//! scales — title bar, tabs, dialogs and all app chrome stay at fixed
+//! scale; the global theme font size is never touched. Label text keeps
+//! the theme font size and 1px borders/grid lines stay hairlines at every
+//! zoom (policy documented in [`board_canvas`]).
+//!
+//! Wave 7 adds mouse and trackpad gestures. Ctrl/Cmd + mouse wheel zooms
+//! at the cursor via a [`ScrollCapture`] custom element that intercepts
+//! the event in the capture phase (before the scroll area's native
+//! handler). Trackpad pinch zooms at the pinch center via `on_pinch`, with a
+//! [`PINCH_SCROLL_SUPPRESS_WINDOW`] guard that suppresses the duplicate
+//! Ctrl+ScrollEvent some platforms emit for the same physical pinch,
+//! preventing double zoom. Space+left-drag and middle-button drag pan the
+//! active board; ordinary left-drag without Space does not pan. Pan
+//! tracking uses `on_mouse_move`/`on_mouse_up` on the root div (always
+//! hovered) so the drag continues even when the pointer leaves the canvas,
+//! and a stuck-state detector clears the pan if the button is no longer
+//! pressed. All gesture math lives in the pure [`viewport`] module:
+//! [`Viewport::anchor_preserving_offset_at`] for arbitrary-anchor zoom,
+//! [`Viewport::wheel_zoom_scale_lines`]/[`wheel_zoom_scale_pixels`] for
+//! wheel delta-to-scale, [`Viewport::pinch_zoom_scale`] for pinch, and
+//! [`Viewport::pan_offset`] for pan deltas.
+//!
+//! Wave A2 turns the same [`ScrollCapture`] capture listener into the
+//! single-owner scroll router ([`scroll_router`]): every scroll event is
+//! routed to exactly one owner by VISIBLE hit-testing — Ctrl/Cmd + wheel
+//! keeps board zoom precedence, otherwise the topmost inner frame
+//! scroller whose visible region (GPUI hit boxes: bounds ∩ ancestor clip
+//! masks, paint order and occlusion, registered at prepaint by
+//! [`OwnerHitbox`]) contains the pointer wins, otherwise the board owns
+//! the gesture (board background and non-scrolling frame content) — and
+//! the delta is applied manually to that owner's `ScrollHandle` with
+//! GPUI's native per-axis distribution, so no native scroll handler runs
+//! for a routed event: no inner+outer double scrolling and no board
+//! movement at an inner scroller's limit. Where nothing visible is under
+//! the pointer (app chrome) the event propagates untouched. Owner
+//! selection is pure and unit-tested in [`scroll_router`]; the registry
+//! entries carry the overflow axis, owning board path and shared hitbox
+//! state so clipped-away or lower-z-order scrollers cannot capture
+//! points and inactive boards' stale state cannot win after a tab
+//! switch.
+//!
+//! Wave 8 adds the pure renderer-foundation seam for the future IR
+//! node-tree renderer: static evaluation ([`eval`], [`eval_nodes`]) and
+//! token/style presentation ([`presentation`]), with structured render
+//! diagnostics ([`diagnostics`]). No window, element tree, driver scenario
+//! or screenshot is involved: the modules evaluate one frame placement
+//! read-only (inline data, state defaults, repeat aliases with stable
+//! domain keys, strict `@` visibility with an identified `fn:` placeholder)
+//! and resolve the style cascade (classes in listed order, then local
+//! style) through `ThemeSet::resolve_token` with the effective IR
+//! theme/mode. Every unsupported or malformed input produces a diagnostic
+//! with a stable node path and a documented fallback — never a panic.
+//!
+//! Wave 9 ([`frame_render`]) consumes that foundation for structural
+//! rendering: each resolved board placement renders its frame root as real
+//! content — `page`/`container` boxes (row/column/grid/stack layout,
+//! fixed/fill/hug sizing, min/max, gap/padding/margin, align/justify,
+//! stack anchor/offset, scroll none/vertical/horizontal/both with clipping
+//! and resolved `style.scrollbar` presentation) and `text` leaves with
+//! real content and resolved paint. All IR geometry scales with the canvas
+//! zoom; app chrome does not. Unsupported node types (interactive
+//! primitives, image, overlay, component instances — Waves 11-13) render
+//! identified placeholders with diagnostics. Unresolved placements keep
+//! the wave-3 rectangle/label/indicator behavior. The renderer is split
+//! into a pure, unit-tested plan ([`frame_render::plan_frame`]) and a thin
+//! GPUI emission ([`frame_render::emit_node`]). Frame states/breakpoints/
+//! component expansion remain Wave 11, select options/interactive
+//! primitives Wave 12.
+//!
 //! Gated behind the `gui` cargo feature (see `src/lib.rs`); default builds
 //! stay free of GUI dependencies.
 
@@ -42,14 +145,288 @@ use crate::{IrError, Severity, ThemeSet, Workspace, load_project, validate_works
 use gpui_kit::component::button::Button;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::{TitleBar, WindowExt as _};
+use gpui_kit::component::{ActiveTheme as _, ColorTokens, Theme, TitleBar, WindowExt as _};
 use gpui_kit::{
-    App, Context, IntoElement, ParentElement, PathPromptOptions, Render, Styled, TitlebarOptions,
-    Window, WindowOptions, div,
+    App, Context, FocusHandle, InteractiveElement, IntoElement, KeyBinding, KeyDownEvent,
+    KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
+    PathPromptOptions, PinchEvent, Render, Rgba, ScrollDelta, ScrollEvent, ScrollHandle,
+    StatefulInteractiveElement, Styled, Subscription, TitlebarOptions, Window, WindowOptions, div,
+};
+// Element trait types for the ScrollCapture custom element (wave 7).
+use gpui_kit::{
+    Bounds, DispatchPhase, Element, ElementId, GlobalElementId, InspectorElementId, LayoutId,
+    Pixels,
 };
 use std::path::{Path, PathBuf};
 
 mod board_canvas;
+pub mod diagnostics;
+pub mod eval;
+pub mod eval_nodes;
+pub mod frame_render;
+pub mod presentation;
+pub mod scroll_router;
+pub mod viewport;
+
+use viewport::{Viewport, ViewportStore};
+
+/// Key context for the canvas region. Zoom key bindings are scoped to this
+/// context so they only fire while the canvas owns focus.
+pub const CANVAS_KEY_CONTEXT: &str = "Canvas";
+
+/// Time window (wave 7) within which a Ctrl+ScrollEvent is suppressed after
+/// a handled PinchEvent. Some platforms (macOS trackpad) emit both a
+/// PinchEvent and a Ctrl+ScrollEvent for a single physical pinch gesture;
+/// this guard prevents double zoom by preferring the dedicated pinch path.
+pub const PINCH_SCROLL_SUPPRESS_WINDOW: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Log Wave 9 render diagnostics once per (kind, node path) pair per
+/// process. Planning runs on every repaint, so without dedupe a persistent
+/// diagnostic (for example an unsupported gradient paint) would spam the
+/// terminal on every frame.
+fn log_render_diagnostics(diags: &diagnostics::RenderDiagnostics, id_prefix: &str) {
+    thread_local! {
+        static LOGGED: std::cell::RefCell<std::collections::HashSet<(String, String)>> =
+            std::cell::RefCell::new(std::collections::HashSet::new());
+    }
+    for d in diags.items() {
+        // The node path is frame-relative; the injectively namespaced
+        // prefix keeps diagnostics from distinct placements/boards/
+        // projects from suppressing each other in the dedupe set.
+        let key = (
+            d.kind().as_str().to_string(),
+            frame_render::namespaced_element_id(id_prefix, d.node_path()),
+        );
+        let is_new = LOGGED.with(|logged| logged.borrow_mut().insert(key.clone()));
+        if is_new {
+            eprintln!(
+                "[proto-canvas] render diagnostic {} at {}: {}",
+                d.kind().as_str(),
+                key.1,
+                d.message()
+            );
+        }
+    }
+}
+
+// ------------------------------------------------------------------
+// Wave 7/A2: ScrollCapture element
+// ------------------------------------------------------------------
+//
+// GPUI's `on_scroll` handler only fires in the bubble phase. The scroll
+// area's native scroll handler is registered during `paint_scroll_listener`,
+// which runs after `paint_mouse_listeners` within the same element. In the
+// bubble phase (reverse registration order), the native handler fires
+// before any user `on_scroll` handler, so calling `cx.stop_propagation()`
+// from `on_scroll` is too late to prevent native scrolling.
+//
+// `ScrollCapture` is a minimal wrapper element that registers a
+// capture-phase scroll listener via `window.on_mouse_event` during paint.
+// Capture-phase listeners fire in forward registration order, so this
+// handler runs before the scroll area's native handler and can
+// `cx.stop_propagation()` to prevent native scrolling.
+//
+// Wave 7 used it for Ctrl/Cmd + wheel zoom; Wave A2 extends the same
+// capture listener into the single-owner scroll router: every scroll
+// event is routed to exactly one owner by visible hit-testing (the
+// topmost inner frame scroller under the pointer per GPUI hit boxes,
+// else the board) and applied manually to that owner's `ScrollHandle`,
+// so no native scroll handler ever runs for a routed event and
+// inner+outer double scrolling is impossible. Where nothing visible is
+// under the pointer the event propagates untouched.
+
+/// A wrapper element that intercepts scroll events in the capture phase.
+/// The wrapped child is laid out, prepainted, and painted normally. The
+/// capture-phase listener calls `on_scroll_capture` with the event; if the
+/// callback returns `true` (handled — zoom or a routed single-owner
+/// scroll), propagation is stopped so NO native scroll handler runs.
+struct ScrollCapture {
+    child: gpui_kit::AnyElement,
+    on_scroll_capture: std::rc::Rc<dyn Fn(&ScrollEvent, &mut Window, &mut App) -> bool + 'static>,
+}
+
+impl ScrollCapture {
+    fn new(
+        child: impl IntoElement,
+        on_scroll_capture: impl Fn(&ScrollEvent, &mut Window, &mut App) -> bool + 'static,
+    ) -> Self {
+        Self {
+            child: child.into_any_element(),
+            on_scroll_capture: std::rc::Rc::new(on_scroll_capture),
+        }
+    }
+}
+
+impl Element for ScrollCapture {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let _ = self.child.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        // Register a capture-phase scroll listener. Capture-phase listeners
+        // fire in forward registration order, so this runs before the scroll
+        // area's native scroll handler (registered later during the child's
+        // paint). If the callback handles the event, stop propagation.
+        let callback = self.on_scroll_capture.clone();
+        window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+            if phase == DispatchPhase::Capture {
+                if callback(event, window, cx) {
+                    cx.stop_propagation();
+                }
+            }
+        });
+        self.child.paint(window, cx);
+    }
+}
+
+// ------------------------------------------------------------------
+// Wave A2: OwnerHitbox element
+// ------------------------------------------------------------------
+//
+// The single-owner scroll router selects owners by VISIBLE hit-testing,
+// not by raw bounds: GPUI's hit test intersects each hitbox with its
+// content mask (ancestor clipping) and walks hitboxes in reverse paint
+// order with BlockMouse occlusion (gpui-0.3.0 src/window.rs:1185-1207).
+// Every scrollable container therefore registers a hitbox at prepaint
+// via `Window::insert_hitbox` (window.rs:6284), and the router later asks
+// `Hitbox::is_hovered_at` (window.rs:884-891) whether the hitbox's
+// VISIBLE region contains the event position. A prepaint sequence number
+// records paint order so the topmost hovered owner wins.
+
+/// Shared per-owner hitbox state: filled at prepaint by [`OwnerHitbox`],
+/// read by the scroll router at event time.
+#[derive(Default)]
+pub(crate) struct OwnerHitState {
+    /// The registered hitbox; its visible region is bounds ∩ content mask.
+    hitbox: Option<gpui_kit::Hitbox>,
+    /// Prepaint sequence: higher = painted later = topmost.
+    sequence: u64,
+}
+
+/// Wraps a scrollable container and registers a router hitbox for its
+/// visible region at prepaint. Layout, prepaint and paint are forwarded
+/// to the child, so the element tree and rendering are unchanged.
+pub(crate) struct OwnerHitbox {
+    child: gpui_kit::AnyElement,
+    state: std::rc::Rc<std::cell::RefCell<OwnerHitState>>,
+    counter: std::rc::Rc<std::cell::Cell<u64>>,
+}
+
+impl OwnerHitbox {
+    pub(crate) fn new(
+        child: impl IntoElement,
+        state: std::rc::Rc<std::cell::RefCell<OwnerHitState>>,
+        counter: std::rc::Rc<std::cell::Cell<u64>>,
+    ) -> Self {
+        Self {
+            child: child.into_any_element(),
+            state,
+            counter,
+        }
+    }
+}
+
+impl Element for OwnerHitbox {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        // Register the visible-region hitbox and allocate the paint-order
+        // sequence BEFORE the child prepaints, so both follow tree order
+        // (parents before children): nested scrollers and later placements
+        // get higher sequences and win as topmost. insert_hitbox must be
+        // called during prepaint (window.rs:6284); the hitbox captures the
+        // current content mask, so ancestor clipping is reflected in its
+        // visible region.
+        let hitbox = window.insert_hitbox(bounds, gpui_kit::HitboxBehavior::Normal);
+        let sequence = self.counter.get();
+        self.counter.set(sequence + 1);
+        *self.state.borrow_mut() = OwnerHitState {
+            hitbox: Some(hitbox),
+            sequence,
+        };
+        let _ = self.child.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
+    }
+}
+
+gpui_kit::actions!(canvas, [ZoomIn, ZoomOut, ZoomReset, ZoomFit]);
 
 /// Application and window title of the canvas app.
 pub const APP_TITLE: &str = "Proto";
@@ -271,15 +648,98 @@ impl BoardTabs {
 /// one tab per board of the open project below it, and the content region
 /// showing the active board's canvas (wave 3). With no project open there
 /// is no tab bar — the content region shows a hint to use the Open button.
+///
+/// The app chrome follows the system appearance (wave 5): the view retains
+/// the window-appearance observer registered in [`CanvasView::new`] so the
+/// gpui-component theme stays in sync with the window appearance.
+///
+/// Wave 6 adds canvas-only zoom: [`viewports`] holds the per-board zoom
+/// scale keyed by stable board path (preserved across tab switches, reset
+/// on a new project open); [`canvas_focus`] and [`scroll_handle`] back the
+/// canvas region's focus and scrolling; the zoom actions are handled by
+/// [`CanvasView::zoom_in`], [`CanvasView::zoom_out`], [`CanvasView::zoom_reset`]
+/// and [`CanvasView::zoom_fit`].
 pub struct CanvasView {
     project: Option<LoadedProject>,
     /// Board tabs of the open project; empty while no project is open.
     tabs: BoardTabs,
+    /// Per-board viewport (zoom scale) state, keyed by stable board path.
+    /// Preserved when switching tabs; reset when a new project is opened.
+    viewports: ViewportStore,
+    /// Focus handle for the canvas region. Clicking the canvas focuses it;
+    /// zoom shortcuts fire only while it owns focus (key context).
+    canvas_focus: FocusHandle,
+    /// Per-board scroll handles, keyed by stable board path. Each board's
+    /// scroll container tracks its own handle so the scroll offset is
+    /// preserved independently per board when switching tabs. Cleared on
+    /// a successful project open; failed opens leave them untouched.
+    scroll_handles: std::collections::HashMap<String, ScrollHandle>,
+    /// Per-frame (inner) scroll registry, keyed by the injectively
+    /// namespaced element id and [`frame_render::scroll_registry_key`],
+    /// itself prefixed by [`frame_render::placement_id_prefix`]. Each
+    /// entry also records the node's overflow axis, the owning board
+    /// path and the shared hitbox state registered at prepaint, so the
+    /// Wave A2 scroll router can hit-test only the ACTIVE board's
+    /// scrollers by visible region and replicate native axis behavior.
+    /// Lives in the view (behind a `RefCell` so the
+    /// `&self` render path can retain handles) rather than window keyed
+    /// state, so a successful project open can clear it: the
+    /// project-generation boundary below guarantees a newly opened project
+    /// never inherits inner scroll state from colliding ids. Preserved
+    /// across tab switches like the board handles.
+    frame_scroll_handles:
+        std::cell::RefCell<std::collections::HashMap<String, frame_render::FrameScrollEntry>>,
+    /// Project generation: bumped on every successful project open. Part
+    /// of every emitted frame element id prefix, so element identity and
+    /// inner scroll state from one project can never collide with another.
+    project_generation: u64,
+    /// Shared prepaint sequence counter for owner hitboxes (Wave A2):
+    /// every [`OwnerHitbox`] allocates the next sequence at prepaint, so
+    /// the router can pick the topmost (latest painted) hovered owner.
+    owner_counter: std::rc::Rc<std::cell::Cell<u64>>,
+    /// Hitbox state of the ACTIVE board's scroll area, filled at prepaint
+    /// by the [`OwnerHitbox`] wrapper around [`ScrollCapture`] and read by
+    /// the scroll router at event time. Updated on every board render.
+    board_owner: std::rc::Rc<std::cell::RefCell<OwnerHitState>>,
+    /// Whether the Space key is currently held (wave 7). Tracked via
+    /// key down/up events on the canvas region; requires canvas focus.
+    space_held: bool,
+    /// Whether a pan drag is currently in progress (wave 7).
+    pan_active: bool,
+    /// Which mouse button started the current pan drag.
+    pan_button: Option<MouseButton>,
+    /// Last mouse position during the current pan drag (window coords).
+    pan_last_position: Option<gpui_kit::Point<gpui_kit::Pixels>>,
+    /// Time of the last handled PinchEvent (wave 7). Used to suppress
+    /// the duplicate Ctrl+ScrollEvent that some platforms emit for the
+    /// same physical trackpad pinch, preventing double zoom.
+    last_pinch_instant: Option<std::time::Instant>,
+    /// Board path captured when a pan drag starts (wave 7). The pan
+    /// applies to this board for its entire duration, even if the active
+    /// tab changes mid-drag. Prevents pan migration to another board.
+    pan_board_path: Option<String>,
+    /// Retains the window-appearance observer registered in
+    /// [`CanvasView::new`]; dropping it would unsubscribe the callback.
+    /// Never read — the subscription's drop is the unsubscribe.
+    _appearance_subscription: Subscription,
+    /// Retains the canvas-blur subscription (wave 7). Clears gesture
+    /// state when the canvas loses focus (dialog, other view, etc.).
+    _blur_subscription: Subscription,
+    /// Retains the window-activation subscription (wave 7). Clears
+    /// gesture state when the window is deactivated by the OS.
+    _activation_subscription: Subscription,
 }
 
 impl CanvasView {
     /// Create the root view. Called once per window by
     /// [`gpui_kit::open_window`], which wraps it in the kit `Root`.
+    ///
+    /// System-following app appearance (wave 5): the gpui-component theme is
+    /// synced with the window's appearance once here, and a window-appearance
+    /// observer re-syncs it on every later appearance change. The observer's
+    /// [`Subscription`] is retained in the view; dropping it unsubscribes.
+    /// The theme change refreshes every window, so the chrome re-renders with
+    /// the new semantic tokens.
     ///
     /// Dev/test entry point: when the [`AUTO_OPEN_ENV`] environment variable
     /// is set, its value is treated as a project directory and opened at
@@ -291,6 +751,44 @@ impl CanvasView {
     /// `Root`'s component window state, which only exists after this
     /// constructor returns.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Theme::sync_system_appearance(Some(&mut *window), cx);
+        let appearance_subscription =
+            cx.observe_window_appearance(&mut *window, |_view, window, cx| {
+                Theme::sync_system_appearance(Some(window), cx);
+            });
+
+        // Wave 6: canvas-only keyboard zoom. Bindings are scoped to the
+        // canvas key context so they fire only while the canvas owns focus.
+        // `cmd` is the platform modifier (Cmd on macOS); `ctrl` is bound
+        // alongside for Windows/Linux and for users who prefer it on macOS.
+        // Both `=` and `shift-=` are bound for zoom in because on a US
+        // keyboard `+` is Shift+=.
+        cx.bind_keys([
+            KeyBinding::new("cmd-=", ZoomIn, Some(CANVAS_KEY_CONTEXT)),
+            KeyBinding::new("ctrl-=", ZoomIn, Some(CANVAS_KEY_CONTEXT)),
+            KeyBinding::new("cmd-shift-=", ZoomIn, Some(CANVAS_KEY_CONTEXT)),
+            KeyBinding::new("ctrl-shift-=", ZoomIn, Some(CANVAS_KEY_CONTEXT)),
+            KeyBinding::new("cmd--", ZoomOut, Some(CANVAS_KEY_CONTEXT)),
+            KeyBinding::new("ctrl--", ZoomOut, Some(CANVAS_KEY_CONTEXT)),
+            KeyBinding::new("cmd-0", ZoomReset, Some(CANVAS_KEY_CONTEXT)),
+            KeyBinding::new("ctrl-0", ZoomReset, Some(CANVAS_KEY_CONTEXT)),
+            KeyBinding::new("cmd-shift-0", ZoomFit, Some(CANVAS_KEY_CONTEXT)),
+            KeyBinding::new("ctrl-shift-0", ZoomFit, Some(CANVAS_KEY_CONTEXT)),
+        ]);
+
+        let canvas_focus = cx.focus_handle().tab_stop(true);
+
+        // Wave 7: clear gesture state when the canvas loses focus or the
+        // window is deactivated, so space_held/pan_active never go stale.
+        let blur_subscription = cx.on_blur(&canvas_focus, window, |view, _window, cx| {
+            view.clear_gesture_state(cx);
+        });
+        let activation_subscription = cx.observe_window_activation(window, |view, window, cx| {
+            if !window.is_window_active() {
+                view.clear_gesture_state(cx);
+            }
+        });
+
         if let Some(dir) = std::env::var_os(AUTO_OPEN_ENV) {
             let result = try_open_project(Path::new(&dir));
             cx.spawn_in(window, async move |this, cx| {
@@ -307,6 +805,22 @@ impl CanvasView {
         Self {
             project: None,
             tabs: BoardTabs::empty(),
+            viewports: ViewportStore::new(),
+            canvas_focus,
+            scroll_handles: std::collections::HashMap::new(),
+            frame_scroll_handles: std::cell::RefCell::new(std::collections::HashMap::new()),
+            project_generation: 0,
+            owner_counter: std::rc::Rc::new(std::cell::Cell::new(0)),
+            board_owner: std::rc::Rc::new(std::cell::RefCell::new(OwnerHitState::default())),
+            space_held: false,
+            pan_active: false,
+            pan_button: None,
+            pan_last_position: None,
+            last_pinch_instant: None,
+            pan_board_path: None,
+            _appearance_subscription: appearance_subscription,
+            _blur_subscription: blur_subscription,
+            _activation_subscription: activation_subscription,
         }
     }
 
@@ -326,9 +840,32 @@ impl CanvasView {
             OpenProjectResult::Opened(loaded) => {
                 // Re-opening rebuilds the tabs from the new workspace and
                 // resets the active tab to the first board. A failed open
-                // never reaches this arm, so the previous project and tabs
-                // stay untouched.
+                // never reaches this arm, so the previous project, tabs,
+                // viewport and scroll state stay untouched.
                 self.tabs.reset(&loaded.workspace);
+                self.viewports.reset();
+                self.scroll_handles.clear();
+                // Project-generation boundary: bump the generation and
+                // drop every inner scroll handle so a newly opened project
+                // cannot inherit frame scroll state through colliding
+                // board/placement/node ids.
+                self.project_generation += 1;
+                self.frame_scroll_handles.borrow_mut().clear();
+                // Wave 7: clear gesture state on successful project open
+                // so a drag/pinch cannot migrate to another project.
+                self.space_held = false;
+                self.pan_active = false;
+                self.pan_button = None;
+                self.pan_last_position = None;
+                self.pan_board_path = None;
+                self.last_pinch_instant = None;
+                // Pre-create a retained ScrollHandle per board so rendering
+                // can read them without mutation; each board's scroll offset
+                // is preserved independently across tab switches.
+                for (board_path, _) in &loaded.workspace.boards {
+                    self.scroll_handles
+                        .insert(board_path.clone(), ScrollHandle::new());
+                }
                 self.project = Some(loaded);
                 true
             }
@@ -394,6 +931,556 @@ impl CanvasView {
         })
         .detach();
     }
+
+    /// The board path of the active tab, if any.
+    fn active_board_path(&self) -> Option<&str> {
+        self.tabs.active_path()
+    }
+
+    /// Get or create the scroll handle for a board path. Each board has
+    /// its own retained `ScrollHandle`, so the scroll offset is preserved
+    /// independently per board when switching tabs. Handles are
+    /// pre-created on project open; this is a fallback for safety.
+    fn scroll_handle_for(&mut self, board_path: &str) -> ScrollHandle {
+        self.scroll_handles
+            .entry(board_path.to_string())
+            .or_insert_with(ScrollHandle::new)
+            .clone()
+    }
+
+    /// Read-only access to a board's scroll handle. Returns `None` if the
+    /// handle has not been created (should not happen after a project
+    /// open, which pre-creates handles for all boards).
+    fn scroll_handle_read(&self, board_path: &str) -> Option<ScrollHandle> {
+        self.scroll_handles.get(board_path).cloned()
+    }
+
+    /// Zoom in one keyboard step (next stop above the current scale),
+    /// preserving the viewport center where geometry permits.
+    fn zoom_in(&mut self, _: &ZoomIn, _window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_zoom(|v| v.zoom_in(), cx);
+    }
+
+    /// Zoom out one keyboard step (previous stop below the current scale),
+    /// preserving the viewport center where geometry permits.
+    fn zoom_out(&mut self, _: &ZoomOut, _window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_zoom(|v| v.zoom_out(), cx);
+    }
+
+    /// Reset the zoom to 100%, preserving the viewport center where
+    /// geometry permits.
+    fn zoom_reset(&mut self, _: &ZoomReset, _window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_zoom(|v| v.reset(), cx);
+    }
+
+    /// Fit the board content into the canvas viewport. Needs the resolved
+    /// scroll-container bounds, which are only available after layout; when
+    /// the action fires before the first paint, the fit is deferred to the
+    /// next frame via `window.on_next_frame`.
+    fn zoom_fit(&mut self, _: &ZoomFit, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.active_board_path().map(str::to_string) else {
+            return;
+        };
+        let scroll_handle = self.scroll_handle_for(&path);
+        let bounds = scroll_handle.bounds();
+        let vw = bounds.size.width.as_f32();
+        let vh = bounds.size.height.as_f32();
+        if vw <= 0.0 || vh <= 0.0 {
+            // Bounds not resolved yet: defer to after the next frame.
+            let weak = cx.weak_entity();
+            window.on_next_frame(move |_window, cx| {
+                let _ = weak.update(cx, |view, cx| {
+                    view.zoom_fit_deferred(&path, cx);
+                });
+            });
+            return;
+        }
+        self.apply_fit(&path, vw, vh, cx);
+    }
+
+    /// Deferred fit: bounds are now resolved; recompute and apply. Checks
+    /// that the captured board is still the active tab — a tab switch
+    /// before the callback runs must not apply stale fit/offset behavior.
+    fn zoom_fit_deferred(&mut self, path: &str, cx: &mut Context<Self>) {
+        if self.active_board_path() != Some(path) {
+            return;
+        }
+        let scroll_handle = self.scroll_handle_for(path);
+        let bounds = scroll_handle.bounds();
+        let vw = bounds.size.width.as_f32();
+        let vh = bounds.size.height.as_f32();
+        if vw <= 0.0 || vh <= 0.0 {
+            return;
+        }
+        self.apply_fit(path, vw, vh, cx);
+    }
+
+    /// Apply a scale transition that preserves the viewport center.
+    /// Reads the current scale and scroll offset, computes the new scale
+    /// and the anchor-preserving offset, then applies both.
+    fn apply_zoom(
+        &mut self,
+        transition: impl FnOnce(&mut Viewport) -> f32,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = self.active_board_path().map(str::to_string) else {
+            return;
+        };
+        let old_scale = self.viewports.get_or_default(&path).scale();
+        let viewport = self.viewports.get_or_create(&path);
+        let new_scale = transition(viewport);
+        if new_scale == old_scale {
+            return;
+        }
+        let scroll_handle = self.scroll_handle_for(&path);
+        // Anchor-preserving offset: keep the viewport center on the same
+        // content point. Bounds may be zero before the first paint; in that
+        // case skip the offset adjustment (the next zoom will correct it).
+        let bounds = scroll_handle.bounds();
+        let vw = bounds.size.width.as_f32();
+        let vh = bounds.size.height.as_f32();
+        if vw > 0.0 && vh > 0.0 {
+            let offset = scroll_handle.offset();
+            let (nx, ny) = Viewport::anchor_preserving_offset(
+                old_scale,
+                new_scale,
+                vw,
+                vh,
+                offset.x.as_f32(),
+                offset.y.as_f32(),
+            );
+            scroll_handle.set_offset(gpui_kit::point(gpui_kit::px(nx), gpui_kit::px(ny)));
+        }
+        cx.notify();
+    }
+
+    /// Apply fit-to-content for the board at `path`: compute the fit scale
+    /// from the unscaled content bounds and the resolved viewport size,
+    /// set the scale, and reset the scroll offset to the top-left.
+    fn apply_fit(&mut self, path: &str, viewport_w: f32, viewport_h: f32, cx: &mut Context<Self>) {
+        let Some((_, board)) = self
+            .project
+            .as_ref()
+            .and_then(|p| p.workspace.boards.iter().find(|(bp, _)| bp == path))
+        else {
+            return;
+        };
+        let rects = board_canvas::placement_rects(&self.project.as_ref().unwrap().workspace, board);
+        let (content_w, content_h) = board_canvas::content_bounds(&rects);
+        let viewport = self.viewports.get_or_create(path);
+        viewport.fit(content_w, content_h, viewport_w, viewport_h);
+        // Show the fitted content from the top-left; GPUI clamps the offset
+        // to [-max_offset, 0], so a fitted (non-overflowing) content sits
+        // at offset (0, 0).
+        let scroll_handle = self.scroll_handle_for(path);
+        scroll_handle.set_offset(gpui_kit::point(gpui_kit::px(0.0), gpui_kit::px(0.0)));
+        cx.notify();
+    }
+
+    // ------------------------------------------------------------------
+    // Wave 7: mouse and trackpad gestures
+    // ------------------------------------------------------------------
+
+    /// Convert a window-coordinate point to scroll-viewport-local
+    /// coordinates using the scroll handle's resolved bounds.
+    /// Returns `None` if bounds are not yet resolved (zero size) or if
+    /// the point is outside the scroll viewport bounds.
+    fn window_to_viewport_local(
+        &self,
+        board_path: &str,
+        window_point: gpui_kit::Point<gpui_kit::Pixels>,
+    ) -> Option<(f32, f32)> {
+        let handle = self.scroll_handle_read(board_path)?;
+        let bounds = handle.bounds();
+        let w = bounds.size.width.as_f32();
+        let h = bounds.size.height.as_f32();
+        if w <= 0.0 || h <= 0.0 {
+            return None;
+        }
+        // Only convert if the point is inside the scroll viewport.
+        // This prevents Ctrl+scroll over chrome (title bar, tabs,
+        // dialogs) from zooming/consuming the board event.
+        if !bounds.contains(&window_point) {
+            return None;
+        }
+        Some((
+            window_point.x.as_f32() - bounds.origin.x.as_f32(),
+            window_point.y.as_f32() - bounds.origin.y.as_f32(),
+        ))
+    }
+
+    /// Apply a zoom transition anchored at a viewport-local screen point
+    /// (wave 7). Computes the new scale, then the anchor-preserving offset.
+    fn apply_zoom_at_anchor(
+        &mut self,
+        board_path: &str,
+        anchor_x: f32,
+        anchor_y: f32,
+        new_scale: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let old_scale = self.viewports.get_or_default(board_path).scale();
+        if new_scale == old_scale {
+            return;
+        }
+        self.viewports
+            .get_or_create(board_path)
+            .set_scale(new_scale);
+        let scroll_handle = self.scroll_handle_for(board_path);
+        let offset = scroll_handle.offset();
+        let (nx, ny) = Viewport::anchor_preserving_offset_at(
+            old_scale,
+            new_scale,
+            anchor_x,
+            anchor_y,
+            offset.x.as_f32(),
+            offset.y.as_f32(),
+        );
+        scroll_handle.set_offset(gpui_kit::point(gpui_kit::px(nx), gpui_kit::px(ny)));
+        cx.notify();
+    }
+
+    /// Route a scroll (wheel/trackpad) event to its single owner in the
+    /// capture phase (wave 7 zoom, Wave A2 routing).
+    ///
+    /// Wave A2 policy: each physical scroll gesture has exactly one owner,
+    /// selected by VISIBLE hit-testing ([`scroll_router::select_owner`]) —
+    /// Ctrl/Cmd + wheel keeps board zoom precedence; otherwise the topmost
+    /// inner frame scroller whose VISIBLE region (bounds ∩ ancestor clip
+    /// masks, paint order and occlusion per GPUI's hit test) contains the
+    /// event position wins; otherwise the board owns the gesture (board
+    /// background and non-scrolling frame content); where nothing visible
+    /// is under the pointer (app chrome) there is no owner.
+    ///
+    /// Returns `true` when the event was handled — zoom, or a manual scroll
+    /// applied to the selected owner's handle — in which case `ScrollCapture`
+    /// stops propagation so NO native scroll handler runs (no inner+outer
+    /// double scroll, and no board movement at an inner scroller's limit).
+    /// Returns `false` only where nothing visible is under the pointer
+    /// (app chrome or an occluded region), letting the event propagate
+    /// untouched.
+    ///
+    /// Manual scrolling replicates GPUI's native per-axis distribution
+    /// exactly ([`scroll_router::native_axis_delta`], gpui-0.3.0
+    /// `src/elements/div.rs:3478-3502` under the current defaults
+    /// `restrict_scroll_to_axis = false` / `allow_concurrent_scroll =
+    /// false`) and clamps to `[-max_offset, 0]`; `cx.notify()` keeps the
+    /// paint-driven scrollbar show-on-scroll intact.
+    ///
+    /// A Ctrl+ScrollEvent arriving within [`PINCH_SCROLL_SUPPRESS_WINDOW`]
+    /// of a handled PinchEvent is consumed (returns `true`) without zooming
+    /// to prevent double zoom on platforms that emit both for one pinch.
+    fn handle_scroll_capture(
+        &mut self,
+        event: &ScrollEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(path) = self.active_board_path().map(str::to_string) else {
+            return false;
+        };
+        let zoom_modifier = event.modifiers.control || event.modifiers.platform;
+
+        // Visible hit-testing (Wave A2): GPUI's own hit test intersects
+        // each hitbox with its content mask (ancestor clipping) and walks
+        // hitboxes in reverse paint order with BlockMouse occlusion, so a
+        // candidate is hovered only when its VISIBLE region contains the
+        // event position. Stale entries of inactive boards keep hitbox
+        // ids from older frames, which can never appear in the current
+        // frame's hit test; the board-path filter keeps them out anyway.
+        let board_hovered = self
+            .board_owner
+            .borrow()
+            .hitbox
+            .as_ref()
+            .is_some_and(|hitbox| hitbox.is_hovered_at(event.position, window));
+        let mut hovered_inners: Vec<(String, u64)> = Vec::new();
+        {
+            let registry = self.frame_scroll_handles.borrow();
+            for (key, entry) in registry.iter() {
+                if entry.board_path != path {
+                    continue;
+                }
+                let state = entry.owner.borrow();
+                if let Some(hitbox) = &state.hitbox
+                    && hitbox.is_hovered_at(event.position, window)
+                {
+                    hovered_inners.push((key.clone(), state.sequence));
+                }
+            }
+        }
+        let Some(owner) =
+            scroll_router::select_owner(zoom_modifier, board_hovered, &hovered_inners)
+        else {
+            // No visible owner (app chrome or an occluded region):
+            // propagate untouched, so events over the title bar, tabs or
+            // dialogs are never consumed and never change scale/offset.
+            return false;
+        };
+
+        if zoom_modifier {
+            // Board zoom precedence (wave 7): anchor at the cursor inside
+            // the board viewport. The owner selection above already
+            // guarantees the position is inside the viewport.
+            let Some((anchor_x, anchor_y)) = self.window_to_viewport_local(&path, event.position)
+            else {
+                return false;
+            };
+            // Suppress duplicate Ctrl+ScrollEvent from a trackpad pinch.
+            if let Some(last) = self.last_pinch_instant {
+                if last.elapsed() < PINCH_SCROLL_SUPPRESS_WINDOW {
+                    return true; // consume to prevent double zoom
+                }
+            }
+            let old_scale = self.viewports.get_or_default(&path).scale();
+            let new_scale = match event.delta {
+                ScrollDelta::Lines(delta) => Viewport::wheel_zoom_scale_lines(old_scale, delta.y),
+                ScrollDelta::Pixels(delta) => {
+                    Viewport::wheel_zoom_scale_pixels(old_scale, delta.y.as_f32())
+                }
+            };
+            if new_scale == old_scale {
+                // Already at the clamp limit; still consume to prevent native scroll.
+                return true;
+            }
+            self.apply_zoom_at_anchor(&path, anchor_x, anchor_y, new_scale, cx);
+            return true;
+        }
+
+        // Single-owner manual scroll: resolve the selected owner's handle
+        // and overflow axis, then apply the native axis distribution.
+        let (handle, mode) = match &owner {
+            scroll_router::ScrollOwner::Board => (
+                self.scroll_handle_for(&path),
+                frame_render::OverflowMode::ScrollBoth,
+            ),
+            scroll_router::ScrollOwner::Inner(key) => {
+                let entry = self
+                    .frame_scroll_handles
+                    .borrow()
+                    .get(key)
+                    .map(|entry| (entry.handle.clone(), entry.mode));
+                let Some(entry) = entry else {
+                    // The registry entry vanished mid-gesture (project
+                    // open resets it): consume without scrolling so no
+                    // native handler can double-scroll either.
+                    return true;
+                };
+                entry
+            }
+        };
+        let delta = event.delta.pixel_delta(window.line_height());
+        let (dx, dy) = scroll_router::native_axis_delta(mode, delta.x.as_f32(), delta.y.as_f32());
+        let offset = handle.offset();
+        let max = handle.max_offset();
+        let (nx, ny) = scroll_router::clamped_offset(
+            (offset.x.as_f32(), offset.y.as_f32()),
+            (dx, dy),
+            (max.x.as_f32(), max.y.as_f32()),
+        );
+        handle.set_offset(gpui_kit::point(gpui_kit::px(nx), gpui_kit::px(ny)));
+        // Notify so the next frame's prepaint applies the offset and the
+        // paint-driven scrollbar show-on-scroll (gpui-base detects the
+        // handle offset change during prepaint) stays intact.
+        cx.notify();
+        true
+    }
+
+    /// Handle a pinch gesture event on the canvas region (wave 7).
+    ///
+    /// Zooms at the pinch center. Positive delta zooms in, negative zooms
+    /// out. Records the event time to suppress the duplicate
+    /// Ctrl+ScrollEvent that some platforms emit for the same pinch.
+    fn handle_pinch(&mut self, event: &PinchEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        // Only act on active phases of the gesture.
+        if event.phase == gpui_kit::TouchPhase::Ended
+            || event.phase == gpui_kit::TouchPhase::Cancelled
+        {
+            return;
+        }
+        let Some(path) = self.active_board_path().map(str::to_string) else {
+            return;
+        };
+        let Some((anchor_x, anchor_y)) = self.window_to_viewport_local(&path, event.position)
+        else {
+            return;
+        };
+        self.last_pinch_instant = Some(std::time::Instant::now());
+        let old_scale = self.viewports.get_or_default(&path).scale();
+        let new_scale = Viewport::pinch_zoom_scale(old_scale, event.delta);
+        if new_scale != old_scale {
+            self.apply_zoom_at_anchor(&path, anchor_x, anchor_y, new_scale, cx);
+        }
+        // Pinch is always a zoom gesture: consume it so it does not also
+        // trigger native scrolling.
+        cx.stop_propagation();
+    }
+
+    /// Handle mouse down on the canvas region (wave 7).
+    ///
+    /// Middle-button drag starts a pan. Left-button drag starts a pan only
+    /// when Space is held and the canvas owns focus. Ordinary left-drag
+    /// without Space does not pan.
+    fn handle_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = self.active_board_path().map(str::to_string) else {
+            return;
+        };
+        let wants_pan = match event.button {
+            MouseButton::Middle => true,
+            MouseButton::Left => self.space_held && self.canvas_focus.is_focused(window),
+            _ => false,
+        };
+        if !wants_pan {
+            return;
+        }
+        self.pan_active = true;
+        self.pan_button = Some(event.button);
+        self.pan_last_position = Some(event.position);
+        // Capture the board path at pan start so a tab switch mid-drag
+        // cannot migrate the pan to another board.
+        self.pan_board_path = Some(path);
+        // Focus the canvas so subsequent key events (e.g. Space release)
+        // are delivered to this region.
+        self.canvas_focus.focus(window, cx);
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    /// Handle mouse move on the root view (wave 7).
+    ///
+    /// Registered on the root div (which is always hovered) so pan tracking
+    /// continues even when the pointer leaves the canvas region. Applies
+    /// the pan delta to the active board's scroll offset. Also detects and
+    /// clears a stuck pan state if the pressed button is no longer down.
+    fn handle_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.pan_active {
+            return;
+        }
+        // Stuck-state detection: if the button that started the pan is no
+        // longer pressed (mouse-up was missed, e.g. focus loss), clear it.
+        if event.pressed_button != self.pan_button {
+            self.pan_active = false;
+            self.pan_button = None;
+            self.pan_last_position = None;
+            self.pan_board_path = None;
+            cx.notify();
+            return;
+        }
+        let Some(last) = self.pan_last_position else {
+            self.pan_last_position = Some(event.position);
+            return;
+        };
+        let dx = event.position.x.as_f32() - last.x.as_f32();
+        let dy = event.position.y.as_f32() - last.y.as_f32();
+        self.pan_last_position = Some(event.position);
+        if dx == 0.0 && dy == 0.0 {
+            return;
+        }
+        // Use the board path captured at pan start, NOT the active tab,
+        // so a tab switch mid-drag cannot migrate the pan.
+        let Some(path) = self.pan_board_path.clone() else {
+            self.pan_active = false;
+            self.pan_button = None;
+            self.pan_last_position = None;
+            cx.notify();
+            return;
+        };
+        let scroll_handle = self.scroll_handle_for(&path);
+        let offset = scroll_handle.offset();
+        let (nx, ny) = Viewport::pan_offset(offset.x.as_f32(), offset.y.as_f32(), dx, dy);
+        scroll_handle.set_offset(gpui_kit::point(gpui_kit::px(nx), gpui_kit::px(ny)));
+        cx.notify();
+    }
+
+    /// Handle mouse up on the root view (wave 7).
+    ///
+    /// Registered on the root div (always hovered) so the pan state is
+    /// cleared even when the pointer is released outside the canvas.
+    /// Always clears pan state for the matching button, preventing a
+    /// stuck drag after mouse-up, focus loss, or gesture cancellation.
+    fn handle_mouse_up(
+        &mut self,
+        event: &MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.pan_active {
+            return;
+        }
+        if self.pan_button == Some(event.button) {
+            self.pan_active = false;
+            self.pan_button = None;
+            self.pan_last_position = None;
+            self.pan_board_path = None;
+            cx.notify();
+        }
+    }
+
+    /// Handle key down on the canvas region (wave 7).
+    ///
+    /// Tracks the Space key for Space+left-drag panning. Only fires while
+    /// the canvas owns focus (key context).
+    fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.keystroke.key.as_str() == "space" && !self.space_held {
+            self.space_held = true;
+            cx.notify();
+        }
+    }
+
+    /// Handle key up on the canvas region (wave 7).
+    ///
+    /// Clears the Space key state. Also clears any active pan when Space
+    /// is released, so a Space+left-drag pan ends cleanly.
+    fn handle_key_up(&mut self, event: &KeyUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.key.as_str() == "space" && self.space_held {
+            self.space_held = false;
+            // If a Space+left-drag pan is active, end it.
+            if self.pan_active && self.pan_button == Some(MouseButton::Left) {
+                self.pan_active = false;
+                self.pan_button = None;
+                self.pan_last_position = None;
+                self.pan_board_path = None;
+            }
+            cx.notify();
+        }
+    }
+
+    /// Clear all gesture state (wave 7). Called on canvas blur, window
+    /// deactivation, tab switch, and successful project open so that
+    /// space_held, pan_active, pan_button, pan_last_position,
+    /// pan_board_path and last_pinch_instant never go stale.
+    fn clear_gesture_state(&mut self, cx: &mut Context<Self>) {
+        let changed = self.space_held
+            || self.pan_active
+            || self.pan_button.is_some()
+            || self.pan_last_position.is_some()
+            || self.pan_board_path.is_some()
+            || self.last_pinch_instant.is_some();
+        self.space_held = false;
+        self.pan_active = false;
+        self.pan_button = None;
+        self.pan_last_position = None;
+        self.pan_board_path = None;
+        self.last_pinch_instant = None;
+        if changed {
+            cx.notify();
+        }
+    }
 }
 
 /// Show an error alert dialog with the given title and message.
@@ -409,7 +1496,11 @@ fn show_error_dialog(window: &mut Window, cx: &mut App, title: &str, message: &s
 }
 
 impl Render for CanvasView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The app theme's semantic color tokens: every chrome color in this
+        // view and in the board canvas reads from here, so the chrome follows
+        // the system-following appearance. IR content colors never do.
+        let colors = cx.theme().semantic_tokens().colors;
         let title_bar = TitleBar::new().child(Label::new(APP_TITLE)).child(
             Button::new("open-project")
                 .label("Open")
@@ -417,11 +1508,34 @@ impl Render for CanvasView {
                     this.open_project(window, cx);
                 })),
         );
-        let mut root = div().flex().flex_col().size_full().child(title_bar);
+        let mut root = div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(colors.background)
+            // Wave 7: pan tracking on the root div (always hovered) so
+            // mouse move/up events are received even when the pointer
+            // leaves the canvas region during a drag.
+            .on_mouse_move(cx.listener(|this, event, window, cx| {
+                this.handle_mouse_move(event, window, cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, event, window, cx| {
+                    this.handle_mouse_up(event, window, cx);
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Middle,
+                cx.listener(|this, event, window, cx| {
+                    this.handle_mouse_up(event, window, cx);
+                }),
+            )
+            .child(title_bar);
         if self.project.is_some() {
             root = root
                 .child(self.board_tab_bar(cx))
-                .child(self.board_content());
+                .child(self.board_content(window, cx, &colors));
         } else {
             root = root.child(div().flex_1().p_4().child(Label::new(
                 "No project open. Click the Open button to load a project.",
@@ -432,10 +1546,28 @@ impl Render for CanvasView {
 }
 
 impl CanvasView {
+    /// Select a board tab by index (wave 7 production method).
+    ///
+    /// Owns the full selection flow: updates `BoardTabs::active`, clears
+    /// gesture state on successful selection (so a drag/pinch cannot
+    /// migrate to another board), and notifies. Out-of-range indices are
+    /// ignored and do NOT clear gesture state.
+    ///
+    /// Used by both the TabBar `on_click` listener and production tests,
+    /// ensuring the test exercises the same code path as the UI.
+    pub fn select_board(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.tabs.select(index) {
+            // Wave 7: clear gesture state on tab switch so a
+            // drag/pinch cannot migrate to another board.
+            self.clear_gesture_state(cx);
+        }
+        cx.notify();
+    }
+
     /// The [`TabBar`] with one tab per board of the open project, in
     /// `workspace.boards` order. The bar is controlled: `selected_index`
     /// mirrors [`BoardTabs::active`], and clicks flow back through
-    /// [`BoardTabs::select`].
+    /// [`CanvasView::select_board`].
     fn board_tab_bar(&self, cx: &mut Context<Self>) -> TabBar {
         TabBar::new("board-tabs")
             .selected_index(self.tabs.active())
@@ -446,16 +1578,26 @@ impl CanvasView {
                     .map(|label| Tab::new().label(label.clone())),
             )
             .on_click(cx.listener(|this, index, _, cx| {
-                this.tabs.select(*index);
-                cx.notify();
+                this.select_board(*index, cx);
             }))
     }
 
-    /// The active board's canvas (wave 3): placements as positioned
-    /// rectangles inside a scrollable container. Falls back to a plain
-    /// hint when the project has no boards or the active tab's board path
-    /// does not resolve to a loaded board.
-    fn board_content(&self) -> impl IntoElement {
+    /// The active board's canvas: placements as positioned rectangles
+    /// inside a scrollable container, with wave-6 zoom, focus and scroll
+    /// handling. Falls back to a plain hint when the project has no boards
+    /// or the active tab's board path does not resolve to a loaded board.
+    ///
+    /// `colors` are the app theme's semantic color tokens, threaded in so
+    /// the board canvas can paint its editor chrome (viewport surround,
+    /// grid, placement outlines and labels) without reaching into the
+    /// context itself. IR content colors resolve inside the canvas from the
+    /// project's IR theme/mode only.
+    fn board_content(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        colors: &ColorTokens,
+    ) -> impl IntoElement {
         match (&self.project, self.tabs.active_path()) {
             (Some(project), Some(path)) => {
                 match project
@@ -464,9 +1606,9 @@ impl CanvasView {
                     .iter()
                     .find(|(board_path, _)| board_path == path)
                 {
-                    Some((_, board)) => {
-                        board_canvas::render_board_canvas(project, board).into_any_element()
-                    }
+                    Some((_, board)) => self
+                        .render_board_canvas(project, board, path, window, cx, colors)
+                        .into_any_element(),
                     None => div()
                         .flex_1()
                         .p_4()
@@ -480,6 +1622,213 @@ impl CanvasView {
                 .child(Label::new("This project has no boards."))
                 .into_any_element(),
         }
+    }
+
+    /// Render the board canvas for wave 6+: a focusable, key-context-scoped
+    /// region holding a scroll container whose content geometry is scaled
+    /// by the board's viewport zoom. The canvas region carries the zoom
+    /// `on_action` handlers and a semantic focus ring; clicking it focuses
+    /// it. Title bar, tabs and dialogs are outside this region and stay at
+    /// fixed scale.
+    ///
+    /// Wave 9: each resolved placement renders its frame root as real
+    /// structural content inside the placement outline
+    /// ([`frame_render`]); unresolved placements keep the wave-3 rectangle,
+    /// label and indicator behavior ([`board_canvas::placement_rect_element`]).
+    fn render_board_canvas(
+        &self,
+        project: &LoadedProject,
+        board: &crate::Board,
+        board_path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        colors: &ColorTokens,
+    ) -> impl IntoElement {
+        let viewport = self.viewports.get_or_default(board_path);
+        let scale = viewport.scale();
+
+        let rects = board_canvas::placement_rects(&project.workspace, board);
+        let (content_w, content_h) = board_canvas::content_bounds(&rects);
+        let scaled_content_w = content_w * scale;
+        let scaled_content_h = content_h * scale;
+        // Editor-owned app chrome: the board canvas content background is
+        // the semantic `background` token, so it follows the system
+        // appearance. The IR no longer carries a board background.
+        let board_bg = board_canvas::board_background(colors);
+        let board_bg_rgba: Rgba = board_bg.into();
+
+        let mut content = div()
+            .relative()
+            .w(gpui_kit::px(scaled_content_w))
+            .h(gpui_kit::px(scaled_content_h))
+            .bg(board_bg);
+
+        if let Some(grid) = &board.grid {
+            if grid.visible && grid.size > 0 {
+                content = content.children(board_canvas::grid_lines(
+                    grid.size as f32 * scale,
+                    scaled_content_w,
+                    scaled_content_h,
+                    board_canvas::grid_color(board_bg_rgba, colors),
+                ));
+            }
+        }
+
+        content = content.children(board.frames.iter().zip(rects.iter()).map(
+            |(placement, rect)| {
+                let fill = board_canvas::surface_fill(project, placement)
+                    .unwrap_or(board_canvas::SURFACE_FILL_FALLBACK);
+                let scaled = board_canvas::scale_rect(rect, scale);
+                let frame = project
+                    .workspace
+                    .frames
+                    .iter()
+                    .find(|(path, _)| path == &placement.frame)
+                    .map(|(_, frame)| frame);
+                match (rect.resolved, frame) {
+                    (true, Some(frame)) => {
+                        // Wave 9: evaluate and render the frame root inside
+                        // the placement, scaled by the canvas zoom. Every
+                        // emitted id is namespaced by the placement prefix
+                        // (project generation + board path + placement id).
+                        let id_prefix = frame_render::placement_id_prefix(
+                            self.project_generation,
+                            board_path,
+                            &placement.id,
+                        );
+                        let ctx = eval::EvalContext::new(
+                            &project.workspace,
+                            &project.themes,
+                            &placement.frame,
+                            frame,
+                            Some(placement),
+                        );
+                        let mut diags = diagnostics::RenderDiagnostics::new();
+                        let plan = frame_render::plan_frame(&ctx, scale, &id_prefix, &mut diags);
+                        log_render_diagnostics(&diags, &id_prefix);
+                        let rendered = {
+                            let mut entries = self.frame_scroll_handles.borrow_mut();
+                            let mut registry = frame_render::ScrollRegistry {
+                                entries: &mut entries,
+                                board_path,
+                                owner_counter: self.owner_counter.clone(),
+                            };
+                            frame_render::emit_node(
+                                &plan,
+                                &frame_render::ParentCtx::Viewport,
+                                &mut registry,
+                            )
+                        };
+                        board_canvas::placement_frame_element(
+                            &scaled, fill, colors, rendered, &id_prefix,
+                        )
+                    }
+                    _ => {
+                        let id_prefix = frame_render::placement_id_prefix(
+                            self.project_generation,
+                            board_path,
+                            &placement.id,
+                        );
+                        board_canvas::placement_rect_element(&scaled, fill, colors, &id_prefix)
+                    }
+                }
+            },
+        ));
+
+        // Per-board scroll handle: each board retains its own ScrollHandle
+        // keyed by stable board path, so switching tabs restores that
+        // board's own offset. The ElementId is namespaced by project
+        // generation + board path (length-prefixed, separator-safe) so
+        // GPUI does not share element state across boards or project
+        // reopens. Handles are pre-created on project open; fall back to
+        // a fresh handle if somehow missing.
+        let scroll_handle = self
+            .scroll_handle_read(board_path)
+            .unwrap_or_else(ScrollHandle::new);
+        let scroll_element_id =
+            frame_render::board_scroll_element_id(self.project_generation, board_path);
+        let scroll_area = div()
+            .id(scroll_element_id)
+            .flex_1()
+            .overflow_scroll()
+            .track_scroll(&scroll_handle)
+            .bg(colors.background)
+            .child(content);
+
+        let is_focused = self.canvas_focus.is_focused(window);
+
+        // Wave 7/A2: ScrollCapture wraps the scroll area; its capture-phase
+        // listener routes every scroll event to a single owner (Wave A2)
+        // or to board zoom (wave 7) and stops propagation when handled, so
+        // no native scroll handler runs for a routed event. Events outside
+        // the board viewport return false and propagate untouched.
+        let weak_view = cx.weak_entity();
+        let scroll_capture = ScrollCapture::new(scroll_area, move |event, window, cx| {
+            weak_view
+                .update(cx, |view, cx| view.handle_scroll_capture(event, window, cx))
+                .unwrap_or(false)
+        });
+        // Wave A2: the OwnerHitbox wrapper registers the board scroll
+        // area's visible-region hitbox for the router at prepaint.
+        let scroll_capture = OwnerHitbox::new(
+            scroll_capture,
+            self.board_owner.clone(),
+            self.owner_counter.clone(),
+        );
+
+        let mut canvas_region = div()
+            .id("board-canvas-region")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .track_focus(&self.canvas_focus)
+            .key_context(CANVAS_KEY_CONTEXT)
+            .on_action(cx.listener(|this, action: &ZoomIn, window, cx| {
+                this.zoom_in(action, window, cx);
+            }))
+            .on_action(cx.listener(|this, action: &ZoomOut, window, cx| {
+                this.zoom_out(action, window, cx);
+            }))
+            .on_action(cx.listener(|this, action: &ZoomReset, window, cx| {
+                this.zoom_reset(action, window, cx);
+            }))
+            .on_action(cx.listener(|this, action: &ZoomFit, window, cx| {
+                this.zoom_fit(action, window, cx);
+            }))
+            // Wave 7: mouse and trackpad gesture handlers.
+            .on_pinch(cx.listener(|this, event, window, cx| {
+                this.handle_pinch(event, window, cx);
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event, window, cx| {
+                    this.handle_mouse_down(event, window, cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(|this, event, window, cx| {
+                    this.handle_mouse_down(event, window, cx);
+                }),
+            )
+            .on_key_down(cx.listener(|this, event, window, cx| {
+                this.handle_key_down(event, window, cx);
+            }))
+            .on_key_up(cx.listener(|this, event, window, cx| {
+                this.handle_key_up(event, window, cx);
+            }))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.canvas_focus.focus(window, cx);
+                cx.notify();
+            }))
+            .child(scroll_capture);
+
+        if is_focused {
+            canvas_region = canvas_region.border_2().border_color(colors.ring);
+        }
+
+        canvas_region
     }
 }
 
@@ -783,5 +2132,3009 @@ mod tests {
             other => panic!("expected ValidationBlocked, got {other:?}"),
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Production UI integration tests for wave 6. These run only when the
+    /// `driver` cargo feature is enabled (which pulls in gpui-kit's
+    /// `test-support` module via `gpui-kit/driver`). They mount the real
+    /// `CanvasView` through `gpui_kit::open_window`, load a project through
+    /// the production open-result path, focus the production canvas, and
+    /// dispatch real key events.
+    ///
+    /// Run with: `cargo test --features driver`
+    #[cfg(all(test, feature = "driver"))]
+    mod production_tests {
+        use super::*;
+        use gpui_kit::test::TestWindowExt as _;
+        use gpui_kit::{
+            AppContext as _, Bounds, InputEvent as _, KeyDownEvent, KeyUpEvent, Keystroke,
+            TestAppContext, WindowBounds, WindowOptions, point, px, size,
+        };
+        use std::path::{Path, PathBuf};
+
+        /// Helper: open a headless window with the real CanvasView, load
+        /// the project directory through the production open-result path,
+        /// and return the window handle and view entity.
+        async fn open_project_dir(
+            cx: &mut TestAppContext,
+            dir: PathBuf,
+        ) -> (gpui_kit::AnyWindowHandle, gpui_kit::Entity<CanvasView>) {
+            cx.update(gpui_kit::init);
+            let (handle, view) = cx
+                .update(move |cx| {
+                    gpui_kit::open_window(
+                        WindowOptions {
+                            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                                Default::default(),
+                                size(px(1400.0), px(900.0)),
+                            ))),
+                            ..Default::default()
+                        },
+                        cx,
+                        move |window, cx| {
+                            let view = cx.new(|cx| CanvasView::new(window, cx));
+                            // Load the project synchronously through the production path.
+                            let result = try_open_project(&dir);
+                            view.update(cx, |v, cx| {
+                                v.apply_open_result(window, cx, result);
+                            });
+                            view
+                        },
+                    )
+                })
+                .await
+                .expect("open test window");
+            (handle.into(), view)
+        }
+
+        /// Helper: open a headless window with the real CanvasView, load
+        /// hello_tabs_proto through the production open-result path, and
+        /// return the window handle and view entity.
+        async fn open_hello_project(
+            cx: &mut TestAppContext,
+        ) -> (gpui_kit::AnyWindowHandle, gpui_kit::Entity<CanvasView>) {
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("examples/hello_tabs_proto")
+                .to_path_buf();
+            open_project_dir(cx, dir).await
+        }
+
+        /// Dispatch a key down + key up through a direct KeyDownEvent with
+        /// `prefer_character_input: false`, avoiding `with_simulated_ime()`.
+        /// This is the enter/tab branch of gpui-kit's `press_key`
+        /// (src/test.rs:531) applied to an arbitrary keystroke.
+        fn dispatch_key_direct(
+            window: &mut gpui_kit::Window,
+            keystroke_str: &str,
+            cx: &mut gpui_kit::App,
+        ) {
+            let keystroke = Keystroke::parse_with_os(keystroke_str, cx.platform_info().os)
+                .expect("valid keystroke");
+            window.dispatch_event(
+                KeyDownEvent {
+                    keystroke: keystroke.clone(),
+                    is_held: false,
+                    prefer_character_input: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                KeyUpEvent {
+                    keystroke: keystroke.clone(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+        }
+
+        /// Test 1: Fit through the actual Cmd+Shift+0 key binding on the
+        /// production CanvasView. The test must fail if the key binding or
+        /// handler is broken.
+        #[gpui_kit::test]
+        async fn cmd_shift_0_dispatches_production_fit(cx: &mut TestAppContext) {
+            let (window_handle, view) = open_hello_project(cx).await;
+
+            cx.update_window(window_handle, |_any_view, window, cx| {
+                window.render_frame(cx);
+
+                // Focus the production canvas.
+                view.update(cx, |v, cx| {
+                    v.canvas_focus.focus(window, cx);
+                    cx.notify();
+                });
+                window.render_frame(cx);
+
+                // Set a non-fit scale so the fit action has an observable effect.
+                // Use 2.0 (zoomed in) which clearly differs from the fit scale.
+                view.update(cx, |v, cx| {
+                    v.viewports
+                        .get_or_create("hello.board.json")
+                        .set_scale(2.0);
+                    cx.notify();
+                });
+                window.render_frame(cx);
+
+                let scale_before = view
+                    .read(cx)
+                    .viewports
+                    .get_or_default("hello.board.json")
+                    .scale();
+                assert_eq!(scale_before, 2.0, "precondition: scale is 2.0");
+
+                // Independently compute the expected fit scale from the
+                // production view's resolved scroll bounds.
+                let expected_fit = view.update(cx, |v, _cx| {
+                    let project = v.project.as_ref().expect("project loaded");
+                    let (_, board) = project
+                        .workspace
+                        .boards
+                        .iter()
+                        .find(|(p, _)| p == "hello.board.json")
+                        .expect("hello board");
+                    let rects = board_canvas::placement_rects(&project.workspace, board);
+                    let (cw, ch) = board_canvas::content_bounds(&rects);
+                    let handle = v
+                        .scroll_handle_read("hello.board.json")
+                        .expect("scroll handle exists");
+                    let bounds = handle.bounds();
+                    let vw = bounds.size.width.as_f32();
+                    let vh = bounds.size.height.as_f32();
+                    assert!(vw > 0.0 && vh > 0.0, "scroll bounds must be resolved");
+                    Viewport::fit_scale(cw, ch, vw, vh)
+                });
+                assert!(
+                    expected_fit != 2.0,
+                    "fit scale must differ from 2.0 for this test to be meaningful, got {expected_fit}"
+                );
+
+                // Dispatch the actual Cmd+Shift+0 key through a direct
+                // KeyDownEvent (not dispatch_keystroke/with_simulated_ime).
+                dispatch_key_direct(window, "cmd-shift-0", cx);
+                window.render_frame(cx);
+
+                // Assert the production ViewportStore scale equals the
+                // independently computed fit.
+                let scale_after = view
+                    .read(cx)
+                    .viewports
+                    .get_or_default("hello.board.json")
+                    .scale();
+                assert_eq!(
+                    scale_after, expected_fit,
+                    "Cmd+Shift+0 should set scale to fit ({expected_fit}), got {scale_after}"
+                );
+
+                // Assert the active board offset is reset to (0, 0).
+                let offset = view.update(cx, |v, _cx| {
+                    v.scroll_handle_read("hello.board.json")
+                        .expect("handle")
+                        .offset()
+                });
+                assert_eq!(offset.x.as_f32(), 0.0, "fit resets offset.x to 0");
+                assert_eq!(offset.y.as_f32(), 0.0, "fit resets offset.y to 0");
+            })
+            .unwrap();
+        }
+
+        /// Test 2: Per-board scale and offset preserved through the
+        /// production view across tab switches. Uses distinct nonzero
+        /// offsets and different scales for Hello and List, switches tabs
+        /// through the production tab-selection path, and asserts the
+        /// production state is restored. Catches the old single-handle
+        /// shared-ElementId implementation.
+        #[gpui_kit::test]
+        async fn per_board_scale_and_offset_preserved_production(cx: &mut TestAppContext) {
+            let (window_handle, view) = open_hello_project(cx).await;
+
+            cx.update_window(window_handle, |_any_view, window, cx| {
+                window.render_frame(cx);
+
+                // Arrange distinct scales and nonzero offsets per board.
+                // Each board must be rendered at its scale before its
+                // offset is set, so the ScrollHandle's max_offset reflects
+                // the scaled content size and does not clamp the offset.
+
+                // Hello is active: set scale 3.0, render, then set offset.
+                view.update(cx, |v, cx| {
+                    v.viewports.get_or_create("hello.board.json").set_scale(3.0);
+                    cx.notify();
+                });
+                window.render_frame(cx);
+                view.update(cx, |v, cx| {
+                    let hh = v.scroll_handle_for("hello.board.json");
+                    hh.set_offset(point(px(-200.0), px(-100.0)));
+                    cx.notify();
+                });
+                window.render_frame(cx);
+
+                // Switch to List through the production tab-selection path.
+                view.update(cx, |v, cx| {
+                    assert!(v.tabs.select(1), "select List tab");
+                    cx.notify();
+                });
+                window.render_frame(cx);
+
+                // List is now active: set scale 2.0, render, then set offset.
+                view.update(cx, |v, cx| {
+                    v.viewports.get_or_create("list.board.json").set_scale(2.0);
+                    cx.notify();
+                });
+                window.render_frame(cx);
+                view.update(cx, |v, cx| {
+                    let lh = v.scroll_handle_for("list.board.json");
+                    lh.set_offset(point(px(-400.0), px(-300.0)));
+                    cx.notify();
+                });
+                window.render_frame(cx);
+
+                // Assert List's production state: scale 2.0, offset (-400, -300).
+                view.update(cx, |v, cx| {
+                    assert_eq!(v.tabs.active_path(), Some("list.board.json"));
+                    assert_eq!(v.viewports.get_or_default("list.board.json").scale(), 2.0);
+                    let lh = v.scroll_handle_read("list.board.json").unwrap();
+                    assert_eq!(lh.offset().x.as_f32(), -400.0);
+                    assert_eq!(lh.offset().y.as_f32(), -300.0);
+                    cx.notify();
+                });
+                window.render_frame(cx);
+
+                // Switch back to Hello through the production tab-selection path.
+                view.update(cx, |v, cx| {
+                    assert!(v.tabs.select(0), "select Hello tab");
+                    cx.notify();
+                });
+                window.render_frame(cx);
+
+                // Assert Hello's production state is restored: scale 3.0, offset (-200, -100).
+                view.update(cx, |v, cx| {
+                    assert_eq!(v.tabs.active_path(), Some("hello.board.json"));
+                    assert_eq!(v.viewports.get_or_default("hello.board.json").scale(), 3.0);
+                    let hh = v.scroll_handle_read("hello.board.json").unwrap();
+                    assert_eq!(hh.offset().x.as_f32(), -200.0);
+                    assert_eq!(hh.offset().y.as_f32(), -100.0);
+                    cx.notify();
+                });
+                window.render_frame(cx);
+
+                // Switch to List again and assert List's state is still preserved.
+                view.update(cx, |v, cx| {
+                    assert!(v.tabs.select(1));
+                    cx.notify();
+                });
+                window.render_frame(cx);
+                view.update(cx, |v, cx| {
+                    assert_eq!(v.viewports.get_or_default("list.board.json").scale(), 2.0);
+                    let lh = v.scroll_handle_read("list.board.json").unwrap();
+                    assert_eq!(lh.offset().x.as_f32(), -400.0);
+                    cx.notify();
+                });
+            })
+            .unwrap();
+        }
+
+        /// Test 3: Successful project open clears both scale and offset
+        /// state; failed open preserves them — at the production-state layer.
+        #[gpui_kit::test]
+        async fn project_open_reset_and_failed_open_preserves_production(cx: &mut TestAppContext) {
+            let (window_handle, view) = open_hello_project(cx).await;
+
+            cx.update_window(window_handle, |_any_view, window, cx| {
+                window.render_frame(cx);
+
+                view.update(cx, |v, cx| {
+                    // Set state on Hello.
+                    v.viewports.get_or_create("hello.board.json").set_scale(3.0);
+                    let hh = v.scroll_handle_for("hello.board.json");
+                    hh.set_offset(point(px(-500.0), px(-400.0)));
+                    assert_eq!(v.viewports.len(), 1);
+                    assert_eq!(v.scroll_handles.len(), 2); // pre-created on open
+
+                    // Failed open: malformed project directory.
+                    let bad_dir = std::env::temp_dir().join("proto-wave6-bad-prod-test");
+                    std::fs::create_dir_all(&bad_dir).unwrap();
+                    std::fs::write(bad_dir.join("project.json"), "{ not json").unwrap();
+                    let result = try_open_project(&bad_dir);
+                    let applied = v.apply_open_result(window, cx, result);
+                    assert!(!applied, "failed open should not apply");
+
+                    // State must be untouched.
+                    assert_eq!(v.viewports.get_or_default("hello.board.json").scale(), 3.0);
+                    let hh = v.scroll_handle_read("hello.board.json").unwrap();
+                    assert_eq!(hh.offset().x.as_f32(), -500.0);
+                    assert_eq!(v.viewports.len(), 1);
+                    assert_eq!(v.scroll_handles.len(), 2);
+                    let _ = std::fs::remove_dir_all(&bad_dir);
+
+                    // Successful open of a different project: resets all state.
+                    let catalog_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("examples/component_catalog_proto");
+                    let result = try_open_project(&catalog_dir);
+                    let applied = v.apply_open_result(window, cx, result);
+                    assert!(applied, "successful open should apply");
+
+                    // All state reset: viewports empty, scroll handles
+                    // re-created only for the new project's boards (1 board).
+                    assert_eq!(v.viewports.len(), 0, "viewports cleared");
+                    assert_eq!(v.scroll_handles.len(), 1, "only catalog board handle");
+                    assert!(
+                        v.scroll_handle_read("hello.board.json").is_none(),
+                        "old board handle cleared"
+                    );
+                    cx.notify();
+                });
+                window.render_frame(cx);
+            })
+            .unwrap();
+        }
+
+        // ------------------------------------------------------------------
+        // Wave 7: mouse and trackpad gesture production tests
+        // ------------------------------------------------------------------
+
+        /// Get the scroll viewport bounds (window coords) for a board.
+        fn scroll_bounds(
+            view: &gpui_kit::Entity<CanvasView>,
+            cx: &gpui_kit::App,
+            board_path: &str,
+        ) -> Bounds<gpui_kit::Pixels> {
+            view.read(cx)
+                .scroll_handle_read(board_path)
+                .expect("scroll handle exists")
+                .bounds()
+        }
+
+        /// Dispatch a ScrollEvent through the window at the given position
+        /// with the given modifiers and delta.
+        fn dispatch_scroll(
+            window: &mut gpui_kit::Window,
+            position: gpui_kit::Point<gpui_kit::Pixels>,
+            modifiers: gpui_kit::Modifiers,
+            delta: gpui_kit::ScrollDelta,
+            cx: &mut gpui_kit::App,
+        ) -> gpui_kit::DispatchEventResult {
+            window.dispatch_event(
+                gpui_kit::ScrollEvent {
+                    position,
+                    delta,
+                    modifiers,
+                    ..Default::default()
+                }
+                .to_platform_input(),
+                cx,
+            )
+        }
+
+        /// Dispatch a PinchEvent through the window at the given position.
+        fn dispatch_pinch(
+            window: &mut gpui_kit::Window,
+            position: gpui_kit::Point<gpui_kit::Pixels>,
+            delta: f32,
+            cx: &mut gpui_kit::App,
+        ) {
+            window.dispatch_event(
+                gpui_kit::PinchEvent {
+                    position,
+                    delta,
+                    ..Default::default()
+                }
+                .to_platform_input(),
+                cx,
+            );
+        }
+
+        /// Dispatch a MouseDownEvent through the window.
+        fn dispatch_mouse_down(
+            window: &mut gpui_kit::Window,
+            button: gpui_kit::MouseButton,
+            position: gpui_kit::Point<gpui_kit::Pixels>,
+            modifiers: gpui_kit::Modifiers,
+            cx: &mut gpui_kit::App,
+        ) {
+            window.dispatch_event(
+                gpui_kit::MouseDownEvent {
+                    button,
+                    position,
+                    modifiers,
+                    ..Default::default()
+                }
+                .to_platform_input(),
+                cx,
+            );
+        }
+
+        /// Dispatch a MouseMoveEvent through the window.
+        fn dispatch_mouse_move(
+            window: &mut gpui_kit::Window,
+            position: gpui_kit::Point<gpui_kit::Pixels>,
+            pressed_button: Option<gpui_kit::MouseButton>,
+            modifiers: gpui_kit::Modifiers,
+            cx: &mut gpui_kit::App,
+        ) {
+            window.dispatch_event(
+                gpui_kit::MouseMoveEvent {
+                    position,
+                    pressed_button,
+                    modifiers,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        }
+
+        /// Dispatch a MouseUpEvent through the window.
+        fn dispatch_mouse_up(
+            window: &mut gpui_kit::Window,
+            button: gpui_kit::MouseButton,
+            position: gpui_kit::Point<gpui_kit::Pixels>,
+            modifiers: gpui_kit::Modifiers,
+            cx: &mut gpui_kit::App,
+        ) {
+            window.dispatch_event(
+                gpui_kit::MouseUpEvent {
+                    button,
+                    position,
+                    modifiers,
+                    ..Default::default()
+                }
+                .to_platform_input(),
+                cx,
+            );
+        }
+
+        /// Test 4: Ctrl+ScrollEvent zooms at the cursor position on the
+        /// production CanvasView, preserving the content point under the
+        /// cursor. Also asserts that an unmodified ScrollEvent does NOT
+        /// change the scale (native scroll is left to GPUI).
+        #[gpui_kit::test]
+        async fn ctrl_scroll_zooms_at_cursor_production(cx: &mut TestAppContext) {
+            let (window_handle, view) = open_hello_project(cx).await;
+
+            cx.update_window(window_handle, |_any_view, window, cx| {
+                window.render_frame(cx);
+
+                // Focus the canvas so key context is active.
+                view.update(cx, |v, cx| {
+                    v.canvas_focus.focus(window, cx);
+                    cx.notify();
+                });
+                window.render_frame(cx);
+
+                // Set scale 2.0 so the content overflows both axes, making
+                // the anchor-preserving offset observable on both axes.
+                // Also set a known negative offset.
+                view.update(cx, |v, cx| {
+                    v.viewports.get_or_create("hello.board.json").set_scale(2.0);
+                    let h = v.scroll_handle_for("hello.board.json");
+                    h.set_offset(point(px(-100.0), px(-100.0)));
+                    cx.notify();
+                });
+                window.render_frame(cx);
+
+                // Get the scroll viewport bounds to compute a cursor position.
+                let bounds = scroll_bounds(&view, cx, "hello.board.json");
+                assert!(
+                    bounds.size.width.as_f32() > 0.0,
+                    "scroll bounds must be resolved"
+                );
+                // Cursor at 1/4 width, 1/3 height from the top-left of the
+                // scroll viewport (an arbitrary anchor, not the center).
+                let anchor_window = point(
+                    px(bounds.origin.x.as_f32() + bounds.size.width.as_f32() * 0.25),
+                    px(bounds.origin.y.as_f32() + bounds.size.height.as_f32() / 3.0),
+                );
+
+                // Precondition: scale is 2.0, offset is (-100, -100).
+                let scale_before = view
+                    .read(cx)
+                    .viewports
+                    .get_or_default("hello.board.json")
+                    .scale();
+                assert_eq!(scale_before, 2.0);
+                let offset_before = view.update(cx, |v, _cx| {
+                    v.scroll_handle_read("hello.board.json")
+                        .expect("handle")
+                        .offset()
+                });
+                assert_eq!(offset_before.x.as_f32(), -100.0);
+                assert_eq!(offset_before.y.as_f32(), -100.0);
+
+                // Dispatch Ctrl+scroll up (negative delta.y = zoom in) at the
+                // cursor. Use Lines delta of -3 (one notch up).
+                // At scale 2.0, one notch up (factor 1.1) gives 2.2.
+                let ctrl = gpui_kit::Modifiers {
+                    control: true,
+                    ..Default::default()
+                };
+                dispatch_scroll(
+                    window,
+                    anchor_window,
+                    ctrl,
+                    gpui_kit::ScrollDelta::Lines(point(-3.0, -3.0)),
+                    cx,
+                );
+                window.render_frame(cx);
+
+                // Assert scale increased (1 notch up = 1.1x: 2.0 * 1.1 = 2.2).
+                let scale_after = view
+                    .read(cx)
+                    .viewports
+                    .get_or_default("hello.board.json")
+                    .scale();
+                assert!(
+                    scale_after > 2.0,
+                    "Ctrl+scroll up should zoom in, got scale {scale_after}"
+                );
+                assert!(
+                    (scale_after - 2.2).abs() < 0.001,
+                    "expected ~2.2 scale, got {scale_after}"
+                );
+
+                // Assert the offset was adjusted to preserve the anchor.
+                // Anchor local coords:
+                let anchor_local_x = bounds.size.width.as_f32() * 0.25;
+                let anchor_local_y = bounds.size.height.as_f32() / 3.0;
+                // Anchor content at old scale 2.0, offset (-100, -100):
+                //   anchor_content = (anchor_local - offset) / old_scale
+                //                  = (anchor_local + 100) / 2.0
+                // New offset at scale 2.2:
+                //   new_offset = anchor_local - anchor_content * 2.2
+                let anchor_content_x = (anchor_local_x - (-100.0)) / 2.0;
+                let anchor_content_y = (anchor_local_y - (-100.0)) / 2.0;
+                let expected_ox = anchor_local_x - anchor_content_x * 2.2;
+                let expected_oy = anchor_local_y - anchor_content_y * 2.2;
+                let offset = view.update(cx, |v, _cx| {
+                    v.scroll_handle_read("hello.board.json")
+                        .expect("handle")
+                        .offset()
+                });
+                assert!(
+                    (offset.x.as_f32() - expected_ox).abs() < 1.0,
+                    "offset.x {offset:?} expected ~{expected_ox}"
+                );
+                assert!(
+                    (offset.y.as_f32() - expected_oy).abs() < 1.0,
+                    "offset.y {offset:?} expected ~{expected_oy}"
+                );
+
+                // Now dispatch an UNMODIFIED scroll event. Scale must not change.
+                let scale_before_unmodified = scale_after;
+                dispatch_scroll(
+                    window,
+                    anchor_window,
+                    gpui_kit::Modifiers::none(),
+                    gpui_kit::ScrollDelta::Lines(point(0.0, 3.0)),
+                    cx,
+                );
+                window.render_frame(cx);
+                let scale_after_unmodified = view
+                    .read(cx)
+                    .viewports
+                    .get_or_default("hello.board.json")
+                    .scale();
+                assert_eq!(
+                    scale_after_unmodified, scale_before_unmodified,
+                    "unmodified scroll must not change zoom scale"
+                );
+            })
+            .unwrap();
+        }
+
+        /// Test 5: PinchEvent zooms at the pinch center on the production
+        /// CanvasView. Positive delta zooms in, negative zooms out.
+        #[gpui_kit::test]
+        async fn pinch_zooms_at_center_production(cx: &mut TestAppContext) {
+            let (window_handle, view) = open_hello_project(cx).await;
+
+            cx.update_window(window_handle, |_any_view, window, cx| {
+                window.render_frame(cx);
+
+                let bounds = scroll_bounds(&view, cx, "hello.board.json");
+                assert!(bounds.size.width.as_f32() > 0.0);
+                // Pinch center at the viewport center.
+                let pinch_center = point(
+                    px(bounds.origin.x.as_f32() + bounds.size.width.as_f32() / 2.0),
+                    px(bounds.origin.y.as_f32() + bounds.size.height.as_f32() / 2.0),
+                );
+
+                let scale_before = view
+                    .read(cx)
+                    .viewports
+                    .get_or_default("hello.board.json")
+                    .scale();
+                assert_eq!(scale_before, 1.0);
+
+                // Positive delta 0.2 = +20% zoom in.
+                dispatch_pinch(window, pinch_center, 0.2, cx);
+                window.render_frame(cx);
+
+                let scale_after = view
+                    .read(cx)
+                    .viewports
+                    .get_or_default("hello.board.json")
+                    .scale();
+                assert!(
+                    (scale_after - 1.2).abs() < 0.001,
+                    "pinch +0.2 should give scale 1.2, got {scale_after}"
+                );
+
+                // Negative delta -0.1 = -10% zoom out from 1.2 → 1.08.
+                dispatch_pinch(window, pinch_center, -0.1, cx);
+                window.render_frame(cx);
+                let scale_after2 = view
+                    .read(cx)
+                    .viewports
+                    .get_or_default("hello.board.json")
+                    .scale();
+                assert!(
+                    (scale_after2 - 1.08).abs() < 0.001,
+                    "pinch -0.1 from 1.2 should give 1.08, got {scale_after2}"
+                );
+            })
+            .unwrap();
+        }
+
+        /// Test 6: Middle-button drag pans the active board on the
+        /// production CanvasView. Asserts the scroll offset changes by
+        /// the drag delta.
+        #[gpui_kit::test]
+        async fn middle_drag_pans_production(cx: &mut TestAppContext) {
+            let (window_handle, view) = open_hello_project(cx).await;
+
+            cx.update_window(window_handle, |_any_view, window, cx| {
+                window.render_frame(cx);
+
+                // Set a scale > 1 so the content overflows and offset can move.
+                view.update(cx, |v, cx| {
+                    v.viewports.get_or_create("hello.board.json").set_scale(2.0);
+                    cx.notify();
+                });
+                window.render_frame(cx);
+
+                let bounds = scroll_bounds(&view, cx, "hello.board.json");
+                assert!(bounds.size.width.as_f32() > 0.0);
+                let start = point(
+                    px(bounds.origin.x.as_f32() + 100.0),
+                    px(bounds.origin.y.as_f32() + 100.0),
+                );
+                let end = point(
+                    px(bounds.origin.x.as_f32() + 160.0),
+                    px(bounds.origin.y.as_f32() + 140.0),
+                );
+
+                // Precondition: offset is (0, 0).
+                let offset_before = view.update(cx, |v, _cx| {
+                    v.scroll_handle_read("hello.board.json")
+                        .expect("handle")
+                        .offset()
+                });
+                assert_eq!(offset_before.x.as_f32(), 0.0);
+                assert_eq!(offset_before.y.as_f32(), 0.0);
+
+                // Middle-button down, move, up.
+                dispatch_mouse_down(
+                    window,
+                    gpui_kit::MouseButton::Middle,
+                    start,
+                    gpui_kit::Modifiers::none(),
+                    cx,
+                );
+                window.render_frame(cx);
+                dispatch_mouse_move(
+                    window,
+                    end,
+                    Some(gpui_kit::MouseButton::Middle),
+                    gpui_kit::Modifiers::none(),
+                    cx,
+                );
+                window.render_frame(cx);
+                dispatch_mouse_up(
+                    window,
+                    gpui_kit::MouseButton::Middle,
+                    end,
+                    gpui_kit::Modifiers::none(),
+                    cx,
+                );
+                window.render_frame(cx);
+
+                // Drag right 60, down 40 → offset should become (+60, +40).
+                // (Offset starts at 0, dragging right/down makes it less negative
+                // or positive — GPUI clamps to [-max_offset, 0], but since we
+                // started at 0 and content overflows at scale 2.0, the offset
+                // can go positive only if GPUI allows it. In practice GPUI
+                // clamps offset to <= 0, so dragging right from 0 keeps it at 0.
+                // To test panning properly, we should first scroll down/right
+                // to a negative offset, then drag further.)
+                // GPUI clamps offset to [-max_offset, 0]. Starting from (0,0),
+                // dragging right/down (positive delta) would make offset positive,
+                // which GPUI clamps to 0. So we need to first set a negative
+                // offset to observe panning. Let's verify the pan state was
+                // at least started and ended cleanly.
+                assert!(
+                    !view.read(cx).pan_active,
+                    "pan should be inactive after mouse up"
+                );
+                assert_eq!(
+                    view.read(cx).pan_button,
+                    None,
+                    "pan button should be cleared"
+                );
+
+                // Now test panning from a negative offset: set offset to (-100, -100),
+                // then middle-drag right/down by (60, 40) → offset should become (-40, -60).
+                view.update(cx, |v, cx| {
+                    let h = v.scroll_handle_for("hello.board.json");
+                    h.set_offset(point(px(-100.0), px(-100.0)));
+                    cx.notify();
+                });
+                window.render_frame(cx);
+
+                dispatch_mouse_down(
+                    window,
+                    gpui_kit::MouseButton::Middle,
+                    start,
+                    gpui_kit::Modifiers::none(),
+                    cx,
+                );
+                window.render_frame(cx);
+                dispatch_mouse_move(
+                    window,
+                    end,
+                    Some(gpui_kit::MouseButton::Middle),
+                    gpui_kit::Modifiers::none(),
+                    cx,
+                );
+                window.render_frame(cx);
+                dispatch_mouse_up(
+                    window,
+                    gpui_kit::MouseButton::Middle,
+                    end,
+                    gpui_kit::Modifiers::none(),
+                    cx,
+                );
+                window.render_frame(cx);
+
+                let offset_final = view.update(cx, |v, _cx| {
+                    v.scroll_handle_read("hello.board.json")
+                        .expect("handle")
+                        .offset()
+                });
+                // Drag delta is (+60, +40) from (-100, -100) → (-40, -60).
+                assert!(
+                    (offset_final.x.as_f32() - (-40.0)).abs() < 1.0,
+                    "offset.x {offset_final:?} expected ~-40"
+                );
+                assert!(
+                    (offset_final.y.as_f32() - (-60.0)).abs() < 1.0,
+                    "offset.y {offset_final:?} expected ~-60"
+                );
+            })
+            .unwrap();
+        }
+
+        /// Test 7: Space+left-drag pans the active board; left-drag without
+        /// Space does NOT pan (negative case). Also tests focus-loss cleanup.
+        #[gpui_kit::test]
+        async fn space_left_drag_pans_and_negative_cases_production(cx: &mut TestAppContext) {
+            let (window_handle, view) = open_hello_project(cx).await;
+
+            cx.update_window(window_handle, |_any_view, window, cx| {
+                window.render_frame(cx);
+
+                // Set scale > 1 and a negative offset so panning is observable.
+                view.update(cx, |v, cx| {
+                    v.viewports.get_or_create("hello.board.json").set_scale(2.0);
+                    let h = v.scroll_handle_for("hello.board.json");
+                    h.set_offset(point(px(-100.0), px(-100.0)));
+                    v.canvas_focus.focus(window, cx);
+                    cx.notify();
+                });
+                window.render_frame(cx);
+
+                let bounds = scroll_bounds(&view, cx, "hello.board.json");
+                assert!(bounds.size.width.as_f32() > 0.0);
+                let start = point(
+                    px(bounds.origin.x.as_f32() + 100.0),
+                    px(bounds.origin.y.as_f32() + 100.0),
+                );
+                let end = point(
+                    px(bounds.origin.x.as_f32() + 160.0),
+                    px(bounds.origin.y.as_f32() + 140.0),
+                );
+
+                // --- Negative case: left-drag WITHOUT Space must not pan. ---
+                dispatch_mouse_down(
+                    window,
+                    gpui_kit::MouseButton::Left,
+                    start,
+                    gpui_kit::Modifiers::none(),
+                    cx,
+                );
+                window.render_frame(cx);
+                dispatch_mouse_move(
+                    window,
+                    end,
+                    Some(gpui_kit::MouseButton::Left),
+                    gpui_kit::Modifiers::none(),
+                    cx,
+                );
+                window.render_frame(cx);
+                dispatch_mouse_up(
+                    window,
+                    gpui_kit::MouseButton::Left,
+                    end,
+                    gpui_kit::Modifiers::none(),
+                    cx,
+                );
+                window.render_frame(cx);
+
+                let offset_after_plain = view.update(cx, |v, _cx| {
+                    v.scroll_handle_read("hello.board.json")
+                        .expect("handle")
+                        .offset()
+                });
+                assert_eq!(
+                    offset_after_plain.x.as_f32(),
+                    -100.0,
+                    "left-drag without Space must not pan (x)"
+                );
+                assert_eq!(
+                    offset_after_plain.y.as_f32(),
+                    -100.0,
+                    "left-drag without Space must not pan (y)"
+                );
+                assert!(!view.read(cx).pan_active, "pan should not be active");
+
+                // --- Positive case: Space+left-drag MUST pan. ---
+                // Press Space (key down).
+                dispatch_key_direct(window, "space", cx);
+                // Note: dispatch_key_direct sends both down and up. We need
+                // only the key down to set space_held. Let's dispatch key down
+                // manually.
+                let space_keystroke = Keystroke::parse_with_os("space", cx.platform_info().os)
+                    .expect("valid space keystroke");
+                window.dispatch_event(
+                    KeyDownEvent {
+                        keystroke: space_keystroke.clone(),
+                        is_held: false,
+                        prefer_character_input: false,
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                window.render_frame(cx);
+
+                // Verify space_held is now true.
+                assert!(view.read(cx).space_held, "space_held should be true");
+
+                // Left-button down with Space held.
+                dispatch_mouse_down(
+                    window,
+                    gpui_kit::MouseButton::Left,
+                    start,
+                    gpui_kit::Modifiers::none(),
+                    cx,
+                );
+                window.render_frame(cx);
+                assert!(
+                    view.read(cx).pan_active,
+                    "pan should be active after Space+left down"
+                );
+
+                // Move.
+                dispatch_mouse_move(
+                    window,
+                    end,
+                    Some(gpui_kit::MouseButton::Left),
+                    gpui_kit::Modifiers::none(),
+                    cx,
+                );
+                window.render_frame(cx);
+
+                // Up.
+                dispatch_mouse_up(
+                    window,
+                    gpui_kit::MouseButton::Left,
+                    end,
+                    gpui_kit::Modifiers::none(),
+                    cx,
+                );
+                window.render_frame(cx);
+
+                // Release Space.
+                window.dispatch_event(
+                    KeyUpEvent {
+                        keystroke: space_keystroke.clone(),
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                window.render_frame(cx);
+
+                assert!(!view.read(cx).space_held, "space_held should be false");
+                assert!(!view.read(cx).pan_active, "pan should be inactive");
+
+                // Drag delta is (+60, +40) from (-100, -100) → (-40, -60).
+                let offset_final = view.update(cx, |v, _cx| {
+                    v.scroll_handle_read("hello.board.json")
+                        .expect("handle")
+                        .offset()
+                });
+                assert!(
+                    (offset_final.x.as_f32() - (-40.0)).abs() < 1.0,
+                    "offset.x {offset_final:?} expected ~-40"
+                );
+                assert!(
+                    (offset_final.y.as_f32() - (-60.0)).abs() < 1.0,
+                    "offset.y {offset_final:?} expected ~-60"
+                );
+
+                // --- Focus-loss cleanup: start a pan, then simulate a mouse
+                // move with no button pressed (stuck-state detection). ---
+                view.update(cx, |v, cx| {
+                    let h = v.scroll_handle_for("hello.board.json");
+                    h.set_offset(point(px(-100.0), px(-100.0)));
+                    cx.notify();
+                });
+                window.render_frame(cx);
+
+                // Press Space again and start a middle-drag pan.
+                window.dispatch_event(
+                    KeyDownEvent {
+                        keystroke: space_keystroke.clone(),
+                        is_held: false,
+                        prefer_character_input: false,
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                window.render_frame(cx);
+                dispatch_mouse_down(
+                    window,
+                    gpui_kit::MouseButton::Middle,
+                    start,
+                    gpui_kit::Modifiers::none(),
+                    cx,
+                );
+                window.render_frame(cx);
+                assert!(view.read(cx).pan_active, "pan should be active");
+
+                // Simulate stuck state: mouse move with NO button pressed
+                // (mouse-up was missed). The handler should detect and clear.
+                dispatch_mouse_move(
+                    window,
+                    end,
+                    None, // no button pressed — stuck state
+                    gpui_kit::Modifiers::none(),
+                    cx,
+                );
+                window.render_frame(cx);
+                assert!(
+                    !view.read(cx).pan_active,
+                    "stuck pan should be cleared by mouse move with no button"
+                );
+                assert_eq!(
+                    view.read(cx).pan_button,
+                    None,
+                    "pan button should be cleared"
+                );
+
+                // Release Space to clean up.
+                window.dispatch_event(
+                    KeyUpEvent {
+                        keystroke: space_keystroke,
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                window.render_frame(cx);
+            })
+            .unwrap();
+        }
+
+        /// Test 8: Per-board gesture-driven state is preserved across tab
+        /// switches. Set distinct scales/offsets on Hello and List via
+        /// gestures, switch tabs, and assert each board restores its own
+        /// state through the production view.
+        #[gpui_kit::test]
+        async fn per_board_gesture_state_preserved_production(cx: &mut TestAppContext) {
+            let (window_handle, view) = open_hello_project(cx).await;
+
+            cx.update_window(window_handle, |_any_view, window, cx| {
+                window.render_frame(cx);
+
+                // --- Hello: set scale 2.0 (content overflows both axes),
+                // then Ctrl+scroll to zoom further, then set a distinct offset. ---
+                view.update(cx, |v, cx| {
+                    v.viewports.get_or_create("hello.board.json").set_scale(2.0);
+                    cx.notify();
+                });
+                window.render_frame(cx);
+
+                let bounds_h = scroll_bounds(&view, cx, "hello.board.json");
+                let center_h = point(
+                    px(bounds_h.origin.x.as_f32() + bounds_h.size.width.as_f32() / 2.0),
+                    px(bounds_h.origin.y.as_f32() + bounds_h.size.height.as_f32() / 2.0),
+                );
+                let ctrl = gpui_kit::Modifiers {
+                    control: true,
+                    ..Default::default()
+                };
+                dispatch_scroll(
+                    window,
+                    center_h,
+                    ctrl,
+                    gpui_kit::ScrollDelta::Lines(point(-3.0, -3.0)),
+                    cx,
+                );
+                window.render_frame(cx);
+                let hello_scale = view
+                    .read(cx)
+                    .viewports
+                    .get_or_default("hello.board.json")
+                    .scale();
+                assert!(hello_scale > 2.0, "Hello should be zoomed in beyond 2.0");
+
+                // Set a distinct offset on Hello. Scale is now > 2.0 so
+                // content overflows both axes and the offset is not clamped.
+                view.update(cx, |v, cx| {
+                    let h = v.scroll_handle_for("hello.board.json");
+                    h.set_offset(point(px(-50.0), px(-30.0)));
+                    cx.notify();
+                });
+                window.render_frame(cx);
+
+                // --- Switch to List tab. ---
+                view.update(cx, |v, cx| {
+                    assert!(v.tabs.select(1), "select List tab");
+                    cx.notify();
+                });
+                window.render_frame(cx);
+
+                // --- List: set scale 2.0, pinch to zoom, then set a different offset. ---
+                view.update(cx, |v, cx| {
+                    v.viewports.get_or_create("list.board.json").set_scale(2.0);
+                    cx.notify();
+                });
+                window.render_frame(cx);
+
+                let bounds_l = scroll_bounds(&view, cx, "list.board.json");
+                let center_l = point(
+                    px(bounds_l.origin.x.as_f32() + bounds_l.size.width.as_f32() / 2.0),
+                    px(bounds_l.origin.y.as_f32() + bounds_l.size.height.as_f32() / 2.0),
+                );
+                dispatch_pinch(window, center_l, 0.5, cx);
+                window.render_frame(cx);
+                let list_scale = view
+                    .read(cx)
+                    .viewports
+                    .get_or_default("list.board.json")
+                    .scale();
+                assert!(list_scale > 2.0, "List should be zoomed in beyond 2.0");
+                assert!(
+                    (list_scale - hello_scale).abs() > 0.01,
+                    "Hello and List should have different scales"
+                );
+
+                view.update(cx, |v, cx| {
+                    let h = v.scroll_handle_for("list.board.json");
+                    h.set_offset(point(px(-200.0), px(-150.0)));
+                    cx.notify();
+                });
+                window.render_frame(cx);
+
+                // --- Switch back to Hello. Assert Hello's state is restored. ---
+                view.update(cx, |v, cx| {
+                    assert!(v.tabs.select(0), "select Hello tab");
+                    cx.notify();
+                });
+                window.render_frame(cx);
+
+                let hello_scale_restored = view
+                    .read(cx)
+                    .viewports
+                    .get_or_default("hello.board.json")
+                    .scale();
+                assert_eq!(
+                    hello_scale_restored, hello_scale,
+                    "Hello scale should be restored"
+                );
+                let hello_offset = view.update(cx, |v, _cx| {
+                    v.scroll_handle_read("hello.board.json")
+                        .expect("handle")
+                        .offset()
+                });
+                assert_eq!(hello_offset.x.as_f32(), -50.0, "Hello offset.x restored");
+                assert_eq!(hello_offset.y.as_f32(), -30.0, "Hello offset.y restored");
+
+                // --- Switch to List again. Assert List's state is restored. ---
+                view.update(cx, |v, cx| {
+                    assert!(v.tabs.select(1), "select List tab again");
+                    cx.notify();
+                });
+                window.render_frame(cx);
+
+                let list_scale_restored = view
+                    .read(cx)
+                    .viewports
+                    .get_or_default("list.board.json")
+                    .scale();
+                assert_eq!(
+                    list_scale_restored, list_scale,
+                    "List scale should be restored"
+                );
+                let list_offset = view.update(cx, |v, _cx| {
+                    v.scroll_handle_read("list.board.json")
+                        .expect("handle")
+                        .offset()
+                });
+                assert_eq!(list_offset.x.as_f32(), -200.0, "List offset.x restored");
+                assert_eq!(list_offset.y.as_f32(), -150.0, "List offset.y restored");
+            })
+            .unwrap();
+        }
+
+        // ------------------------------------------------------------------
+        // Wave 7 negative tests: out-of-bounds, focus-loss, tab-switch
+        // ------------------------------------------------------------------
+
+        /// Test 9: Ctrl+scroll at a point OUTSIDE the scroll viewport
+        /// (but inside the window, over chrome) must NOT zoom, NOT change
+        /// offset, and NOT consume propagation. Inside handled scroll
+        /// should still be consumed; unmodified inside scroll propagates.
+        #[gpui_kit::test]
+        async fn ctrl_scroll_outside_viewport_does_not_zoom_production(cx: &mut TestAppContext) {
+            let (window_handle, view) = open_hello_project(cx).await;
+
+            cx.update_window(window_handle, |_any_view, window, cx| {
+                window.render_frame(cx);
+
+                // Set a known scale and offset.
+                view.update(cx, |v, cx| {
+                    v.viewports.get_or_create("hello.board.json").set_scale(2.0);
+                    let h = v.scroll_handle_for("hello.board.json");
+                    h.set_offset(point(px(-100.0), px(-100.0)));
+                    cx.notify();
+                });
+                window.render_frame(cx);
+
+                let bounds = scroll_bounds(&view, cx, "hello.board.json");
+                assert!(bounds.size.width.as_f32() > 0.0);
+
+                // A point in the title bar area (above the scroll viewport).
+                // The title bar is at the top of the window, y < bounds.origin.y.
+                let outside_point = point(
+                    px(bounds.origin.x.as_f32() + 50.0),
+                    px(bounds.origin.y.as_f32() - 20.0), // above scroll viewport
+                );
+
+                let ctrl = gpui_kit::Modifiers {
+                    control: true,
+                    ..Default::default()
+                };
+                let scale_before = view
+                    .read(cx)
+                    .viewports
+                    .get_or_default("hello.board.json")
+                    .scale();
+                let offset_before = view.update(cx, |v, _cx| {
+                    v.scroll_handle_read("hello.board.json")
+                        .expect("handle")
+                        .offset()
+                });
+
+                // Dispatch Ctrl+scroll at the outside point.
+                // It must propagate (not consumed) and not change state.
+                let result_outside = dispatch_scroll(
+                    window,
+                    outside_point,
+                    ctrl,
+                    gpui_kit::ScrollDelta::Lines(point(-3.0, -3.0)),
+                    cx,
+                );
+                window.render_frame(cx);
+                assert!(
+                    result_outside.propagate,
+                    "Ctrl+scroll outside viewport must propagate (not be consumed)"
+                );
+
+                // Scale and offset must be unchanged.
+                let scale_after = view
+                    .read(cx)
+                    .viewports
+                    .get_or_default("hello.board.json")
+                    .scale();
+                assert_eq!(
+                    scale_after, scale_before,
+                    "Ctrl+scroll outside viewport must not change scale"
+                );
+                let offset_after = view.update(cx, |v, _cx| {
+                    v.scroll_handle_read("hello.board.json")
+                        .expect("handle")
+                        .offset()
+                });
+                assert_eq!(
+                    offset_after.x.as_f32(),
+                    offset_before.x.as_f32(),
+                    "Ctrl+scroll outside viewport must not change offset.x"
+                );
+                assert_eq!(
+                    offset_after.y.as_f32(),
+                    offset_before.y.as_f32(),
+                    "Ctrl+scroll outside viewport must not change offset.y"
+                );
+
+                // Now dispatch Ctrl+scroll at an INSIDE point — should zoom
+                // and must NOT propagate (consumed by ScrollCapture).
+                let inside_point = point(
+                    px(bounds.origin.x.as_f32() + bounds.size.width.as_f32() / 2.0),
+                    px(bounds.origin.y.as_f32() + bounds.size.height.as_f32() / 2.0),
+                );
+                let result_inside = dispatch_scroll(
+                    window,
+                    inside_point,
+                    ctrl,
+                    gpui_kit::ScrollDelta::Lines(point(-3.0, -3.0)),
+                    cx,
+                );
+                window.render_frame(cx);
+                assert!(
+                    !result_inside.propagate,
+                    "Ctrl+scroll inside viewport must NOT propagate (consumed for zoom)"
+                );
+                let scale_after_inside = view
+                    .read(cx)
+                    .viewports
+                    .get_or_default("hello.board.json")
+                    .scale();
+                assert!(
+                    scale_after_inside > scale_after,
+                    "Ctrl+scroll inside viewport should zoom in"
+                );
+
+                // Unmodified scroll inside the viewport is now ROUTED
+                // (Wave A2): the router consumes it (no propagation) and
+                // pans the board handle manually with GPUI's native axis
+                // distribution; the scale must not change.
+                view.update(cx, |v, cx| {
+                    v.viewports.get_or_create("hello.board.json").set_scale(2.0);
+                    let h = v.scroll_handle_for("hello.board.json");
+                    h.set_offset(point(px(-100.0), px(-100.0)));
+                    cx.notify();
+                });
+                window.render_frame(cx);
+                let scale_before_unmodified = view
+                    .read(cx)
+                    .viewports
+                    .get_or_default("hello.board.json")
+                    .scale();
+                let offset_before_unmodified = view.update(cx, |v, _cx| {
+                    v.scroll_handle_read("hello.board.json")
+                        .expect("handle")
+                        .offset()
+                });
+                let result_unmodified = dispatch_scroll(
+                    window,
+                    inside_point,
+                    gpui_kit::Modifiers::none(),
+                    gpui_kit::ScrollDelta::Lines(point(0.0, 3.0)),
+                    cx,
+                );
+                window.render_frame(cx);
+                assert!(
+                    !result_unmodified.propagate,
+                    "Unmodified scroll inside viewport is routed and consumed (Wave A2)"
+                );
+                let scale_after_unmodified = view
+                    .read(cx)
+                    .viewports
+                    .get_or_default("hello.board.json")
+                    .scale();
+                assert_eq!(
+                    scale_after_unmodified, scale_before_unmodified,
+                    "Unmodified scroll must not change scale"
+                );
+                let offset_after_unmodified = view.update(cx, |v, _cx| {
+                    v.scroll_handle_read("hello.board.json")
+                        .expect("handle")
+                        .offset()
+                });
+                assert!(
+                    offset_after_unmodified.y.as_f32() > offset_before_unmodified.y.as_f32(),
+                    "routed unmodified scroll pans the board handle (positive delta.y moves the offset toward 0)"
+                );
+            })
+            .unwrap();
+        }
+
+        /// Test 10: Start a middle-drag pan, then trigger the same cleanup
+        /// that the canvas-blur subscription performs (clear_gesture_state).
+        /// All gesture state must clear. A subsequent left-drag without
+        /// physically held Space must not pan.
+        ///
+        /// Note: the test harness cannot trigger GPUI focus-change events
+        /// (window.blur does not fire on_blur listeners in test mode), so
+        /// this test calls clear_gesture_state directly — the same method
+        /// the on_blur and observe_window_activation subscriptions call.
+        #[gpui_kit::test]
+        async fn focus_loss_clears_gesture_state_production(cx: &mut TestAppContext) {
+            let (window_handle, view) = open_hello_project(cx).await;
+
+            cx.update_window(window_handle, |_any_view, window, cx| {
+                window.render_frame(cx);
+
+                // Set scale 2.0 and focus the canvas.
+                view.update(cx, |v, cx| {
+                    v.viewports.get_or_create("hello.board.json").set_scale(2.0);
+                    v.canvas_focus.focus(window, cx);
+                    cx.notify();
+                });
+                window.render_frame(cx);
+
+                let bounds = scroll_bounds(&view, cx, "hello.board.json");
+                assert!(bounds.size.width.as_f32() > 0.0);
+                let start = point(
+                    px(bounds.origin.x.as_f32() + 100.0),
+                    px(bounds.origin.y.as_f32() + 100.0),
+                );
+
+                // Start a middle-drag pan.
+                dispatch_mouse_down(
+                    window,
+                    gpui_kit::MouseButton::Middle,
+                    start,
+                    gpui_kit::Modifiers::none(),
+                    cx,
+                );
+                window.render_frame(cx);
+                assert!(view.read(cx).pan_active, "pan should be active");
+
+                // Simulate what the canvas-blur subscription does:
+                // call clear_gesture_state directly.
+                view.update(cx, |v, cx| {
+                    v.clear_gesture_state(cx);
+                });
+                window.render_frame(cx);
+
+                // All gesture state must be cleared.
+                assert!(
+                    !view.read(cx).pan_active,
+                    "pan should be cleared after clear_gesture_state"
+                );
+                assert_eq!(
+                    view.read(cx).pan_button,
+                    None,
+                    "pan_button should be cleared"
+                );
+                assert!(
+                    view.read(cx).pan_last_position.is_none(),
+                    "pan_last_position should be cleared"
+                );
+                assert!(
+                    view.read(cx).pan_board_path.is_none(),
+                    "pan_board_path should be cleared"
+                );
+                assert!(!view.read(cx).space_held, "space_held should be cleared");
+
+                // Subsequent left-drag without Space must not pan.
+                let offset_before = view.update(cx, |v, _cx| {
+                    v.scroll_handle_read("hello.board.json")
+                        .expect("handle")
+                        .offset()
+                });
+                dispatch_mouse_down(
+                    window,
+                    gpui_kit::MouseButton::Left,
+                    start,
+                    gpui_kit::Modifiers::none(),
+                    cx,
+                );
+                window.render_frame(cx);
+                dispatch_mouse_move(
+                    window,
+                    point(px(start.x.as_f32() + 50.0), px(start.y.as_f32() + 50.0)),
+                    Some(gpui_kit::MouseButton::Left),
+                    gpui_kit::Modifiers::none(),
+                    cx,
+                );
+                window.render_frame(cx);
+                dispatch_mouse_up(
+                    window,
+                    gpui_kit::MouseButton::Left,
+                    point(px(start.x.as_f32() + 50.0), px(start.y.as_f32() + 50.0)),
+                    gpui_kit::Modifiers::none(),
+                    cx,
+                );
+                window.render_frame(cx);
+
+                let offset_after = view.update(cx, |v, _cx| {
+                    v.scroll_handle_read("hello.board.json")
+                        .expect("handle")
+                        .offset()
+                });
+                assert_eq!(
+                    offset_after.x.as_f32(),
+                    offset_before.x.as_f32(),
+                    "left-drag without Space after cleanup must not pan (x)"
+                );
+                assert_eq!(
+                    offset_after.y.as_f32(),
+                    offset_before.y.as_f32(),
+                    "left-drag without Space after cleanup must not pan (y)"
+                );
+            })
+            .unwrap();
+        }
+
+        /// Test 11: Start a drag on Hello, switch to List before mouse-up.
+        /// The drag must end and List's offset must not be changed by the
+        /// old drag. Also cover stale Space state across tab selection.
+        #[gpui_kit::test]
+        async fn tab_switch_during_drag_ends_pan_production(cx: &mut TestAppContext) {
+            let (window_handle, view) = open_hello_project(cx).await;
+
+            cx.update_window(window_handle, |_any_view, window, cx| {
+                window.render_frame(cx);
+
+                // Set scale 2.0 on both boards with distinct offsets.
+                view.update(cx, |v, cx| {
+                    v.viewports.get_or_create("hello.board.json").set_scale(2.0);
+                    v.viewports.get_or_create("list.board.json").set_scale(2.0);
+                    let hh = v.scroll_handle_for("hello.board.json");
+                    hh.set_offset(point(px(-100.0), px(-100.0)));
+                    let lh = v.scroll_handle_for("list.board.json");
+                    lh.set_offset(point(px(-200.0), px(-200.0)));
+                    v.canvas_focus.focus(window, cx);
+                    cx.notify();
+                });
+                window.render_frame(cx);
+
+                let bounds = scroll_bounds(&view, cx, "hello.board.json");
+                assert!(bounds.size.width.as_f32() > 0.0);
+                let start = point(
+                    px(bounds.origin.x.as_f32() + 100.0),
+                    px(bounds.origin.y.as_f32() + 100.0),
+                );
+
+                // Record Hello's offset before drag.
+                let hello_offset_before = view.update(cx, |v, _cx| {
+                    v.scroll_handle_read("hello.board.json")
+                        .expect("handle")
+                        .offset()
+                });
+
+                // Start a middle-drag pan on Hello.
+                dispatch_mouse_down(
+                    window,
+                    gpui_kit::MouseButton::Middle,
+                    start,
+                    gpui_kit::Modifiers::none(),
+                    cx,
+                );
+                window.render_frame(cx);
+                assert!(view.read(cx).pan_active, "pan should be active");
+                assert_eq!(
+                    view.read(cx).pan_board_path.as_deref(),
+                    Some("hello.board.json"),
+                    "pan_board_path should be hello"
+                );
+
+                // Move a bit — Hello's offset should change.
+                dispatch_mouse_move(
+                    window,
+                    point(px(start.x.as_f32() + 30.0), px(start.y.as_f32() + 30.0)),
+                    Some(gpui_kit::MouseButton::Middle),
+                    gpui_kit::Modifiers::none(),
+                    cx,
+                );
+                window.render_frame(cx);
+                let hello_offset_after_move = view.update(cx, |v, _cx| {
+                    v.scroll_handle_read("hello.board.json")
+                        .expect("handle")
+                        .offset()
+                });
+                assert!(
+                    hello_offset_after_move.x.as_f32() != hello_offset_before.x.as_f32(),
+                    "Hello offset should change after move"
+                );
+
+                // Switch to List tab BEFORE mouse-up, using the same
+                // production select_board method as the TabBar handler.
+                view.update(cx, |v, cx| {
+                    v.select_board(1, cx);
+                });
+                window.render_frame(cx);
+
+                // Gesture state must be cleared by tab switch.
+                assert!(
+                    !view.read(cx).pan_active,
+                    "pan should be cleared on tab switch"
+                );
+                assert_eq!(
+                    view.read(cx).pan_board_path,
+                    None,
+                    "pan_board_path should be cleared on tab switch"
+                );
+
+                // Record List's offset.
+                let list_offset_before = view.update(cx, |v, _cx| {
+                    v.scroll_handle_read("list.board.json")
+                        .expect("handle")
+                        .offset()
+                });
+
+                // Now send mouse-up and more mouse moves — they must not
+                // affect List's offset.
+                dispatch_mouse_up(
+                    window,
+                    gpui_kit::MouseButton::Middle,
+                    point(px(start.x.as_f32() + 30.0), px(start.y.as_f32() + 30.0)),
+                    gpui_kit::Modifiers::none(),
+                    cx,
+                );
+                window.render_frame(cx);
+                dispatch_mouse_move(
+                    window,
+                    point(px(start.x.as_f32() + 100.0), px(start.y.as_f32() + 100.0)),
+                    Some(gpui_kit::MouseButton::Middle),
+                    gpui_kit::Modifiers::none(),
+                    cx,
+                );
+                window.render_frame(cx);
+
+                // List's offset must be unchanged.
+                let list_offset_after = view.update(cx, |v, _cx| {
+                    v.scroll_handle_read("list.board.json")
+                        .expect("handle")
+                        .offset()
+                });
+                assert_eq!(
+                    list_offset_after.x.as_f32(),
+                    list_offset_before.x.as_f32(),
+                    "List offset.x must not change after tab switch during drag"
+                );
+                assert_eq!(
+                    list_offset_after.y.as_f32(),
+                    list_offset_before.y.as_f32(),
+                    "List offset.y must not change after tab switch during drag"
+                );
+
+                // Hello's offset should have changed from the earlier move
+                // but NOT from any post-tab-switch events.
+                let hello_offset_final = view.update(cx, |v, _cx| {
+                    v.scroll_handle_read("hello.board.json")
+                        .expect("handle")
+                        .offset()
+                });
+                assert_eq!(
+                    hello_offset_final.x.as_f32(),
+                    hello_offset_after_move.x.as_f32(),
+                    "Hello offset should not change after tab switch"
+                );
+
+                // --- Out-of-range selection negative case ---
+                // Start a pan, then select an out-of-range index.
+                // The pan must NOT be cleared (selection fails).
+                let bounds2 = scroll_bounds(&view, cx, "list.board.json");
+                assert!(bounds2.size.width.as_f32() > 0.0);
+                let start2 = point(
+                    px(bounds2.origin.x.as_f32() + 100.0),
+                    px(bounds2.origin.y.as_f32() + 100.0),
+                );
+                dispatch_mouse_down(
+                    window,
+                    gpui_kit::MouseButton::Middle,
+                    start2,
+                    gpui_kit::Modifiers::none(),
+                    cx,
+                );
+                window.render_frame(cx);
+                assert!(
+                    view.read(cx).pan_active,
+                    "pan should be active before out-of-range select"
+                );
+
+                // Out-of-range index: must be ignored, gesture state preserved.
+                view.update(cx, |v, cx| {
+                    v.select_board(999, cx); // out of range
+                });
+                window.render_frame(cx);
+                assert!(
+                    view.read(cx).pan_active,
+                    "pan must NOT be cleared by out-of-range selection"
+                );
+                assert!(
+                    view.read(cx).pan_board_path.is_some(),
+                    "pan_board_path must be preserved on out-of-range selection"
+                );
+                assert_eq!(
+                    view.read(cx).tabs.active(),
+                    1,
+                    "active tab must not change on out-of-range selection"
+                );
+
+                // Clean up: mouse up.
+                dispatch_mouse_up(
+                    window,
+                    gpui_kit::MouseButton::Middle,
+                    start2,
+                    gpui_kit::Modifiers::none(),
+                    cx,
+                );
+                window.render_frame(cx);
+            })
+            .unwrap();
+        }
+
+        /// Write a two-board temp project: both boards place the same
+        /// frame under the SAME placement id (`shared`), and the frame
+        /// holds one inner scroll container (`root/scroller`) whose
+        /// content overflows it. Used to prove inner scroll state and
+        /// element identity are namespaced per board and per project
+        /// generation.
+        fn write_shared_placement_project(dir: &Path) {
+            write(
+                dir,
+                "project.json",
+                r##"{
+  "Project": {
+    "schema_version": "1.0.0",
+    "meta": {
+      "id": "shared-boards",
+      "name": "Shared Boards",
+      "author": "test",
+      "created": "2026-12-19",
+      "updated": "2026-12-19"
+    },
+    "defaults": { "theme": "brand", "mode": "light" },
+    "boards": ["a.board.json", "b.board.json"],
+    "frames": ["shared.frame.json"],
+    "themes": ["brand.theme.json"]
+  }
+}"##,
+            );
+            write(
+                dir,
+                "brand.theme.json",
+                r##"{
+  "Theme": {
+    "name": "brand",
+    "mode": "light",
+    "groups": {
+      "color": {
+        "$type": "color",
+        "tokens": {
+          "surface": { "$value": "#ffffff" },
+          "canvas": { "$value": "#f0f0f2" },
+          "on-surface": { "$value": "#1a1a1a" }
+        }
+      }
+    }
+  }
+}"##,
+            );
+            for board in ["a", "b"] {
+                write(
+                    dir,
+                    &format!("{board}.board.json"),
+                    &format!(
+                        r##"{{
+  "Board": {{
+    "meta": {{ "id": "{board}", "title": "{board}" }},
+    "parent": {{ "project": "shared-boards" }},
+    "layout": "absolute",
+    "frames": [
+      {{
+        "id": "shared",
+        "frame": "shared.frame.json",
+        "position": {{ "x": 0, "y": 0 }}
+      }}
+    ]
+  }}
+}}"##
+                    ),
+                );
+            }
+            write(
+                dir,
+                "shared.frame.json",
+                r##"{
+  "Frame": {
+    "id": "shared",
+    "title": "Shared",
+    "theme": { "name": "brand", "mode": "light" },
+    "viewport": { "width": 400, "height": 300 },
+    "root": {
+      "id": "root",
+      "type": "page",
+      "props": { "page": { "layout": "column" } },
+      "style": { "background": "$color.surface" },
+      "children": [
+        {
+          "id": "scroller",
+          "type": "container",
+          "props": {
+            "container": {
+              "scroll": "vertical",
+              "width": { "mode": "fill" },
+              "height": { "mode": "fixed", "value": 100 }
+            }
+          },
+          "children": [
+            { "id": "row-1", "type": "container",
+              "props": { "container": { "width": { "mode": "fill" }, "height": { "mode": "fixed", "value": 60 } } } },
+            { "id": "row-2", "type": "container",
+              "props": { "container": { "width": { "mode": "fill" }, "height": { "mode": "fixed", "value": 60 } } } },
+            { "id": "row-3", "type": "container",
+              "props": { "container": { "width": { "mode": "fill" }, "height": { "mode": "fixed", "value": 60 } } } }
+          ]
+        }
+      ]
+    }
+  }
+}"##,
+            );
+        }
+
+        /// The registry key of one board's inner scroll handle: the
+        /// namespaced element id (`placement_id_prefix` + node path)
+        /// combined injectively with the `scroll` suffix.
+        fn inner_scroll_key(generation: u64, board_path: &str, placement_id: &str) -> String {
+            let prefix = frame_render::placement_id_prefix(generation, board_path, placement_id);
+            let element_id = frame_render::namespaced_element_id(&prefix, "root/scroller");
+            frame_render::scroll_registry_key(&element_id)
+        }
+
+        /// Review regression test: two boards reuse the same placement id
+        /// and the same frame. Their inner scroll handles must be
+        /// independent (board paths in the keys) and each board's offset
+        /// must be preserved across tab switches.
+        #[gpui_kit::test]
+        async fn inner_scroll_state_is_independent_per_board_production(cx: &mut TestAppContext) {
+            let dir = super::temp_dir("shared-boards");
+            write_shared_placement_project(&dir);
+            let (window_handle, view) = open_project_dir(cx, dir).await;
+
+            cx.update_window(window_handle, |_any_view, window, cx| {
+                window.render_frame(cx);
+                window.render_frame(cx);
+                assert!(view.read(cx).project.is_some(), "project loaded");
+
+                let generation = view.read(cx).project_generation;
+                let key_a = inner_scroll_key(generation, "a.board.json", "shared");
+                let key_b = inner_scroll_key(generation, "b.board.json", "shared");
+                assert_ne!(key_a, key_b, "board paths must namespace the keys");
+                // Board A is the active tab: its inner scroll handle is
+                // retained by the render.
+                let handle_a = view
+                    .read(cx)
+                    .frame_scroll_handles
+                    .borrow()
+                    .get(&key_a)
+                    .map(|entry| entry.handle.clone())
+                    .expect("board A inner scroll handle retained");
+
+                // Scroll board A's inner container.
+                handle_a.set_offset(point(px(0.0), px(-50.0)));
+                assert_eq!(handle_a.offset(), point(px(0.0), px(-50.0)));
+
+                // Switch to board B through the production tab path and
+                // render: board B's inner handle is retained lazily, under
+                // its own board-path key.
+                view.update(cx, |v, cx| v.select_board(1, cx));
+                window.render_frame(cx);
+                window.render_frame(cx);
+                let handle_b = view
+                    .read(cx)
+                    .frame_scroll_handles
+                    .borrow()
+                    .get(&key_b)
+                    .map(|entry| entry.handle.clone())
+                    .expect("board B inner scroll handle retained after switching");
+                assert_eq!(
+                    handle_b.offset(),
+                    point(px(0.0), px(0.0)),
+                    "board B must keep its own offset (with un-namespaced                      ids both boards would share one handle and B would read A's)"
+                );
+
+                // Switch back: board A's offset is preserved.
+                view.update(cx, |v, cx| v.select_board(0, cx));
+                window.render_frame(cx);
+                assert_eq!(
+                    handle_a.offset(),
+                    point(px(0.0), px(-50.0)),
+                    "board A offset preserved across tab switches"
+                );
+            })
+            .unwrap();
+        }
+
+        /// Review regression test: a successful project reopen is the
+        /// identity boundary. Reopening a different project with the same
+        /// board/placement/node ids must not inherit inner scroll state:
+        /// the generation bumps and the registry is cleared, so the newly
+        /// rendered handles start at offset zero.
+        #[gpui_kit::test]
+        async fn successful_project_reopen_resets_inner_scroll_state_production(
+            cx: &mut TestAppContext,
+        ) {
+            let dir_a = super::temp_dir("reopen-a");
+            write_shared_placement_project(&dir_a);
+            let dir_b = super::temp_dir("reopen-b");
+            write_shared_placement_project(&dir_b);
+            let (window_handle, view) = open_project_dir(cx, dir_a).await;
+
+            cx.update_window(window_handle, |_any_view, window, cx| {
+                window.render_frame(cx);
+                window.render_frame(cx);
+                assert!(view.read(cx).project.is_some(), "first project loaded");
+
+                let generation = view.read(cx).project_generation;
+                let old_key = inner_scroll_key(generation, "a.board.json", "shared");
+                let old_handle = view
+                    .read(cx)
+                    .frame_scroll_handles
+                    .borrow()
+                    .get(&old_key)
+                    .map(|entry| entry.handle.clone())
+                    .expect("inner scroll handle retained");
+                old_handle.set_offset(point(px(0.0), px(-50.0)));
+
+                // Successful reopen of a different project with the same
+                // ids, through the production open-result path.
+                let result = try_open_project(&dir_b);
+                view.update(cx, |v, cx| {
+                    assert!(v.apply_open_result(window, cx, result), "project stored");
+                });
+
+                let new_generation = view.read(cx).project_generation;
+                assert_eq!(
+                    new_generation,
+                    generation + 1,
+                    "a successful open bumps the project generation"
+                );
+                assert!(
+                    view.read(cx).frame_scroll_handles.borrow().is_empty(),
+                    "the inner scroll registry is cleared on a successful open"
+                );
+
+                // Render the reopened project: fresh handles at offset zero.
+                window.render_frame(cx);
+                window.render_frame(cx);
+                let new_key = inner_scroll_key(new_generation, "a.board.json", "shared");
+                let new_handle = view
+                    .read(cx)
+                    .frame_scroll_handles
+                    .borrow()
+                    .get(&new_key)
+                    .map(|entry| entry.handle.clone())
+                    .expect("fresh inner scroll handle after reopen");
+                assert_eq!(
+                    new_handle.offset(),
+                    point(px(0.0), px(0.0)),
+                    "the reopened project must not inherit the previous inner scroll offset"
+                );
+                assert!(
+                    !view
+                        .read(cx)
+                        .frame_scroll_handles
+                        .borrow()
+                        .contains_key(&old_key),
+                    "the old generation's keys are gone"
+                );
+            })
+            .unwrap();
+        }
+
+        /// Write a single-board temp project for the Wave A2 scroll
+        /// router tests. The frame viewport (600x2000) is taller than the
+        /// board viewport so the board itself can scroll, and holds a
+        /// nested pair of vertical scrollers plus non-scrolling content:
+        ///
+        /// ```text
+        /// root (page, column, clips)
+        /// ├── outer (container, scroll vertical, 600x200, content 250 -> max 50)
+        /// │   ├── inner (container, scroll vertical, 600x100, content 160 -> max 60)
+        /// │   │   ├── inner-row-1 (80)
+        /// │   │   └── inner-row-2 (80)
+        /// │   └── outer-row (150)
+        /// └── plain (container, no scroll, 600x60 at y 200..260)
+        /// ```
+        fn write_router_project(dir: &Path) {
+            write(
+                dir,
+                "project.json",
+                r##"{
+  "Project": {
+    "schema_version": "1.0.0",
+    "meta": {
+      "id": "router-project",
+      "name": "Router",
+      "author": "test",
+      "created": "2026-12-19",
+      "updated": "2026-12-19"
+    },
+    "defaults": { "theme": "brand", "mode": "light" },
+    "boards": ["router.board.json"],
+    "frames": ["router.frame.json"],
+    "themes": ["brand.theme.json"]
+  }
+}"##,
+            );
+            write(
+                dir,
+                "brand.theme.json",
+                r##"{ "Theme": { "name": "brand", "mode": "light",
+  "groups": { "color": { "$type": "color", "tokens": {
+    "surface": { "$value": "#ffffff" },
+    "canvas": { "$value": "#f0f0f2" },
+    "on-surface": { "$value": "#1a1a1a" }
+  } } } } }"##,
+            );
+            write(
+                dir,
+                "router.board.json",
+                r##"{
+  "Board": {
+    "meta": { "id": "router", "title": "Router" },
+    "parent": { "project": "router-project" },
+    "layout": "absolute",
+    "frames": [
+      { "id": "main", "frame": "router.frame.json", "position": { "x": 0, "y": 0 } }
+    ]
+  }
+}"##,
+            );
+            write(
+                dir,
+                "router.frame.json",
+                r##"{
+  "Frame": {
+    "id": "router",
+    "title": "Router",
+    "theme": { "name": "brand", "mode": "light" },
+    "viewport": { "width": 600, "height": 2000 },
+    "root": {
+      "id": "root",
+      "type": "page",
+      "props": { "page": { "layout": "column" } },
+      "children": [
+        {
+          "id": "outer",
+          "type": "container",
+          "props": { "container": {
+            "scroll": "vertical",
+            "width": { "mode": "fill" },
+            "height": { "mode": "fixed", "value": 200 }
+          } },
+          "children": [
+            {
+              "id": "inner",
+              "type": "container",
+              "props": { "container": {
+                "scroll": "vertical",
+                "width": { "mode": "fill" },
+                "height": { "mode": "fixed", "value": 100 }
+              } },
+              "children": [
+                { "id": "inner-row-1", "type": "container",
+                  "props": { "container": { "width": { "mode": "fill" }, "height": { "mode": "fixed", "value": 80 } } } },
+                { "id": "inner-row-2", "type": "container",
+                  "props": { "container": { "width": { "mode": "fill" }, "height": { "mode": "fixed", "value": 80 } } } }
+              ]
+            },
+            { "id": "outer-row", "type": "container",
+              "props": { "container": { "width": { "mode": "fill" }, "height": { "mode": "fixed", "value": 150 } } } }
+          ]
+        },
+        { "id": "plain", "type": "container",
+          "props": { "container": { "width": { "mode": "fill" }, "height": { "mode": "fixed", "value": 60 } } } }
+      ]
+    }
+  }
+}"##,
+            );
+        }
+
+        /// Registry key of one router-fixture inner scroller node.
+        fn router_scroll_key(generation: u64, node_path: &str) -> String {
+            let prefix = frame_render::placement_id_prefix(generation, "router.board.json", "main");
+            let element_id = frame_render::namespaced_element_id(&prefix, node_path);
+            frame_render::scroll_registry_key(&element_id)
+        }
+
+        /// Read a router-fixture inner handle by node path.
+        fn router_handle(
+            view: &gpui_kit::Entity<CanvasView>,
+            cx: &gpui_kit::App,
+            generation: u64,
+            node_path: &str,
+        ) -> ScrollHandle {
+            view.read(cx)
+                .frame_scroll_handles
+                .borrow()
+                .get(&router_scroll_key(generation, node_path))
+                .map(|entry| entry.handle.clone())
+                .unwrap_or_else(|| panic!("inner scroll handle retained for {node_path}"))
+        }
+
+        /// Wave A2: an unmodified wheel over an inner frame scroller moves
+        /// ONLY that scroller — the topmost hovered owner wins over the
+        /// outer scroller and the board, and the event is consumed (no
+        /// native handler runs, so no inner+outer double scroll).
+        #[gpui_kit::test]
+        async fn inner_scroller_owns_wheel_production(cx: &mut TestAppContext) {
+            let dir = super::temp_dir("router-inner");
+            write_router_project(&dir);
+            let (window_handle, view) = open_project_dir(cx, dir).await;
+
+            cx.update_window(window_handle, |_any_view, window, cx| {
+                window.render_frame(cx);
+                window.render_frame(cx);
+                let generation = view.read(cx).project_generation;
+                let inner = router_handle(&view, cx, generation, "root/outer/inner");
+                let outer = router_handle(&view, cx, generation, "root/outer");
+                let inner_bounds = inner.bounds();
+                assert!(
+                    inner_bounds.size.height.as_f32() > 0.0,
+                    "inner scroller bounds resolved"
+                );
+                let at = point(
+                    px(inner_bounds.origin.x.as_f32() + inner_bounds.size.width.as_f32() / 2.0),
+                    px(inner_bounds.origin.y.as_f32() + inner_bounds.size.height.as_f32() / 2.0),
+                );
+
+                let result = dispatch_scroll(
+                    window,
+                    at,
+                    gpui_kit::Modifiers::none(),
+                    gpui_kit::ScrollDelta::Pixels(point(px(0.0), px(-30.0))),
+                    cx,
+                );
+                window.render_frame(cx);
+
+                assert!(!result.propagate, "routed scroll is consumed");
+                assert_eq!(
+                    inner.offset(),
+                    point(px(0.0), px(-30.0)),
+                    "the inner scroller owns the gesture"
+                );
+                assert_eq!(
+                    outer.offset(),
+                    point(px(0.0), px(0.0)),
+                    "the outer scroller must not also scroll (no double scroll)"
+                );
+                assert_eq!(
+                    view.read(cx)
+                        .scroll_handle_read("router.board.json")
+                        .expect("board handle")
+                        .offset(),
+                    point(px(0.0), px(0.0)),
+                    "the board must not move"
+                );
+            })
+            .unwrap();
+        }
+
+        /// Wave A2: over the outer scroller's region that the nested inner
+        /// scroller does not cover, the outer scroller owns the gesture.
+        #[gpui_kit::test]
+        async fn outer_scroller_owns_wheel_over_outer_only_region_production(
+            cx: &mut TestAppContext,
+        ) {
+            let dir = super::temp_dir("router-outer");
+            write_router_project(&dir);
+            let (window_handle, view) = open_project_dir(cx, dir).await;
+
+            cx.update_window(window_handle, |_any_view, window, cx| {
+                window.render_frame(cx);
+                window.render_frame(cx);
+                let generation = view.read(cx).project_generation;
+                let inner = router_handle(&view, cx, generation, "root/outer/inner");
+                let outer = router_handle(&view, cx, generation, "root/outer");
+                let outer_bounds = outer.bounds();
+                // Inside the outer viewport (200 tall) but below the inner
+                // viewport (100 tall): only the outer scroller contains it.
+                let at = point(
+                    px(outer_bounds.origin.x.as_f32() + 100.0),
+                    px(outer_bounds.origin.y.as_f32() + 150.0),
+                );
+                assert!(
+                    !inner.bounds().contains(&at),
+                    "precondition: point is outside the inner scroller"
+                );
+
+                dispatch_scroll(
+                    window,
+                    at,
+                    gpui_kit::Modifiers::none(),
+                    gpui_kit::ScrollDelta::Pixels(point(px(0.0), px(-30.0))),
+                    cx,
+                );
+                window.render_frame(cx);
+
+                assert_eq!(
+                    outer.offset(),
+                    point(px(0.0), px(-30.0)),
+                    "the outer scroller owns the gesture"
+                );
+                assert_eq!(
+                    inner.offset(),
+                    point(px(0.0), px(0.0)),
+                    "the inner scroller must not move"
+                );
+                assert_eq!(
+                    view.read(cx)
+                        .scroll_handle_read("router.board.json")
+                        .expect("board handle")
+                        .offset(),
+                    point(px(0.0), px(0.0)),
+                    "the board must not move"
+                );
+            })
+            .unwrap();
+        }
+
+        /// Wave A2: over non-scrolling frame content (the `plain` container,
+        /// inside the frame but outside every scroller) the BOARD owns the
+        /// gesture.
+        #[gpui_kit::test]
+        async fn board_owns_wheel_over_non_scrolling_frame_content_production(
+            cx: &mut TestAppContext,
+        ) {
+            let dir = super::temp_dir("router-plain");
+            write_router_project(&dir);
+            let (window_handle, view) = open_project_dir(cx, dir).await;
+
+            cx.update_window(window_handle, |_any_view, window, cx| {
+                window.render_frame(cx);
+                window.render_frame(cx);
+                let generation = view.read(cx).project_generation;
+                let outer = router_handle(&view, cx, generation, "root/outer");
+                let outer_bounds = outer.bounds();
+                // The `plain` container sits at frame y 200..260, below the
+                // outer scroller viewport (200 tall): inside the frame root
+                // (non-scrolling content) but outside every scroller.
+                let at = point(
+                    px(outer_bounds.origin.x.as_f32() + 100.0),
+                    px(outer_bounds.origin.y.as_f32() + 230.0),
+                );
+
+                dispatch_scroll(
+                    window,
+                    at,
+                    gpui_kit::Modifiers::none(),
+                    gpui_kit::ScrollDelta::Pixels(point(px(0.0), px(-30.0))),
+                    cx,
+                );
+                window.render_frame(cx);
+
+                assert_eq!(
+                    view.read(cx)
+                        .scroll_handle_read("router.board.json")
+                        .expect("board handle")
+                        .offset(),
+                    point(px(0.0), px(-30.0)),
+                    "the board owns the gesture over non-scrolling frame content"
+                );
+                assert_eq!(
+                    outer.offset(),
+                    point(px(0.0), px(0.0)),
+                    "the outer scroller must not move"
+                );
+                assert_eq!(
+                    router_handle(&view, cx, generation, "root/outer/inner").offset(),
+                    point(px(0.0), px(0.0)),
+                    "the inner scroller must not move"
+                );
+            })
+            .unwrap();
+        }
+
+        /// Wave A2: over board background (inside the board viewport but
+        /// outside the frame placement) the board owns the gesture.
+        #[gpui_kit::test]
+        async fn board_owns_wheel_over_board_background_production(cx: &mut TestAppContext) {
+            let dir = super::temp_dir("router-background");
+            write_router_project(&dir);
+            let (window_handle, view) = open_project_dir(cx, dir).await;
+
+            cx.update_window(window_handle, |_any_view, window, cx| {
+                window.render_frame(cx);
+                window.render_frame(cx);
+                let board_bounds = scroll_bounds(&view, cx, "router.board.json");
+                // The frame placement is 600 wide; the board viewport is the
+                // full canvas width (~1400). A point right of the frame is
+                // board background inside the board viewport.
+                let at = point(
+                    px(board_bounds.origin.x.as_f32() + 1000.0),
+                    px(board_bounds.origin.y.as_f32() + 100.0),
+                );
+                assert!(
+                    board_bounds.contains(&at),
+                    "precondition: point is inside the board viewport"
+                );
+
+                dispatch_scroll(
+                    window,
+                    at,
+                    gpui_kit::Modifiers::none(),
+                    gpui_kit::ScrollDelta::Pixels(point(px(0.0), px(-30.0))),
+                    cx,
+                );
+                window.render_frame(cx);
+
+                assert_eq!(
+                    view.read(cx)
+                        .scroll_handle_read("router.board.json")
+                        .expect("board handle")
+                        .offset(),
+                    point(px(0.0), px(-30.0)),
+                    "the board owns the gesture over board background"
+                );
+            })
+            .unwrap();
+        }
+
+        /// Wave A2: outside the board viewport (app chrome) there is no
+        /// owner: the event propagates and nothing scrolls or zooms.
+        #[gpui_kit::test]
+        async fn outside_board_viewport_propagates_production(cx: &mut TestAppContext) {
+            let dir = super::temp_dir("router-chrome");
+            write_router_project(&dir);
+            let (window_handle, view) = open_project_dir(cx, dir).await;
+
+            cx.update_window(window_handle, |_any_view, window, cx| {
+                window.render_frame(cx);
+                window.render_frame(cx);
+                let board_bounds = scroll_bounds(&view, cx, "router.board.json");
+                // Title bar area: above the scroll viewport.
+                let at = point(
+                    px(board_bounds.origin.x.as_f32() + 50.0),
+                    px(board_bounds.origin.y.as_f32() - 20.0),
+                );
+
+                let result = dispatch_scroll(
+                    window,
+                    at,
+                    gpui_kit::Modifiers::none(),
+                    gpui_kit::ScrollDelta::Pixels(point(px(0.0), px(-30.0))),
+                    cx,
+                );
+                window.render_frame(cx);
+
+                assert!(result.propagate, "chrome scroll propagates untouched");
+                assert_eq!(
+                    view.read(cx)
+                        .scroll_handle_read("router.board.json")
+                        .expect("board handle")
+                        .offset(),
+                    point(px(0.0), px(0.0)),
+                    "nothing scrolls over chrome"
+                );
+            })
+            .unwrap();
+        }
+
+        /// Wave A2: at an inner scroller's limit the gesture stays with the
+        /// inner scroller (clamped) and the board does NOT move — no
+        /// inner-edge chaining to the board.
+        #[gpui_kit::test]
+        async fn inner_at_limit_leaves_board_unchanged_production(cx: &mut TestAppContext) {
+            let dir = super::temp_dir("router-limit");
+            write_router_project(&dir);
+            let (window_handle, view) = open_project_dir(cx, dir).await;
+
+            cx.update_window(window_handle, |_any_view, window, cx| {
+                window.render_frame(cx);
+                window.render_frame(cx);
+                let generation = view.read(cx).project_generation;
+                let inner = router_handle(&view, cx, generation, "root/outer/inner");
+                // Drive the inner scroller to its limit (max_offset.y = 60).
+                inner.set_offset(point(px(0.0), px(-60.0)));
+                view.update(cx, |_v, cx| cx.notify());
+                window.render_frame(cx);
+                assert_eq!(inner.offset(), point(px(0.0), px(-60.0)));
+
+                let inner_bounds = inner.bounds();
+                let at = point(
+                    px(inner_bounds.origin.x.as_f32() + inner_bounds.size.width.as_f32() / 2.0),
+                    px(inner_bounds.origin.y.as_f32() + inner_bounds.size.height.as_f32() / 2.0),
+                );
+                // Scroll further down (negative delta.y): the inner scroller
+                // is already at its limit and clamps; the board must not move.
+                dispatch_scroll(
+                    window,
+                    at,
+                    gpui_kit::Modifiers::none(),
+                    gpui_kit::ScrollDelta::Pixels(point(px(0.0), px(-30.0))),
+                    cx,
+                );
+                window.render_frame(cx);
+
+                assert_eq!(
+                    inner.offset(),
+                    point(px(0.0), px(-60.0)),
+                    "the inner scroller clamps at its limit"
+                );
+                assert_eq!(
+                    view.read(cx)
+                        .scroll_handle_read("router.board.json")
+                        .expect("board handle")
+                        .offset(),
+                    point(px(0.0), px(0.0)),
+                    "no inner-edge chaining: the board must not move at the inner limit"
+                );
+            })
+            .unwrap();
+        }
+
+        /// Wave A2: Ctrl+wheel over an inner scroller keeps board zoom
+        /// precedence — the board zooms and the inner scroller does not
+        /// scroll.
+        #[gpui_kit::test]
+        async fn ctrl_wheel_over_inner_zooms_board_only_production(cx: &mut TestAppContext) {
+            let dir = super::temp_dir("router-zoom");
+            write_router_project(&dir);
+            let (window_handle, view) = open_project_dir(cx, dir).await;
+
+            cx.update_window(window_handle, |_any_view, window, cx| {
+                window.render_frame(cx);
+                window.render_frame(cx);
+                let generation = view.read(cx).project_generation;
+                let inner = router_handle(&view, cx, generation, "root/outer/inner");
+                let inner_bounds = inner.bounds();
+                let at = point(
+                    px(inner_bounds.origin.x.as_f32() + inner_bounds.size.width.as_f32() / 2.0),
+                    px(inner_bounds.origin.y.as_f32() + inner_bounds.size.height.as_f32() / 2.0),
+                );
+                let scale_before = view
+                    .read(cx)
+                    .viewports
+                    .get_or_default("router.board.json")
+                    .scale();
+
+                let ctrl = gpui_kit::Modifiers {
+                    control: true,
+                    ..Default::default()
+                };
+                let result = dispatch_scroll(
+                    window,
+                    at,
+                    ctrl,
+                    gpui_kit::ScrollDelta::Pixels(point(px(0.0), px(-36.0))),
+                    cx,
+                );
+                window.render_frame(cx);
+
+                assert!(!result.propagate, "Ctrl+wheel is consumed for zoom");
+                let scale_after = view
+                    .read(cx)
+                    .viewports
+                    .get_or_default("router.board.json")
+                    .scale();
+                assert!(
+                    scale_after > scale_before,
+                    "Ctrl+wheel over an inner scroller still zooms the board"
+                );
+                assert_eq!(
+                    inner.offset(),
+                    point(px(0.0), px(0.0)),
+                    "the inner scroller must not scroll during zoom"
+                );
+            })
+            .unwrap();
+        }
+
+        /// Wave A2: registry entries of INACTIVE boards keep stale hitbox
+        /// state; owner hit-testing must consider only the active board's
+        /// entries. Both boards of the shared-boards fixture render the
+        /// same frame at the same position, so after switching to board B,
+        /// board A's retained hitbox is from an older frame — its id is
+        /// not part of the current frame's hit test at all — and the
+        /// board-path filter keeps it out regardless. Without either
+        /// guard, board A's entry could win hit-testing and board A's
+        /// handle would scroll instead of board B's.
+        #[gpui_kit::test]
+        async fn inactive_board_stale_bounds_cannot_win_production(cx: &mut TestAppContext) {
+            let dir = super::temp_dir("router-stale");
+            write_shared_placement_project(&dir);
+            let (window_handle, view) = open_project_dir(cx, dir).await;
+
+            cx.update_window(window_handle, |_any_view, window, cx| {
+                window.render_frame(cx);
+                window.render_frame(cx);
+                let generation = view.read(cx).project_generation;
+                let key_a = inner_scroll_key(generation, "a.board.json", "shared");
+                let handle_a = view
+                    .read(cx)
+                    .frame_scroll_handles
+                    .borrow()
+                    .get(&key_a)
+                    .map(|entry| entry.handle.clone())
+                    .expect("board A inner handle retained");
+
+                // Switch to board B: board A's entry stays in the registry
+                // with its stale bounds.
+                view.update(cx, |v, cx| v.select_board(1, cx));
+                window.render_frame(cx);
+                window.render_frame(cx);
+                let key_b = inner_scroll_key(generation, "b.board.json", "shared");
+                let handle_b = view
+                    .read(cx)
+                    .frame_scroll_handles
+                    .borrow()
+                    .get(&key_b)
+                    .map(|entry| entry.handle.clone())
+                    .expect("board B inner handle retained");
+                assert_eq!(
+                    handle_a.bounds(),
+                    handle_b.bounds(),
+                    "precondition: stale and live bounds are identical (same frame/placement)"
+                );
+
+                let bounds = handle_b.bounds();
+                let at = point(
+                    px(bounds.origin.x.as_f32() + bounds.size.width.as_f32() / 2.0),
+                    px(bounds.origin.y.as_f32() + bounds.size.height.as_f32() / 2.0),
+                );
+                dispatch_scroll(
+                    window,
+                    at,
+                    gpui_kit::Modifiers::none(),
+                    gpui_kit::ScrollDelta::Pixels(point(px(0.0), px(-30.0))),
+                    cx,
+                );
+                window.render_frame(cx);
+
+                assert_eq!(
+                    handle_b.offset(),
+                    point(px(0.0), px(-30.0)),
+                    "the ACTIVE board's inner scroller owns the gesture"
+                );
+                assert_eq!(
+                    handle_a.offset(),
+                    point(px(0.0), px(0.0)),
+                    "the INACTIVE board's stale entry must not win hit-testing"
+                );
+            })
+            .unwrap();
+        }
+
+        /// Wave A2: after a successful project open (generation bump +
+        /// registry reset), the router operates on the fresh handles.
+        #[gpui_kit::test]
+        async fn router_works_after_project_reopen_reset_production(cx: &mut TestAppContext) {
+            let dir_a = super::temp_dir("router-reopen-a");
+            write_shared_placement_project(&dir_a);
+            let dir_b = super::temp_dir("router-reopen-b");
+            write_shared_placement_project(&dir_b);
+            let (window_handle, view) = open_project_dir(cx, dir_a).await;
+
+            cx.update_window(window_handle, |_any_view, window, cx| {
+                window.render_frame(cx);
+                window.render_frame(cx);
+                let generation = view.read(cx).project_generation;
+                let key = inner_scroll_key(generation, "a.board.json", "shared");
+                let handle = view
+                    .read(cx)
+                    .frame_scroll_handles
+                    .borrow()
+                    .get(&key)
+                    .map(|entry| entry.handle.clone())
+                    .expect("inner handle retained");
+                let bounds = handle.bounds();
+                let at = point(
+                    px(bounds.origin.x.as_f32() + bounds.size.width.as_f32() / 2.0),
+                    px(bounds.origin.y.as_f32() + bounds.size.height.as_f32() / 2.0),
+                );
+                dispatch_scroll(
+                    window,
+                    at,
+                    gpui_kit::Modifiers::none(),
+                    gpui_kit::ScrollDelta::Pixels(point(px(0.0), px(-30.0))),
+                    cx,
+                );
+                window.render_frame(cx);
+                assert_eq!(
+                    handle.offset(),
+                    point(px(0.0), px(-30.0)),
+                    "router scrolls the inner scroller before reopen"
+                );
+
+                // Successful reopen of a different project with the same ids.
+                let result = try_open_project(&dir_b);
+                view.update(cx, |v, cx| {
+                    assert!(v.apply_open_result(window, cx, result), "project stored");
+                });
+                window.render_frame(cx);
+                window.render_frame(cx);
+
+                let new_generation = view.read(cx).project_generation;
+                let new_key = inner_scroll_key(new_generation, "a.board.json", "shared");
+                let new_handle = view
+                    .read(cx)
+                    .frame_scroll_handles
+                    .borrow()
+                    .get(&new_key)
+                    .map(|entry| entry.handle.clone())
+                    .expect("fresh inner handle after reopen");
+                assert_eq!(
+                    new_handle.offset(),
+                    point(px(0.0), px(0.0)),
+                    "the reopened project starts at offset zero"
+                );
+                let new_bounds = new_handle.bounds();
+                let at = point(
+                    px(new_bounds.origin.x.as_f32() + new_bounds.size.width.as_f32() / 2.0),
+                    px(new_bounds.origin.y.as_f32() + new_bounds.size.height.as_f32() / 2.0),
+                );
+                dispatch_scroll(
+                    window,
+                    at,
+                    gpui_kit::Modifiers::none(),
+                    gpui_kit::ScrollDelta::Pixels(point(px(0.0), px(-30.0))),
+                    cx,
+                );
+                window.render_frame(cx);
+                assert_eq!(
+                    new_handle.offset(),
+                    point(px(0.0), px(-30.0)),
+                    "the router scrolls the fresh handle after the reset"
+                );
+            })
+            .unwrap();
+        }
+
+        /// Write a temp project for the Wave A2 ancestor-clipping
+        /// regression test. The frame viewport is only 300 tall and the
+        /// frame root clips (page layout, scroll none), so the scroller
+        /// `late` (content y 250..450) is visible only in y 250..300; its
+        /// bounds extend to y 450, deep into the clipped-away region. A
+        /// second placement far below makes the board itself scrollable.
+        fn write_clipped_project(dir: &Path) {
+            write(
+                dir,
+                "project.json",
+                r##"{
+  "Project": {
+    "schema_version": "1.0.0",
+    "meta": { "id": "clip-project", "name": "Clip", "author": "test", "created": "2026-12-19", "updated": "2026-12-19" },
+    "defaults": { "theme": "brand", "mode": "light" },
+    "boards": ["clip.board.json"],
+    "frames": ["clip.frame.json"],
+    "themes": ["brand.theme.json"]
+  }
+}"##,
+            );
+            write(
+                dir,
+                "brand.theme.json",
+                r##"{ "Theme": { "name": "brand", "mode": "light",
+  "groups": { "color": { "$type": "color", "tokens": {
+    "surface": { "$value": "#ffffff" },
+    "canvas": { "$value": "#f0f0f2" },
+    "on-surface": { "$value": "#1a1a1a" }
+  } } } } }"##,
+            );
+            write(
+                dir,
+                "clip.board.json",
+                r##"{
+  "Board": {
+    "meta": { "id": "clip", "title": "Clip" },
+    "parent": { "project": "clip-project" },
+    "layout": "absolute",
+    "frames": [
+      { "id": "top", "frame": "clip.frame.json", "position": { "x": 0, "y": 0 } },
+      { "id": "bottom", "frame": "clip.frame.json", "position": { "x": 0, "y": 1200 } }
+    ]
+  }
+}"##,
+            );
+            write(
+                dir,
+                "clip.frame.json",
+                r##"{
+  "Frame": {
+    "id": "clip",
+    "title": "Clip",
+    "theme": { "name": "brand", "mode": "light" },
+    "viewport": { "width": 600, "height": 300 },
+    "root": {
+      "id": "root",
+      "type": "page",
+      "props": { "page": { "layout": "column" } },
+      "children": [
+        { "id": "spacer", "type": "container",
+          "props": { "container": { "width": { "mode": "fill" }, "height": { "mode": "fixed", "value": 250 } } } },
+        {
+          "id": "late",
+          "type": "container",
+          "props": { "container": {
+            "scroll": "vertical",
+            "width": { "mode": "fill" },
+            "height": { "mode": "fixed", "value": 200 }
+          } },
+          "children": [
+            { "id": "late-row-1", "type": "container",
+              "props": { "container": { "width": { "mode": "fill" }, "height": { "mode": "fixed", "value": 200 } } } },
+            { "id": "late-row-2", "type": "container",
+              "props": { "container": { "width": { "mode": "fill" }, "height": { "mode": "fixed", "value": 200 } } } }
+          ]
+        }
+      ]
+    }
+  }
+}"##,
+            );
+        }
+
+        /// Write a temp project for the Wave A2 z-order regression test.
+        /// Two placements of the same scroller frame overlap; `z-top` is
+        /// later in the board's frames array and therefore paints on top.
+        /// The placement ids are chosen so that a lexicographic key
+        /// tie-break would pick the BOTTOM placement (`a-bottom`), making
+        /// the test fail under bounds/key-based owner selection.
+        fn write_overlap_project(dir: &Path) {
+            write(
+                dir,
+                "project.json",
+                r##"{
+  "Project": {
+    "schema_version": "1.0.0",
+    "meta": { "id": "overlap-project", "name": "Overlap", "author": "test", "created": "2026-12-19", "updated": "2026-12-19" },
+    "defaults": { "theme": "brand", "mode": "light" },
+    "boards": ["overlap.board.json"],
+    "frames": ["over.frame.json"],
+    "themes": ["brand.theme.json"]
+  }
+}"##,
+            );
+            write(
+                dir,
+                "brand.theme.json",
+                r##"{ "Theme": { "name": "brand", "mode": "light",
+  "groups": { "color": { "$type": "color", "tokens": {
+    "surface": { "$value": "#ffffff" },
+    "canvas": { "$value": "#f0f0f2" },
+    "on-surface": { "$value": "#1a1a1a" }
+  } } } } }"##,
+            );
+            write(
+                dir,
+                "overlap.board.json",
+                r##"{
+  "Board": {
+    "meta": { "id": "overlap", "title": "Overlap" },
+    "parent": { "project": "overlap-project" },
+    "layout": "absolute",
+    "frames": [
+      { "id": "a-bottom", "frame": "over.frame.json", "position": { "x": 0, "y": 0 } },
+      { "id": "z-top", "frame": "over.frame.json", "position": { "x": 100, "y": 100 } }
+    ]
+  }
+}"##,
+            );
+            write(
+                dir,
+                "over.frame.json",
+                r##"{
+  "Frame": {
+    "id": "over",
+    "title": "Over",
+    "theme": { "name": "brand", "mode": "light" },
+    "viewport": { "width": 600, "height": 900 },
+    "root": {
+      "id": "root",
+      "type": "page",
+      "props": { "page": { "layout": "column" } },
+      "children": [
+        {
+          "id": "s",
+          "type": "container",
+          "props": { "container": {
+            "scroll": "vertical",
+            "width": { "mode": "fill" },
+            "height": { "mode": "fixed", "value": 900 }
+          } },
+          "children": [
+            { "id": "s-row-1", "type": "container",
+              "props": { "container": { "width": { "mode": "fill" }, "height": { "mode": "fixed", "value": 600 } } } },
+            { "id": "s-row-2", "type": "container",
+              "props": { "container": { "width": { "mode": "fill" }, "height": { "mode": "fixed", "value": 600 } } } }
+          ]
+        }
+      ]
+    }
+  }
+}"##,
+            );
+        }
+
+        /// Wave A2 regression: a scroller whose bounds extend into an
+        /// ancestor's clipped-away region must NOT capture a point there.
+        /// The point is inside the scroller's raw bounds but outside its
+        /// visible region (bounds ∩ ancestor clip masks), so the board
+        /// owns the gesture. Under bounds-only selection the scroller
+        /// would wrongly win.
+        #[gpui_kit::test]
+        async fn clipped_scroller_cannot_capture_board_point_production(cx: &mut TestAppContext) {
+            let dir = super::temp_dir("router-clipped");
+            write_clipped_project(&dir);
+            let (window_handle, view) = open_project_dir(cx, dir).await;
+
+            cx.update_window(window_handle, |_any_view, window, cx| {
+                window.render_frame(cx);
+                window.render_frame(cx);
+                let generation = view.read(cx).project_generation;
+                let prefix =
+                    frame_render::placement_id_prefix(generation, "clip.board.json", "top");
+                let key = frame_render::scroll_registry_key(&frame_render::namespaced_element_id(
+                    &prefix,
+                    "root/late",
+                ));
+                let late = view
+                    .read(cx)
+                    .frame_scroll_handles
+                    .borrow()
+                    .get(&key)
+                    .map(|entry| entry.handle.clone())
+                    .expect("late scroller handle retained");
+                let board_origin = scroll_bounds(&view, cx, "clip.board.json").origin;
+                let frame_x = board_origin.x.as_f32();
+                let frame_y = board_origin.y.as_f32();
+                let late_bounds = late.bounds();
+                // The scroller sits at frame y 250..450; the frame root
+                // clips at y 300, so only 250..300 is visible.
+                assert!(
+                    late_bounds.origin.y.as_f32() > frame_y + 200.0,
+                    "precondition: scroller starts below the spacer"
+                );
+
+                // Positive control: inside the visible part of the
+                // scroller the scroller owns the gesture.
+                let visible_point = point(px(frame_x + 300.0), px(frame_y + 270.0));
+                let result_visible = dispatch_scroll(
+                    window,
+                    visible_point,
+                    gpui_kit::Modifiers::none(),
+                    gpui_kit::ScrollDelta::Pixels(point(px(0.0), px(-30.0))),
+                    cx,
+                );
+                window.render_frame(cx);
+                assert!(
+                    !result_visible.propagate,
+                    "the router consumes the scroll over the visible region"
+                );
+                assert_eq!(
+                    late.offset(),
+                    point(px(0.0), px(-30.0)),
+                    "the scroller owns the gesture over its visible region"
+                );
+
+                // Regression: inside the scroller's raw bounds but in the
+                // ancestor-clipped-away region (frame y 350 > clip 300).
+                // The board must own the gesture; the scroller must not
+                // move.
+                let clipped_point = point(px(frame_x + 300.0), px(frame_y + 350.0));
+                assert!(
+                    late_bounds.contains(&clipped_point),
+                    "precondition: point is inside the scroller's raw bounds"
+                );
+                let result_clipped = dispatch_scroll(
+                    window,
+                    clipped_point,
+                    gpui_kit::Modifiers::none(),
+                    gpui_kit::ScrollDelta::Pixels(point(px(0.0), px(-30.0))),
+                    cx,
+                );
+                window.render_frame(cx);
+                assert!(
+                    !result_clipped.propagate,
+                    "the router consumes the scroll over the clipped region (board-owned)"
+                );
+                assert_eq!(
+                    late.offset(),
+                    point(px(0.0), px(-30.0)),
+                    "the clipped-away scroller must not capture the point"
+                );
+                assert_eq!(
+                    view.read(cx)
+                        .scroll_handle_read("clip.board.json")
+                        .expect("board handle")
+                        .offset(),
+                    point(px(0.0), px(-30.0)),
+                    "the board owns the gesture over the clipped region"
+                );
+            })
+            .unwrap();
+        }
+
+        /// Wave A2 regression: with two overlapping scrollers, the
+        /// topmost (latest painted) placement owns the gesture in the
+        /// overlap, regardless of registry key order. Under bounds/area
+        /// selection with a lexicographic tie-break, `a-bottom` would win
+        /// and this test would fail.
+        #[gpui_kit::test]
+        async fn overlapping_scrollers_topmost_wins_production(cx: &mut TestAppContext) {
+            let dir = super::temp_dir("router-overlap");
+            write_overlap_project(&dir);
+            let (window_handle, view) = open_project_dir(cx, dir).await;
+
+            cx.update_window(window_handle, |_any_view, window, cx| {
+                window.render_frame(cx);
+                window.render_frame(cx);
+                let generation = view.read(cx).project_generation;
+                let key_for = |placement: &str| {
+                    let prefix = frame_render::placement_id_prefix(
+                        generation,
+                        "overlap.board.json",
+                        placement,
+                    );
+                    frame_render::scroll_registry_key(&frame_render::namespaced_element_id(
+                        &prefix, "root/s",
+                    ))
+                };
+                let handle_of = |key: &str| {
+                    view.read(cx)
+                        .frame_scroll_handles
+                        .borrow()
+                        .get(key)
+                        .map(|entry| entry.handle.clone())
+                        .expect("scroller handle retained")
+                };
+                let bottom = handle_of(&key_for("a-bottom"));
+                let top = handle_of(&key_for("z-top"));
+                let bottom_bounds = bottom.bounds();
+                let top_bounds = top.bounds();
+                // Center of the overlap of the two scroller viewports.
+                let left = bottom_bounds
+                    .origin
+                    .x
+                    .as_f32()
+                    .max(top_bounds.origin.x.as_f32());
+                let top_y = bottom_bounds
+                    .origin
+                    .y
+                    .as_f32()
+                    .max(top_bounds.origin.y.as_f32());
+                let right = (bottom_bounds.origin.x.as_f32() + bottom_bounds.size.width.as_f32())
+                    .min(top_bounds.origin.x.as_f32() + top_bounds.size.width.as_f32());
+                let bottom_y = (bottom_bounds.origin.y.as_f32()
+                    + bottom_bounds.size.height.as_f32())
+                .min(top_bounds.origin.y.as_f32() + top_bounds.size.height.as_f32());
+                assert!(
+                    right > left && bottom_y > top_y,
+                    "precondition: overlap exists"
+                );
+                let at = point(px((left + right) / 2.0), px((top_y + bottom_y) / 2.0));
+                assert!(
+                    bottom_bounds.contains(&at) && top_bounds.contains(&at),
+                    "precondition: point is inside both scrollers' bounds"
+                );
+
+                let result = dispatch_scroll(
+                    window,
+                    at,
+                    gpui_kit::Modifiers::none(),
+                    gpui_kit::ScrollDelta::Pixels(point(px(0.0), px(-30.0))),
+                    cx,
+                );
+                window.render_frame(cx);
+                assert!(
+                    !result.propagate,
+                    "the router consumes the scroll over the overlap"
+                );
+
+                assert_eq!(
+                    top.offset(),
+                    point(px(0.0), px(-30.0)),
+                    "the topmost (later painted) scroller owns the overlap"
+                );
+                assert_eq!(
+                    bottom.offset(),
+                    point(px(0.0), px(0.0)),
+                    "the lower scroller must not move"
+                );
+                assert_eq!(
+                    view.read(cx)
+                        .scroll_handle_read("overlap.board.json")
+                        .expect("board handle")
+                        .offset(),
+                    point(px(0.0), px(0.0)),
+                    "the board must not move"
+                );
+            })
+            .unwrap();
+        }
+
+        /// Wave A2 lifecycle proof: the registry entry's shared hitbox
+        /// state is refreshed on EVERY prepaint, so after several
+        /// consecutive frames of the same board the entry holds the
+        /// CURRENT frame's hitbox (never a stale first-frame one), and
+        /// dispatching a scroll still routes to the intended owner.
+        /// (Before the shared-state fix, this exact path left the entry
+        /// holding the first frame's hitbox id, which is absent from the
+        /// current frame's hit test, and the router selected nothing.)
+        #[gpui_kit::test]
+        async fn owner_hitbox_refreshed_every_frame_production(cx: &mut TestAppContext) {
+            let dir = super::temp_dir("router-lifecycle");
+            write_router_project(&dir);
+            let (window_handle, view) = open_project_dir(cx, dir).await;
+
+            cx.update_window(window_handle, |_any_view, window, cx| {
+                let generation = view.read(cx).project_generation;
+                let key = router_scroll_key(generation, "root/outer/inner");
+                // Frame N: record the registered hitbox id and sequence.
+                window.render_frame(cx);
+                let (id_n, seq_n) = {
+                    let registry = view.read(cx).frame_scroll_handles.borrow();
+                    let entry = registry.get(&key).expect("inner scroll entry retained");
+                    let state = entry.owner.borrow();
+                    (
+                        state.hitbox.as_ref().map(|hitbox| hitbox.id),
+                        state.sequence,
+                    )
+                };
+                // Frame N+1: same board, same owner — prepaint must
+                // refresh the shared state with the new frame's hitbox.
+                window.render_frame(cx);
+                let (id_n1, seq_n1) = {
+                    let registry = view.read(cx).frame_scroll_handles.borrow();
+                    let entry = registry.get(&key).expect("inner scroll entry retained");
+                    let state = entry.owner.borrow();
+                    (
+                        state.hitbox.as_ref().map(|hitbox| hitbox.id),
+                        state.sequence,
+                    )
+                };
+                let id_n = id_n.expect("hitbox registered after first frame");
+                let id_n1 = id_n1.expect("hitbox registered after second frame");
+                assert_ne!(
+                    id_n, id_n1,
+                    "each prepaint registers a fresh hitbox; the entry must not hold a stale first-frame hitbox"
+                );
+                assert!(
+                    seq_n1 > seq_n,
+                    "the paint-order sequence advances every prepaint"
+                );
+
+                // Dispatch after several consecutive frames: the CURRENT
+                // frame's hitbox must route to the intended owner.
+                let inner = router_handle(&view, cx, generation, "root/outer/inner");
+                let inner_bounds = inner.bounds();
+                let at = point(
+                    px(inner_bounds.origin.x.as_f32() + inner_bounds.size.width.as_f32() / 2.0),
+                    px(inner_bounds.origin.y.as_f32() + inner_bounds.size.height.as_f32() / 2.0),
+                );
+                let result = dispatch_scroll(
+                    window,
+                    at,
+                    gpui_kit::Modifiers::none(),
+                    gpui_kit::ScrollDelta::Pixels(point(px(0.0), px(-30.0))),
+                    cx,
+                );
+                window.render_frame(cx);
+                assert!(
+                    !result.propagate,
+                    "the router consumes the scroll after multiple frames"
+                );
+                assert_eq!(
+                    inner.offset(),
+                    point(px(0.0), px(-30.0)),
+                    "the current frame's hitbox routes to the inner scroller"
+                );
+                assert_eq!(
+                    view.read(cx)
+                        .scroll_handle_read("router.board.json")
+                        .expect("board handle")
+                        .offset(),
+                    point(px(0.0), px(0.0)),
+                    "the board must not move"
+                );
+            })
+            .unwrap();
+        }
     }
 }

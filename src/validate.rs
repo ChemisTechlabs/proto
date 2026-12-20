@@ -131,7 +131,7 @@ use crate::node::{Node, NodePatch, NodeType, SelectOptions, StateLayer};
 use crate::primitives::{
     Layout, PrimitiveProps, Props, Spacing, StackPosition, Token, accepted_props, is_geometry_prop,
 };
-use crate::prop_schema::TypeExpr;
+use crate::prop_schema::{ScalarKind, TypeExpr};
 use crate::style::Style;
 use crate::theme::{Theme, ThemeSet, TokenError};
 use crate::values::{
@@ -878,6 +878,15 @@ impl RefPos {
     }
 }
 
+/// One enclosing repeat/select-option alias binding: the loop variable name
+/// and the `over` ref it iterates (evaluated in the enclosing scope; `None`
+/// for option aliases over inline `items`). Carrying the source ref lets the
+/// `visible` bool check statically resolve alias refs into inline data.
+struct AliasBinding {
+    name: String,
+    over: Option<String>,
+}
+
 /// The scope context a string is scanned in.
 ///
 /// `state_vars: None` means there is NO frame context (registry component
@@ -893,7 +902,7 @@ struct RefCtx<'a> {
     /// Frame data declaration.
     frame_data: Option<&'a FrameData>,
     /// Enclosing repeat/options aliases, outermost first.
-    aliases: &'a [String],
+    aliases: &'a [AliasBinding],
     /// Inside a select option template (`@option.*` scope).
     in_option_template: bool,
 }
@@ -988,9 +997,25 @@ fn scan_ref(ctx: &RefCtx<'_>, s: &str, path: &[String], pos: RefPos, errors: &mu
                 ),
             )),
         },
-        Some(RefScope::PropsHole) => check_props_hole(ctx, s, path, errors),
+        Some(RefScope::PropsHole) => {
+            check_props_hole(ctx, s, path, errors);
+            // Maintainer decision (Wave 8 review): `visible` must be
+            // boolean. A `@props.x` visibility hole must be declared in
+            // `props_schema` with type exactly `bool`.
+            if pos == RefPos::Visible {
+                check_visible_props_hole_type(ctx, s, path, errors);
+            }
+        }
         Some(RefScope::EventsHole) => check_events_hole(ctx, s, path, errors),
-        Some(RefScope::DataRef) => check_data_ref(ctx, s, path, errors),
+        Some(RefScope::DataRef) => {
+            check_data_ref(ctx, s, path, errors);
+            // `visible: "@data..."`: when the inline data statically proves
+            // a non-boolean value, that is a TypeMismatch. Mock/api data
+            // and unresolvable paths stay best-effort (runtime knowledge).
+            if pos == RefPos::Visible {
+                check_visible_data_ref_type(ctx, s, path, errors);
+            }
+        }
         Some(RefScope::OptionRef) => {
             if !ctx.in_option_template {
                 errors.push(IrError::new(
@@ -1000,7 +1025,15 @@ fn scan_ref(ctx: &RefCtx<'_>, s: &str, path: &[String], pos: RefPos, errors: &mu
                 ));
             }
         }
-        Some(RefScope::AliasOrState) => check_alias_or_state(ctx, s, path, errors),
+        Some(RefScope::AliasOrState) => {
+            check_alias_or_state(ctx, s, path, errors);
+            // `visible`: a direct declared state path must be a `bool` state
+            // var; an alias ref is checked against inline data when the
+            // source is statically known (best-effort otherwise).
+            if pos == RefPos::Visible {
+                check_visible_alias_or_state_type(ctx, s, path, errors);
+            }
+        }
     }
 }
 
@@ -1088,9 +1121,10 @@ fn check_data_ref(ctx: &RefCtx<'_>, s: &str, path: &[String], errors: &mut Vec<I
 fn check_alias_or_state(ctx: &RefCtx<'_>, s: &str, path: &[String], errors: &mut Vec<IrError>) {
     let path_str = &s[1..]; // after '@'; non-empty (classify_ref guaranteed)
     let first = path_str.split('.').next().unwrap_or(path_str);
-    if ctx.aliases.iter().any(|alias| alias == first) {
+    if ctx.aliases.iter().any(|alias| alias.name == first) {
         // Alias ref: field access on the repeated item, not statically
-        // checkable.
+        // checkable here (the `visible` bool check resolves inline sources
+        // separately).
         return;
     }
     let Some(state_vars) = ctx.state_vars else {
@@ -1100,7 +1134,11 @@ fn check_alias_or_state(ctx: &RefCtx<'_>, s: &str, path: &[String], errors: &mut
         let aliases = if ctx.aliases.is_empty() {
             "none".to_string()
         } else {
-            ctx.aliases.join(", ")
+            ctx.aliases
+                .iter()
+                .map(|a| a.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
         };
         errors.push(IrError::new(
             path,
@@ -1110,6 +1148,198 @@ fn check_alias_or_state(ctx: &RefCtx<'_>, s: &str, path: &[String], errors: &mut
             ),
         ));
     }
+}
+
+/// `visible` bool check for an alias-or-state ref (maintainer decision,
+/// Wave 8 review: non-boolean `visible` is a validation error).
+///
+/// - A direct declared state path must name a `bool` state var.
+/// - An alias ref is checked against the inline data when the alias's
+///   `over` source is a direct `@data.*` ref into statically known inline
+///   data. Anything else (mock/api data, alias-chained `over` refs,
+///   `@props` sources, unresolvable paths, option aliases over inline
+///   `items`) is **best-effort**: its type is only known at runtime and is
+///   never rejected here. Items missing the field are likewise skipped —
+///   only a *present* non-boolean value is a proven violation.
+fn check_visible_alias_or_state_type(
+    ctx: &RefCtx<'_>,
+    s: &str,
+    path: &[String],
+    errors: &mut Vec<IrError>,
+) {
+    let path_str = &s[1..];
+    let first = path_str.split('.').next().unwrap_or(path_str);
+    let trailing = &path_str[first.len()..];
+
+    // Innermost alias wins (same shadowing rule as evaluation).
+    if let Some(alias) = ctx.aliases.iter().rev().find(|a| a.name == first) {
+        check_visible_alias_type(ctx, alias, trailing, s, path, errors);
+        return;
+    }
+
+    // Direct state path: the declaration check above already reported an
+    // undeclared path; here only the kind is checked.
+    let Some(state_vars) = ctx.state_vars else {
+        return;
+    };
+    let Some(var) = state_vars.get(path_str) else {
+        return;
+    };
+    if var.kind != "bool" {
+        errors.push(IrError::new(
+            path,
+            IrErrorKind::TypeMismatch,
+            format!(
+                "`visible` ref `@{path_str}` must reference a `bool` state var, found kind `{}`",
+                var.kind
+            ),
+        ));
+    }
+}
+
+/// `visible` bool check for a `@props.x` hole: the `props_schema` declaration
+/// must be exactly `bool`. Undeclared holes keep the existing
+/// `UndeclaredHole` error from `check_props_hole`; malformed type
+/// expressions are reported by the props_schema pass and skipped here.
+fn check_visible_props_hole_type(
+    ctx: &RefCtx<'_>,
+    s: &str,
+    path: &[String],
+    errors: &mut Vec<IrError>,
+) {
+    let name = &s["@props.".len()..];
+    let Some(schema) = ctx.schema else {
+        return;
+    };
+    let Some(expr) = schema.get(name) else {
+        return;
+    };
+    let Ok(type_expr) = TypeExpr::parse(expr) else {
+        return;
+    };
+    if !matches!(type_expr, TypeExpr::Scalar(ScalarKind::Bool)) {
+        errors.push(IrError::new(
+            path,
+            IrErrorKind::TypeMismatch,
+            format!(
+                "`visible` hole `@props.{name}` must be declared as `bool` in props_schema, found `{expr}`"
+            ),
+        ));
+    }
+}
+
+/// `visible` bool check for a `@data` ref: when the frame declares inline
+/// data and the ref resolves statically, a present non-boolean value is a
+/// TypeMismatch. Mock/api data and unresolvable paths stay best-effort.
+fn check_visible_data_ref_type(
+    ctx: &RefCtx<'_>,
+    s: &str,
+    path: &[String],
+    errors: &mut Vec<IrError>,
+) {
+    let rest = &s["@".len()..];
+    let segments: Vec<&str> = if rest == "data" {
+        Vec::new()
+    } else {
+        rest["data.".len()..].split('.').collect()
+    };
+    let Some(value) = resolve_inline_data(ctx.frame_data, &segments) else {
+        return; // best-effort boundary: mock/api or unresolvable
+    };
+    if !matches!(value, IrValue::Bool(_)) {
+        errors.push(IrError::new(
+            path,
+            IrErrorKind::TypeMismatch,
+            format!("`visible` ref `{s}` resolves to a non-boolean value in the inline data"),
+        ));
+    }
+}
+
+/// `visible` bool check for one repeat/options alias ref: resolve the
+/// alias's `over` source in the inline data when it is a direct `@data.*`
+/// (or bare `@data`) ref; then check the trailing field path across all
+/// items. Only a *present* non-boolean value is an error; items that cannot
+/// be walked (missing field, non-record item) are skipped as best-effort.
+fn check_visible_alias_type(
+    ctx: &RefCtx<'_>,
+    alias: &AliasBinding,
+    trailing: &str,
+    s: &str,
+    path: &[String],
+    errors: &mut Vec<IrError>,
+) {
+    let Some(over) = alias.over.as_deref() else {
+        return; // option alias over inline items: runtime-only
+    };
+    let segments: Vec<&str> = if over == "@data" {
+        Vec::new()
+    } else if let Some(rest) = over.strip_prefix("@data.") {
+        rest.split('.').collect()
+    } else {
+        return; // alias-chained, @props or other source: best-effort
+    };
+    let Some(IrValue::List(items)) = resolve_inline_data(ctx.frame_data, &segments) else {
+        return; // non-list source or unresolvable: best-effort
+    };
+    let field_segments: Vec<&str> = trailing
+        .trim_start_matches('.')
+        .split('.')
+        .filter(|seg| !seg.is_empty())
+        .collect();
+    for (index, item) in items.iter().enumerate() {
+        let value = if field_segments.is_empty() {
+            Some(item)
+        } else {
+            walk_value_path(item, &field_segments)
+        };
+        let Some(value) = value else {
+            continue; // missing field / non-record item: best-effort
+        };
+        if !matches!(value, IrValue::Bool(_)) {
+            errors.push(IrError::new(
+                path,
+                IrErrorKind::TypeMismatch,
+                format!(
+                    "`visible` ref `{s}` is not boolean in the inline data (item {index} is {})",
+                    value_shape(value)
+                ),
+            ));
+            return;
+        }
+    }
+}
+
+/// Resolve a `@data` path against the frame's inline data value. `None`
+/// when the source is not inline or the path does not resolve.
+fn resolve_inline_data<'v>(
+    frame_data: Option<&'v FrameData>,
+    segments: &[&str],
+) -> Option<&'v IrValue> {
+    let data = frame_data?;
+    if data.source != "inline" {
+        return None;
+    }
+    let mut value = data.value.as_ref()?;
+    for segment in segments {
+        value = match value {
+            IrValue::Map(map) => map.get(*segment)?,
+            IrValue::List(list) => list.get(segment.parse::<usize>().ok()?)?,
+            _ => return None,
+        };
+    }
+    Some(value)
+}
+
+/// Walk `segments` through maps (field names) and lists (numeric indices).
+fn walk_value_path<'v>(mut value: &'v IrValue, segments: &[&str]) -> Option<&'v IrValue> {
+    for segment in segments {
+        value = match value {
+            IrValue::Map(map) => map.get(*segment)?,
+            IrValue::List(list) => list.get(segment.parse::<usize>().ok()?)?,
+            _ => return None,
+        };
+    }
+    Some(value)
 }
 
 /// Scan every string of an `IrValue` tree (maps and lists recurse).
@@ -1191,15 +1421,6 @@ fn check_board(board: &Board, errors: &mut Vec<IrError>) {
             &[],
             IrErrorKind::BadData,
             format!("board `layout` is `{layout}`, only `absolute` is supported"),
-        ));
-    }
-    if let Some(background) = &board.background
-        && !TokenRef::is_valid(background)
-    {
-        errors.push(IrError::new(
-            &[],
-            IrErrorKind::BadData,
-            format!("board `background` must be a token ref (`$group.name`), found `{background}`"),
         ));
     }
 
@@ -2103,7 +2324,7 @@ struct Walker<'a, 'e> {
     /// Token resolution context; frame bodies when the context carries themes.
     themes: Option<(&'a ThemeSet, &'a ThemeRef)>,
     /// Enclosing repeat/options aliases, outermost first (alias ref scope).
-    aliases: Vec<String>,
+    aliases: Vec<AliasBinding>,
     /// Inside a select option template (`@option.*` scope).
     in_option_template: bool,
     /// Ids collected in this body and their resolved kinds.
@@ -2192,7 +2413,10 @@ impl<'a, 'e> Walker<'a, 'e> {
         // a11y) and its whole subtree.
         let has_alias = if let Some(repeat) = &node.repeat {
             self.scan_ref(&repeat.over, path, RefPos::RepeatOver);
-            self.aliases.push(repeat.alias.clone());
+            self.aliases.push(AliasBinding {
+                name: repeat.alias.clone(),
+                over: Some(repeat.over.clone()),
+            });
             true
         } else {
             false
@@ -2784,7 +3008,10 @@ impl<'a, 'e> Walker<'a, 'e> {
 
                 // The mappings and the template live in the option alias
                 // scope; template nodes additionally carry `@option.*`.
-                self.aliases.push(alias.clone());
+                self.aliases.push(AliasBinding {
+                    name: alias.clone(),
+                    over: over.clone(),
+                });
                 for (field, mapping) in [
                     ("value", Some(value)),
                     ("label", Some(label)),
@@ -4751,20 +4978,6 @@ mod tests {
     }
 
     #[test]
-    fn board_background_must_be_a_token_ref() {
-        let source = r#"{ "Board": {
-            "schema_version": "1.0.0",
-            "meta": { "id": "main" },
-            "parent": { "project": "app" },
-            "background": "white",
-            "frames": []
-        } }"#;
-        let doc = Document::from_json(source).unwrap();
-        let errors = validate(&doc).unwrap_err();
-        assert_message(&errors, "board `background` must be a token ref");
-    }
-
-    #[test]
     fn node_envelope_shape_errors_carry_the_node_path() {
         let errors = validate(&frame_with_root(
             r#"{ "id": "root", "type": "page", "children": [
@@ -5015,6 +5228,236 @@ mod tests {
         ))
         .unwrap_err();
         assert_message(&errors, "is not a declared state path");
+    }
+
+    // -- `visible` must be boolean (maintainer decision, Wave 8 review) ----
+
+    #[test]
+    fn visible_state_ref_must_be_a_bool_state_var() {
+        // `ui.open` is a declared bool state var: valid.
+        let doc = scoped_frame(
+            r#"{ "id": "root", "type": "page", "children": [
+                    { "id": "v", "type": "container", "visible": "@ui.open" }
+               ] }"#,
+        );
+        validate(&doc).unwrap_or_else(|e| panic!("{e:#?}"));
+
+        // `form.email` is a declared `string` state var: a TypeMismatch
+        // Error-severity finding at the node path, and `validate` fails.
+        let errors = validate(&scoped_frame(
+            r#"{ "id": "root", "type": "page", "children": [
+                    { "id": "v", "type": "container", "visible": "@form.email" }
+               ] }"#,
+        ))
+        .unwrap_err();
+        let finding = errors
+            .iter()
+            .find(|e| e.kind == IrErrorKind::TypeMismatch)
+            .expect("a TypeMismatch finding");
+        assert_eq!(finding.severity, Severity::Error);
+        assert_eq!(finding.path, vec!["root", "v"]);
+        assert_message(&errors, "must reference a `bool` state var");
+
+        // The bool restriction does NOT apply to other ref positions: a
+        // string state ref in a style binding position stays valid.
+        let doc = scoped_frame(
+            r#"{ "id": "root", "type": "page", "children": [
+                    { "id": "c", "type": "container",
+                      "bindings": { "style.background": "@form.email" } }
+               ] }"#,
+        );
+        validate(&doc).unwrap_or_else(|e| panic!("{e:#?}"));
+    }
+
+    #[test]
+    fn visible_props_hole_must_be_declared_bool() {
+        // A `bool`-typed props_schema prop: valid.
+        let doc = Document::from_json(
+            r#"{ "ComponentRegistry": { "components": { "flag_box": {
+                "props_schema": { "flag": "bool" },
+                "root": { "id": "self", "type": "container", "visible": "@props.flag" }
+            } } } }"#,
+        )
+        .unwrap();
+        validate(&doc).unwrap_or_else(|e| panic!("{e:#?}"));
+
+        // A `string`-typed prop: TypeMismatch Error at the root path.
+        let errors = validate(
+            &Document::from_json(
+                r#"{ "ComponentRegistry": { "components": { "label_box": {
+                    "props_schema": { "label": "string" },
+                    "root": { "id": "self", "type": "container", "visible": "@props.label" }
+                } } } }"#,
+            )
+            .unwrap(),
+        )
+        .unwrap_err();
+        let finding = errors
+            .iter()
+            .find(|e| e.kind == IrErrorKind::TypeMismatch)
+            .expect("a TypeMismatch finding");
+        assert_eq!(finding.severity, Severity::Error);
+        assert_eq!(finding.path, vec!["components", "label_box", "self"]);
+        assert_message(&errors, "must be declared as `bool` in props_schema");
+
+        // An enum-typed prop is not bool either.
+        let errors = validate(
+            &Document::from_json(
+                r#"{ "ComponentRegistry": { "components": { "tone_box": {
+                    "props_schema": { "tone": "enum(a, b)" },
+                    "root": { "id": "self", "type": "container", "visible": "@props.tone" }
+                } } } }"#,
+            )
+            .unwrap(),
+        )
+        .unwrap_err();
+        assert!(errors.iter().any(|e| e.kind == IrErrorKind::TypeMismatch));
+
+        // An undeclared hole keeps the existing UndeclaredHole error and
+        // gains no spurious type error.
+        let errors = validate(
+            &Document::from_json(
+                r#"{ "ComponentRegistry": { "components": { "empty_box": {
+                    "props_schema": {},
+                    "root": { "id": "self", "type": "container", "visible": "@props.nope" }
+                } } } }"#,
+            )
+            .unwrap(),
+        )
+        .unwrap_err();
+        assert!(errors.iter().any(|e| e.kind == IrErrorKind::UndeclaredHole));
+        assert!(!errors.iter().any(|e| e.kind == IrErrorKind::TypeMismatch));
+    }
+
+    #[test]
+    fn visible_alias_ref_checks_statically_known_inline_data() {
+        // scoped_frame's inline data: rows = [ { id: 1, title: "One" } ].
+        // A repeat over @data.rows with a string field in `visible` is a
+        // statically known non-boolean: TypeMismatch Error.
+        let errors = validate(&scoped_frame(
+            r#"{ "id": "root", "type": "page", "children": [
+                    { "id": "list", "type": "container",
+                      "repeat": { "over": "@data.rows", "as": "row", "key": "id" },
+                      "visible": "@row.title" }
+               ] }"#,
+        ))
+        .unwrap_err();
+        let finding = errors
+            .iter()
+            .find(|e| e.kind == IrErrorKind::TypeMismatch)
+            .expect("a TypeMismatch finding");
+        assert_eq!(finding.severity, Severity::Error);
+        assert_message(&errors, "is not boolean in the inline data");
+
+        // A bool field across all items: valid. Missing fields in some
+        // items stay best-effort (skipped, not rejected).
+        let source = r#"{ "Frame": {
+            "schema_version": "1.0.0",
+            "id": "probe",
+            "theme": { "name": "brand", "mode": "light" },
+            "viewport": { "preset": "desktop" },
+            "data": { "source": "inline", "value": { "rows": [
+                { "id": 1, "enabled": true }, { "id": 2, "enabled": false }, { "id": 3 }
+            ] } },
+            "root": { "id": "root", "type": "page", "children": [
+                { "id": "list", "type": "container",
+                  "repeat": { "over": "@data.rows", "as": "row", "key": "id" },
+                  "visible": "@row.enabled" }
+            ] }
+        } }"#;
+        let doc = Document::from_json(source).unwrap();
+        validate(&doc).unwrap_or_else(|e| panic!("{e:#?}"));
+
+        // One item with a present non-boolean field: rejected.
+        let source = source.replace(r#"{ "id": 3 }"#, r#"{ "id": 3, "enabled": "yes" }"#);
+        let doc = Document::from_json(&source).unwrap();
+        let errors = validate(&doc).unwrap_err();
+        assert!(errors.iter().any(|e| e.kind == IrErrorKind::TypeMismatch));
+
+        // Best-effort boundary: mock data (type only known at runtime) is
+        // never rejected by the static alias check.
+        let mock = r#"{ "Frame": {
+            "schema_version": "1.0.0",
+            "id": "probe",
+            "theme": { "name": "brand", "mode": "light" },
+            "viewport": { "preset": "desktop" },
+            "data": { "source": "mock", "fixtures": "fixtures/rows.json" },
+            "root": { "id": "root", "type": "page", "children": [
+                { "id": "list", "type": "container",
+                  "repeat": { "over": "@data.rows", "as": "row", "key": "id" },
+                  "visible": "@row.enabled" }
+            ] }
+        } }"#;
+        let doc = Document::from_json(mock).unwrap();
+        validate(&doc).unwrap_or_else(|e| panic!("{e:#?}"));
+
+        // Best-effort boundary: an alias-chained `over` (`@g.links`) is not
+        // statically resolvable here and is skipped, not rejected.
+        let chained = scoped_frame(
+            r#"{ "id": "root", "type": "page", "children": [
+                    { "id": "outer", "type": "container",
+                      "repeat": { "over": "@data.rows", "as": "g", "key": "id" },
+                      "children": [
+                          { "id": "inner", "type": "container",
+                            "repeat": { "over": "@g.links", "as": "l", "key": "target" },
+                            "visible": "@l.enabled" }
+                      ] }
+               ] }"#,
+        );
+        validate(&chained).unwrap_or_else(|e| panic!("{e:#?}"));
+    }
+
+    #[test]
+    fn visible_data_ref_checks_statically_known_inline_data() {
+        // `@data.rows` resolves to a list in the inline data: statically
+        // non-boolean -> TypeMismatch Error.
+        let errors = validate(&scoped_frame(
+            r#"{ "id": "root", "type": "page", "children": [
+                    { "id": "v", "type": "container", "visible": "@data.rows" }
+               ] }"#,
+        ))
+        .unwrap_err();
+        assert!(errors.iter().any(|e| e.kind == IrErrorKind::TypeMismatch));
+
+        // A bool inline data value: valid.
+        let source = r#"{ "Frame": {
+            "schema_version": "1.0.0",
+            "id": "probe",
+            "theme": { "name": "brand", "mode": "light" },
+            "viewport": { "preset": "desktop" },
+            "data": { "source": "inline", "value": { "flag": true } },
+            "root": { "id": "root", "type": "page", "children": [
+                { "id": "v", "type": "container", "visible": "@data.flag" }
+            ] }
+        } }"#;
+        let doc = Document::from_json(source).unwrap();
+        validate(&doc).unwrap_or_else(|e| panic!("{e:#?}"));
+
+        // Mock data: best-effort, never rejected statically.
+        let mock = r#"{ "Frame": {
+            "schema_version": "1.0.0",
+            "id": "probe",
+            "theme": { "name": "brand", "mode": "light" },
+            "viewport": { "preset": "desktop" },
+            "data": { "source": "mock", "fixtures": "fixtures/flag.json" },
+            "root": { "id": "root", "type": "page", "children": [
+                { "id": "v", "type": "container", "visible": "@data.flag" }
+            ] }
+        } }"#;
+        let doc = Document::from_json(mock).unwrap();
+        validate(&doc).unwrap_or_else(|e| panic!("{e:#?}"));
+    }
+
+    #[test]
+    fn fn_visibility_shape_behavior_is_unchanged() {
+        // `fn:` refs keep their shape-only check; the Rhai host signature
+        // stays outside this pass.
+        let doc = scoped_frame(
+            r#"{ "id": "root", "type": "page", "children": [
+                    { "id": "v", "type": "container", "visible": "fn:has_error" }
+               ] }"#,
+        );
+        validate(&doc).unwrap_or_else(|e| panic!("{e:#?}"));
     }
 
     #[test]
@@ -5486,7 +5929,6 @@ mod tests {
                 project: parent_project.into(),
             },
             layout: Some("absolute".into()),
-            background: None,
             grid: None,
             frames: vec![crate::document::Placement {
                 id: "p1".into(),

@@ -1,24 +1,57 @@
-//! Canvas MVP wave 3: the board canvas.
-//!
-//! Renders the active board's canvas — each placement as a positioned
-//! rectangle with its effective viewport size and a label — replacing the
-//! wave-2 placeholder. The canvas is read-only: no editing, no navigation.
+//! Canvas MVP wave 3: the board canvas geometry. Wave 5 (see the module
+//! root) makes the editor-owned chrome follow the system appearance through
+//! GPUI Component semantic tokens while IR-derived content colors stay
+//! controlled by the project IR theme/mode. Wave 6 adds the pure viewport
+//! model (`super::viewport`) and the canvas renderer lives in
+//! `super::CanvasView`, which owns the zoom scale, focus handle and scroll
+//! handle.
 //!
 //! The pure core ([`placement_rects`], [`effective_theme_ref`],
-//! [`content_bounds`], [`resolve_color`]) resolves placements against the
-//! workspace without any display: a placement's effective viewport is its
-//! own `viewport` override when present, else the referenced frame's
-//! viewport; a dangling frame reference yields an unresolved rect with a
-//! default size instead of a panic. [`render_board_canvas`] turns those
-//! rects into gpui elements inside a scrollable container, with the board
-//! background resolved through the project's default theme and an optional
-//! snap-grid overlay.
+//! [`content_bounds`], [`resolve_color`], [`scale_rect`]) resolves placements
+//! against the workspace without any display: a placement's effective
+//! viewport is its own `viewport` override when present, else the referenced
+//! frame's viewport; a dangling frame reference yields an unresolved rect
+//! with a default size instead of a panic. [`scale_rect`] scales a rect's
+//! position and size by the viewport zoom factor for rendering.
+//!
+//! Color ownership splits in two:
+//!
+//! - **Editor chrome colors** — the board canvas content background
+//!   ([`board_background`]), the viewport surround, the grid lines, the
+//!   placement outlines and labels, and the unresolved indicators — read
+//!   the semantic tokens passed in as `colors` (from `cx.theme()`), so they
+//!   follow the system-following app appearance. The IR no longer carries a
+//!   board background: the canvas content background is the semantic
+//!   `background` token of the active app appearance.
+//! - **IR content colors** — the placement surface fills and the rendered
+//!   frame content — come from the project's IR theme/mode through
+//!   [`resolve_color`] and never switch with the system appearance. When a
+//!   token does not resolve, the editor-owned fallback
+//!   [`SURFACE_FILL_FALLBACK`] applies; it is a fixed product value,
+//!   deliberately independent of the app theme. Only the board canvas
+//!   content background and grid moved to semantic app chrome.
+//!
+//! Because IR fills are independent of the app theme, chrome drawn over them
+//! is chosen **contrast-aware** ([`placement_chrome`], [`grid_color`]): the
+//! label sits on an opaque semantic chip, borders and indicators pick the
+//! semantic token with the highest contrast against the actual IR fill, and
+//! the grid applies the named restrained [`GRID_ALPHA`] to a token that
+//! contrasts with the actual (semantic) board background. Legibility does
+//! not depend on the IR fill's lightness.
+//!
+//! Zoom scaling policy (wave 6): placement positions and sizes, content
+//! bounds and grid cell spacing scale by the viewport scale. Label text and
+//! chip padding keep the theme's font/rem size (constant screen size, legible
+//! at 25%, 100% and 400%); 1px borders and grid lines stay 1px hairlines at
+//! every zoom. The canvas renderer in `super::CanvasView` applies this.
 
 use super::LoadedProject;
+use super::frame_render;
 use crate::{Board, IrValue, Placement, ThemeRef, ThemeSet, Workspace};
+use gpui_kit::component::ColorTokens;
 use gpui_kit::component::label::Label;
 use gpui_kit::{
-    Div, InteractiveElement, ParentElement, Rgba, Stateful, StatefulInteractiveElement, Styled,
+    AnyElement, Div, ElementId, Hsla, InteractiveElement, ParentElement, Rgba, Stateful, Styled,
     div, px, rgb, rgba,
 };
 
@@ -27,6 +60,66 @@ pub const UNRESOLVED_DEFAULT_SIZE: (f32, f32) = (320.0, 240.0);
 
 /// Margin added around the content bounds of a board canvas (px).
 pub const CONTENT_MARGIN: f32 = 64.0;
+
+/// Editor-owned fallback placement surface fill, used when the placement's
+/// `$color.surface` token does not resolve (previously an inline
+/// `rgb(0xffffff)`).
+///
+/// This is an IR-content surface color and does not follow the system
+/// appearance.
+pub const SURFACE_FILL_FALLBACK: Rgba = Rgba {
+    r: 1.0,
+    g: 1.0,
+    b: 1.0,
+    a: 1.0,
+};
+
+/// Named restrained grid-line opacity (fraction of the semantic token's
+/// alpha). Reference behavior: the wave-3 grid was 8% black
+/// (`rgba(0x00000014)`); the grid stays that subtle in every app appearance
+/// and over any board background.
+pub const GRID_ALPHA: f32 = 0.08;
+
+/// Minimum WCAG contrast ratio for editor chrome (borders, unresolved
+/// indicators) drawn over arbitrary IR content.
+pub const MIN_CHROME_CONTRAST: f32 = 3.0;
+
+/// WCAG AA contrast target for label text against its immediate background.
+pub const MIN_LABEL_CONTRAST: f32 = 4.5;
+
+/// WCAG relative luminance of an sRGB color (0 = black, 1 = white).
+pub fn relative_luminance(color: Rgba) -> f32 {
+    fn linearize(channel: f32) -> f32 {
+        if channel <= 0.04045 {
+            channel / 12.92
+        } else {
+            ((channel + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    0.2126 * linearize(color.r) + 0.7152 * linearize(color.g) + 0.0722 * linearize(color.b)
+}
+
+/// WCAG contrast ratio between two colors, in the range 1 (identical) to 21
+/// (black vs white).
+pub fn contrast_ratio(a: Rgba, b: Rgba) -> f32 {
+    let la = relative_luminance(a);
+    let lb = relative_luminance(b);
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+/// The semantic token (`foreground` or `background`) with the highest
+/// contrast against `against`. The two tokens are the near-black/near-white
+/// pair of the active app palette, so one of them always reaches roughly
+/// 4.3:1 or better against any fill.
+fn contrast_pick(against: Rgba, colors: &ColorTokens) -> Hsla {
+    let foreground: Rgba = colors.foreground.into();
+    let background: Rgba = colors.background.into();
+    if contrast_ratio(foreground, against) >= contrast_ratio(background, against) {
+        colors.foreground
+    } else {
+        colors.background
+    }
+}
 
 /// One placement rendered as a rectangle on the board canvas.
 #[derive(Debug, Clone, PartialEq)]
@@ -74,10 +167,7 @@ pub fn placement_rects(workspace: &Workspace, board: &Board) -> Vec<PlacementRec
                     resolved: false,
                 },
                 Some(frame) => {
-                    let (w, h) = match &placement.viewport {
-                        Some(viewport) => viewport.size(),
-                        None => frame.viewport.size(),
-                    };
+                    let (w, h) = effective_viewport(placement, frame).size();
                     let frame_name = frame.title.clone().unwrap_or_else(|| frame.id.clone());
                     PlacementRect {
                         id: placement.id.clone(),
@@ -104,6 +194,17 @@ pub fn effective_theme_ref(placement: &Placement, frame: &crate::Frame) -> Theme
             .clone()
             .unwrap_or_else(|| frame.theme.mode.clone()),
     }
+}
+
+/// The effective viewport of a placement: the placement's own `viewport`
+/// override when present, else the referenced frame's viewport. Shared with
+/// the wave-8 evaluation foundation (`super::eval`), which needs the same
+/// rule to size the frame it evaluates.
+pub fn effective_viewport(placement: &Placement, frame: &crate::Frame) -> crate::Viewport {
+    placement
+        .viewport
+        .clone()
+        .unwrap_or_else(|| frame.viewport.clone())
 }
 
 /// Content bounds `(width, height)` of a set of rects: the maximum `x + w`
@@ -133,8 +234,10 @@ pub fn resolve_color(themes: &ThemeSet, theme_ref: &ThemeRef, token: &str) -> Op
     parse_hex_color(&text)
 }
 
-/// Parse `#RRGGBB` / `#RRGGBBAA` into a gpui color.
-fn parse_hex_color(text: &str) -> Option<Rgba> {
+/// Parse `#RRGGBB` / `#RRGGBBAA` into a gpui color. Shared with the
+/// wave-8 presentation foundation (`super::presentation`), which resolves
+/// the same IR hex color values.
+pub(crate) fn parse_hex_color(text: &str) -> Option<Rgba> {
     let hex = text.strip_prefix('#')?;
     match hex.len() {
         6 => u32::from_str_radix(hex, 16).ok().map(rgb),
@@ -145,8 +248,10 @@ fn parse_hex_color(text: &str) -> Option<Rgba> {
 
 /// The resolved `$color.surface` fill of a placement, through its effective
 /// theme ref; `None` when the frame is missing or the token does not
-/// resolve to a hex color.
-fn surface_fill(project: &LoadedProject, placement: &Placement) -> Option<Rgba> {
+/// resolve to a hex color. The caller falls back to the editor-owned
+/// [`SURFACE_FILL_FALLBACK`]. The resolution depends only on the IR theme
+/// set — never on the system appearance.
+pub(crate) fn surface_fill(project: &LoadedProject, placement: &Placement) -> Option<Rgba> {
     let frame = project
         .workspace
         .frames
@@ -160,27 +265,21 @@ fn surface_fill(project: &LoadedProject, placement: &Placement) -> Option<Rgba> 
     )
 }
 
-/// The board background color: `board.background` resolved through the
-/// project's default theme ref, else a fixed neutral gray.
-fn board_background(project: &LoadedProject, board: &Board) -> Rgba {
-    board
-        .background
-        .as_deref()
-        .and_then(|token| {
-            let defaults = &project.workspace.project.as_ref()?.defaults;
-            let theme_ref = ThemeRef {
-                name: defaults.theme.clone(),
-                mode: defaults.mode.clone(),
-            };
-            resolve_color(&project.themes, &theme_ref, token)
-        })
-        .unwrap_or_else(|| rgb(0xeceef1))
+/// The board canvas content background: editor-owned app chrome — the
+/// semantic `background` token of the active app appearance (from
+/// `cx.theme()`), so the canvas content follows the system appearance.
+/// The IR no longer carries a board background; only placement and frame
+/// fills remain IR-controlled.
+pub(crate) fn board_background(colors: &ColorTokens) -> Hsla {
+    colors.background
 }
 
 /// Grid line elements every `cell` px across a `width` x `height` content
-/// area: 1px vertical and horizontal lines.
-fn grid_lines(cell: u32, width: f32, height: f32) -> Vec<Div> {
-    let step = cell as f32;
+/// area: 1px vertical and horizontal lines in the given chrome color.
+/// The lines are 1px hairlines at every zoom; `cell` is the (already
+/// scaled) grid spacing in screen pixels.
+pub(crate) fn grid_lines(cell: f32, width: f32, height: f32, color: Hsla) -> Vec<Div> {
+    let step = cell;
     let mut lines = Vec::new();
     let mut x = step;
     while x < width {
@@ -191,7 +290,7 @@ fn grid_lines(cell: u32, width: f32, height: f32) -> Vec<Div> {
                 .top(px(0.0))
                 .w(px(1.0))
                 .h(px(height))
-                .bg(rgba(0x00000014)),
+                .bg(color),
         );
         x += step;
     }
@@ -204,22 +303,91 @@ fn grid_lines(cell: u32, width: f32, height: f32) -> Vec<Div> {
                 .top(px(y))
                 .w(px(width))
                 .h(px(1.0))
-                .bg(rgba(0x00000014)),
+                .bg(color),
         );
         y += step;
     }
     lines
 }
 
-/// One placement rectangle: absolutely positioned at (x, y) with size
-/// (w, h), a 1px border, the resolved surface fill, and the label at its
-/// top-left. Unresolved rects get a red border and label.
-fn placement_rect_element(rect: &PlacementRect, fill: Rgba) -> Div {
-    let (border, label_color) = if rect.resolved {
-        (rgb(0x9ca3af), rgb(0x111827))
+/// The editor chrome treatment of one placement rectangle.
+///
+/// Pure: everything derives from the app theme's semantic tokens (`colors`)
+/// and the rectangle's actual IR surface `fill` — never from the system
+/// appearance directly. The label is drawn on an opaque chip using the
+/// `background`/`foreground` pair, so label text keeps at least
+/// [`MIN_LABEL_CONTRAST`] against its immediate background over any IR fill.
+/// The border picks the semantic token with the highest contrast against the
+/// actual IR fill; an unresolved rectangle prefers the `destructive` token
+/// when it reaches [`MIN_CHROME_CONTRAST`] against the fill, and its label
+/// text uses `destructive` when that reaches [`MIN_LABEL_CONTRAST`] against
+/// the chip.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlacementChrome {
+    /// Rectangle border color.
+    pub border: Hsla,
+    /// Label text color (painted on the chip).
+    pub label_text: Hsla,
+    /// Opaque label chip background.
+    pub label_chip: Hsla,
+}
+
+/// The chrome treatment of `rect` over its actual IR surface `fill` (the
+/// resolved surface color, or [`SURFACE_FILL_FALLBACK`]).
+pub fn placement_chrome(rect: &PlacementRect, fill: Rgba, colors: &ColorTokens) -> PlacementChrome {
+    let destructive: Rgba = colors.destructive.into();
+    let chip = colors.background;
+    let chip_rgba: Rgba = chip.into();
+    let border = if !rect.resolved && contrast_ratio(destructive, fill) >= MIN_CHROME_CONTRAST {
+        colors.destructive
     } else {
-        (rgb(0xdc2626), rgb(0xdc2626))
+        contrast_pick(fill, colors)
     };
+    let label_text =
+        if !rect.resolved && contrast_ratio(destructive, chip_rgba) >= MIN_LABEL_CONTRAST {
+            colors.destructive
+        } else {
+            colors.foreground
+        };
+    PlacementChrome {
+        border,
+        label_text,
+        label_chip: chip,
+    }
+}
+
+/// The grid line color: the semantic token with the highest contrast against
+/// the actual board background (the semantic `background` token of the
+/// active app appearance), painted at the named restrained [`GRID_ALPHA`].
+/// The grid stays subtle over light and dark app appearances.
+pub fn grid_color(board_background: Rgba, colors: &ColorTokens) -> Hsla {
+    Hsla {
+        a: GRID_ALPHA,
+        ..contrast_pick(board_background, colors)
+    }
+}
+
+/// One placement rectangle: absolutely positioned at (x, y) with size
+/// (w, h), a 1px contrast-aware chrome border, the resolved IR surface fill,
+/// and the label at its top-left on an opaque semantic chip. Unresolved
+/// rects get the destructive treatment when it contrasts with the fill.
+///
+/// The rect's position and size are expected to be already scaled by the
+/// viewport zoom (see [`scale_rect`]); the label text and chip padding keep
+/// the theme's font/rem size and the border stays a 1px hairline.
+///
+/// The rect carries a stable element id namespaced by `id_prefix`
+/// (project generation + board path + placement id, see
+/// [`frame_render::placement_id_prefix`]) so the label inside stays
+/// uniquely identified across boards, placements of the same frame, and
+/// project reopens.
+pub(crate) fn placement_rect_element(
+    rect: &PlacementRect,
+    fill: Rgba,
+    colors: &ColorTokens,
+    id_prefix: &str,
+) -> Stateful<Div> {
+    let chrome = placement_chrome(rect, fill, colors);
     div()
         .absolute()
         .left(px(rect.x))
@@ -227,52 +395,81 @@ fn placement_rect_element(rect: &PlacementRect, fill: Rgba) -> Div {
         .w(px(rect.w))
         .h(px(rect.h))
         .border_1()
-        .border_color(border)
+        .border_color(chrome.border)
         .bg(fill)
-        .p_1()
-        .child(Label::new(rect.label.clone()).text_color(label_color))
+        .child(
+            div().bg(chrome.label_chip).p_1().child(
+                Label::new(rect.label.clone())
+                    .id(ElementId::Name(
+                        frame_render::namespaced_element_id(id_prefix, "placement-label").into(),
+                    ))
+                    .text_color(chrome.label_text),
+            ),
+        )
+        .id(ElementId::Name(
+            frame_render::namespaced_element_id(id_prefix, "placement").into(),
+        ))
 }
 
-/// Render the board canvas: a scrollable container filling the remaining
-/// window space, holding an inner content div sized to [`content_bounds`]
-/// with the board background, the optional visible grid, and one positioned
-/// rectangle per placement. An empty board renders background and grid only.
+/// One resolved placement: the editor chrome (contrast-aware 1px outline)
+/// around real frame content rendered inside the rect (wave 9).
 ///
-/// The scroll container is a `Stateful<Div>`: gpui 0.3.0 exposes
-/// `overflow_scroll` on the `StatefulInteractiveElement` trait, which
-/// `Div` only implements after `.id(...)` assigns an element id.
-pub fn render_board_canvas(project: &LoadedProject, board: &Board) -> Stateful<Div> {
-    let rects = placement_rects(&project.workspace, board);
-    let (content_w, content_h) = content_bounds(&rects);
-
-    let mut content = div()
-        .relative()
-        .w(px(content_w))
-        .h(px(content_h))
-        .bg(board_background(project, board));
-
-    if let Some(grid) = &board.grid {
-        if grid.visible && grid.size > 0 {
-            content = content.children(grid_lines(grid.size, content_w, content_h));
-        }
+/// The content is clipped to the placement rect — a frame is a viewport.
+/// The placement keeps its identity through a stable element id namespaced
+/// by `id_prefix` (project generation + board path + placement id), so
+/// node element ids inside the frame subtree stay unique across boards,
+/// repeated placements and project reopens. Unresolved placements keep
+/// [`placement_rect_element`] (rectangle, label chip, unresolved
+/// indicator).
+///
+/// The rect's position and size are expected to be already scaled by the
+/// viewport zoom (see [`scale_rect`]); the outline stays a 1px hairline at
+/// every zoom.
+pub(crate) fn placement_frame_element(
+    rect: &PlacementRect,
+    fill: Rgba,
+    colors: &ColorTokens,
+    content: Option<AnyElement>,
+    id_prefix: &str,
+) -> Stateful<Div> {
+    let chrome = placement_chrome(rect, fill, colors);
+    let mut el = div()
+        .absolute()
+        .left(px(rect.x))
+        .top(px(rect.y))
+        .w(px(rect.w))
+        .h(px(rect.h))
+        .border_1()
+        .border_color(chrome.border)
+        .bg(fill);
+    if let Some(content) = content {
+        el = el.child(
+            div()
+                .absolute()
+                .size_full()
+                .overflow_hidden()
+                .child(content),
+        );
     }
+    el.id(ElementId::Name(
+        frame_render::namespaced_element_id(id_prefix, "placement").into(),
+    ))
+}
 
-    content = content.children(
-        board
-            .frames
-            .iter()
-            .zip(rects.iter())
-            .map(|(placement, rect)| {
-                let fill = surface_fill(project, placement).unwrap_or_else(|| rgb(0xffffff));
-                placement_rect_element(rect, fill)
-            }),
-    );
-
-    div()
-        .id("board-canvas-scroll")
-        .flex_1()
-        .overflow_scroll()
-        .child(content)
+/// Scale a placement rect's position and size by the viewport zoom factor.
+/// Pure: returns a new rect; the label and `resolved` flag are unchanged.
+/// The label text itself is not scaled (it keeps the theme font size), so
+/// labels stay legible at every zoom level.
+pub fn scale_rect(rect: &PlacementRect, scale: f32) -> PlacementRect {
+    PlacementRect {
+        id: rect.id.clone(),
+        x: rect.x * scale,
+        y: rect.y * scale,
+        w: rect.w * scale,
+        h: rect.h * scale,
+        label: rect.label.clone(),
+        resolved: rect.resolved,
+    }
 }
 
 #[cfg(test)]
@@ -460,7 +657,6 @@ mod tests {
                         project: "app".into(),
                     },
                     layout: None,
-                    background: None,
                     grid: None,
                     frames: vec![Placement {
                         id: "p1".into(),
@@ -481,5 +677,227 @@ mod tests {
         assert_eq!((rect.x, rect.y), (10.0, 20.0));
         assert_eq!((rect.w, rect.h), UNRESOLVED_DEFAULT_SIZE);
         assert_eq!(rect.label, "unresolved frame: frames/missing.frame.json");
+    }
+
+    #[test]
+    fn scale_rect_scales_position_and_size_but_keeps_label() {
+        let rect = PlacementRect {
+            id: "p".into(),
+            x: 100.0,
+            y: 50.0,
+            w: 200.0,
+            h: 100.0,
+            label: "p · Frame · 200x100".into(),
+            resolved: true,
+        };
+        let scaled = scale_rect(&rect, 2.0);
+        assert_eq!(
+            (scaled.x, scaled.y, scaled.w, scaled.h),
+            (200.0, 100.0, 400.0, 200.0)
+        );
+        assert_eq!(scaled.label, rect.label);
+        assert_eq!(scaled.id, rect.id);
+        assert!(scaled.resolved);
+
+        let scaled = scale_rect(&rect, 0.25);
+        assert_eq!(
+            (scaled.x, scaled.y, scaled.w, scaled.h),
+            (25.0, 12.5, 50.0, 25.0)
+        );
+    }
+
+    #[test]
+    fn editor_owned_surface_fill_fallback_matches_the_documented_value() {
+        // Wave 5 pins the fallback as a named constant so the documented
+        // editor-owned value cannot drift silently. The board canvas
+        // background is app chrome (the semantic `background` token) and
+        // has no fixed fallback anymore.
+        assert_eq!(SURFACE_FILL_FALLBACK, rgb(0xffffff));
+    }
+
+    #[test]
+    fn contrast_ratio_matches_wcag_reference_values() {
+        // Black vs white is the WCAG maximum of 21:1.
+        assert!((contrast_ratio(rgb(0x000000), rgb(0xffffff)) - 21.0).abs() < 0.01);
+        // Identical colors contrast 1:1.
+        assert!((contrast_ratio(rgb(0x808080), rgb(0x808080)) - 1.0).abs() < 0.01);
+        // The well-known #767676-on-white pair is 4.54:1 (WCAG AA boundary).
+        let ratio = contrast_ratio(rgb(0x767676), rgb(0xffffff));
+        assert!((ratio - 4.54).abs() < 0.05, "expected ~4.54, got {ratio}");
+    }
+
+    #[test]
+    fn label_chip_pair_meets_aa_in_both_app_palettes() {
+        // The chip is the opaque `background`/`foreground` pair, so label
+        // text contrast does not depend on the IR fill underneath.
+        for colors in [ColorTokens::light(), ColorTokens::dark()] {
+            let foreground: Rgba = colors.foreground.into();
+            let background: Rgba = colors.background.into();
+            let ratio = contrast_ratio(foreground, background);
+            assert!(
+                ratio >= MIN_LABEL_CONTRAST,
+                "chip pair contrast {ratio} below {MIN_LABEL_CONTRAST}"
+            );
+        }
+    }
+
+    #[test]
+    fn placement_chrome_keeps_labels_and_borders_legible_over_ir_fills() {
+        let resolved = PlacementRect {
+            id: "p".into(),
+            x: 0.0,
+            y: 0.0,
+            w: 10.0,
+            h: 10.0,
+            label: String::new(),
+            resolved: true,
+        };
+        let unresolved = PlacementRect {
+            resolved: false,
+            ..resolved.clone()
+        };
+        // Light, dark, mid-tone and the fixture canvas/surface fills.
+        let fills = [
+            rgb(0xffffff),
+            rgb(0x000000),
+            rgb(0x808080),
+            rgb(0xf0f0f2),
+            rgb(0x1a1a1a),
+        ];
+        for colors in [ColorTokens::light(), ColorTokens::dark()] {
+            let destructive: Rgba = colors.destructive.into();
+            let chip: Rgba = colors.background.into();
+            for fill in fills {
+                for rect in [&resolved, &unresolved] {
+                    let chrome = placement_chrome(rect, fill, &colors);
+                    let label_text: Rgba = chrome.label_text.into();
+                    let border: Rgba = chrome.border.into();
+                    // Label text keeps AA contrast against its opaque chip,
+                    // whatever the IR fill underneath.
+                    let label_ratio = contrast_ratio(label_text, chip);
+                    assert!(
+                        label_ratio >= MIN_LABEL_CONTRAST,
+                        "label contrast {label_ratio} below {MIN_LABEL_CONTRAST} (fill {fill:?})"
+                    );
+                    // The border stays visible against the actual IR fill.
+                    let border_ratio = contrast_ratio(border, fill);
+                    assert!(
+                        border_ratio >= MIN_CHROME_CONTRAST,
+                        "border contrast {border_ratio} below {MIN_CHROME_CONTRAST} (fill {fill:?})"
+                    );
+                    if !rect.resolved {
+                        // Unresolved prefers destructive exactly when it
+                        // meets the contrast bar against the fill/chip.
+                        let destructive_on_fill = contrast_ratio(destructive, fill);
+                        if destructive_on_fill >= MIN_CHROME_CONTRAST {
+                            assert_eq!(chrome.border, colors.destructive);
+                        }
+                        let destructive_on_chip = contrast_ratio(destructive, chip);
+                        if destructive_on_chip >= MIN_LABEL_CONTRAST {
+                            assert_eq!(chrome.label_text, colors.destructive);
+                        } else {
+                            assert_eq!(chrome.label_text, colors.foreground);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn grid_color_is_restrained_over_the_semantic_board_backgrounds() {
+        /// Alpha-composite `fg` over an opaque `bg` (the paint result GPUI
+        /// produces for a translucent Hsla background).
+        fn composite_over(fg: Rgba, bg: Rgba) -> Rgba {
+            let a = fg.a;
+            Rgba {
+                r: fg.r * a + bg.r * (1.0 - a),
+                g: fg.g * a + bg.g * (1.0 - a),
+                b: fg.b * a + bg.b * (1.0 - a),
+                a: 1.0,
+            }
+        }
+
+        // The board canvas background is editor-owned app chrome: the
+        // semantic `background` token of each app appearance.
+        for colors in [ColorTokens::light(), ColorTokens::dark()] {
+            let board_bg: Rgba = board_background(&colors).into();
+            let grid = grid_color(board_bg, &colors);
+            // Named restrained opacity, never full strength.
+            assert_eq!(grid.a, GRID_ALPHA);
+            // The underlying token is the semantic color that contrasts
+            // with the actual (semantic) board background.
+            let token = Hsla { a: 1.0, ..grid };
+            let token_rgba: Rgba = token.into();
+            assert!(
+                contrast_ratio(token_rgba, board_bg) >= MIN_CHROME_CONTRAST,
+                "grid token does not contrast with the board background"
+            );
+            // Painted at GRID_ALPHA the grid stays subtle: the composited
+            // line contrasts only slightly with the board background
+            // (the wave-3 8%-black reference lands near 1.2:1).
+            let grid_rgba: Rgba = grid.into();
+            let blended = composite_over(grid_rgba, board_bg);
+            let subtle = contrast_ratio(blended, board_bg);
+            assert!(
+                subtle <= 1.5,
+                "grid not restrained: composited contrast {subtle} over {board_bg:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn board_background_is_the_semantic_token_and_follows_the_appearance() {
+        // Editor-owned app chrome: the board canvas content background is
+        // the semantic `background` token, so it switches with the system
+        // appearance (light: near-white, dark: near-black) and no longer
+        // resolves from the IR theme.
+        let light = ColorTokens::light();
+        let dark = ColorTokens::dark();
+        assert_eq!(board_background(&light), light.background);
+        assert_eq!(board_background(&dark), dark.background);
+        let light_bg: Rgba = board_background(&light).into();
+        let dark_bg: Rgba = board_background(&dark).into();
+        assert_ne!(light_bg, dark_bg, "appearances must differ");
+        // Light appearance background is near-white, dark near-black.
+        assert!(relative_luminance(light_bg) > 0.9);
+        assert!(relative_luminance(dark_bg) < 0.1);
+    }
+
+    #[test]
+    fn ir_content_colors_depend_only_on_the_ir_theme_mode() {
+        let project = example_project("hello_tabs_proto");
+        // The brand theme declares light mode only. Resolving a content
+        // token through the project default ref (light) yields the IR value;
+        // resolving through a dark IR mode yields nothing — the IR mode, not
+        // the app/system appearance, controls content colors.
+        let light_ref = ThemeRef {
+            name: "brand".into(),
+            mode: "light".into(),
+        };
+        assert_eq!(
+            resolve_color(&project.themes, &light_ref, "$color.canvas"),
+            Some(rgb(0xf0f0f2))
+        );
+        let dark_ref = ThemeRef {
+            name: "brand".into(),
+            mode: "dark".into(),
+        };
+        assert_eq!(
+            resolve_color(&project.themes, &dark_ref, "$color.canvas"),
+            None
+        );
+
+        // A placement's surface fill resolves through the frame's theme ref.
+        let hello = board_of(&project, "hello.board.json");
+        let placement = &hello.frames[0];
+        assert_eq!(surface_fill(&project, placement), Some(rgb(0xffffff)));
+        // A dangling frame reference yields no fill (the caller uses the
+        // documented editor-owned fallback).
+        let dangling = Placement {
+            frame: "frames/missing.frame.json".into(),
+            ..placement.clone()
+        };
+        assert_eq!(surface_fill(&project, &dangling), None);
     }
 }

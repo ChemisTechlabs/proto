@@ -87,12 +87,16 @@ cannot carry a v1 feature, the emitter degrades and documents it; where the
 IR itself forbids the shape, it is a parse/validation error, not a
 degradation case:
 
-| feature                             | targets without support      | behavior                                                                    |
-| ----------------------------------- | ---------------------------- | --------------------------------------------------------------------------- |
-| scrollbar styling                   | SwiftUI                      | native indicators only; the emitter documents the degradation               |
-| `wrap` on `row`/`column`            | targets without wrapping     | degrade to a non-wrapping row/column; the emitter documents the degradation |
-| `position` outside a `stack` parent | all (not a degradation case) | validation error                                                            |
-| `repeat` without `key`              | all (not a degradation case) | not possible — parse error (`key` is required)                              |
+| feature                                            | targets without support       | behavior                                                                                                         |
+| -------------------------------------------------- | ----------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| scrollbar styling                                  | SwiftUI                       | native indicators only; the emitter documents the degradation                                                    |
+| `wrap` on `row`/`column`                           | targets without wrapping      | degrade to a non-wrapping row/column; the emitter documents the degradation                                      |
+| `border` style `dotted`                            | GPUI canvas (solid/dashed)    | renders dashed; the canvas records `unsupported-border-style`                                                    |
+| `linear` gradient, stop count ≠ 2                  | GPUI canvas (two stops)       | first stop color paints; the canvas records `unsupported-gradient-paint`                                         |
+| `linear` gradient stop position outside 0..=1      | GPUI canvas (0..=1 positions) | identified (`unsupported-gradient-paint`); first stop color paints; declared positions are never clamped         |
+| `position.anchor` other than the stack node itself | all                           | identified (`unsupported-stack-anchor`); the default center anchor paints (sibling anchoring is not implemented) |
+| `position` outside a `stack` parent                | all (not a degradation case)  | validation error                                                                                                 |
+| `repeat` without `key`                             | all (not a degradation case)  | not possible — parse error (`key` is required)                                                                   |
 
 ## 2. Styles: tokens, cascade, classes, variants, states
 
@@ -117,7 +121,11 @@ degradation case:
   `style`; never referenced → `unused-class` warning.
 - **Local `style`**: per-node overrides. No implicit inheritance — a node declares
   its style explicitly via global or local tokens, so an isolated component makes
-  sense anywhere; complex changes are Rhai. Literals only in local `style`;
+  sense anywhere; complex changes are Rhai. A `text` node without `style.color`
+  renders in the theme's `color.on-surface` token when it resolves, otherwise
+  the fixed neutral `#6b7280` (`FALLBACK_TEXT_COLOR` in `src/canvas/presentation.rs`)
+  — never the GPUI/system Label default, so IR content colors never follow the
+  system appearance (light/dark). Literals only in local `style`;
   provenance recorded at load. Spacing lives only in layout props — `gap`
   (between children), `padding` (inside the box), `margin` (outer, §1) — never
   in `style`. The style vocabulary is closed: unknown style keys are **parse

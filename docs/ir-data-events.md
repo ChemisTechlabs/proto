@@ -45,7 +45,16 @@ Back to [ir.md](ir.md). Node envelope: [ir.md](ir.md). Primitive contracts:
 - **Visibility**: `visible: "@ui.menu_open"` (state ref) or `visible:
   "fn:has_error"` (named Rhai fn returning bool). Inside a component body a
   prop ref works too (`visible: "@props.dot"` — the instance decides). No
-  inline expressions.
+  inline expressions. **`visible` must be boolean**: the referenced state var
+  must be declared `bool`, a `@props.x` hole must be declared in
+  `props_schema` with type exactly `bool`, and a `fn:name` must return bool.
+  The load-time validator enforces this as a `TypeMismatch` Error for direct
+  state paths and `props_schema` declarations, and statically checks alias
+  and `@data` refs when the inline data proves the value's type. The
+  static boundary: `mock`/`api` data, alias-chained `over` refs, option
+  aliases over inline `items`, and items missing the referenced field are
+  **best-effort** — their types are only known at runtime and are never
+  rejected by the static check.
 
 ### @-ref scoping rules
 

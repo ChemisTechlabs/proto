@@ -1,0 +1,172 @@
+{
+  "$schema": "../../schemas/ir.schema.json",
+  "Theme": {
+    "name": "gallery",
+    "mode": "light",
+    "description": "Tokens for the layout gallery fixture: every group the Wave 9 renderer consumes.",
+    "groups": {
+      "color": {
+        "$type": "color",
+        "tokens": {
+          "surface": {
+            "$value": "#ffffff"
+          },
+          "surface-raised": {
+            "$value": "#fafafa"
+          },
+          "canvas": {
+            "$value": "#f0f0f2"
+          },
+          "on-surface": {
+            "$value": "#1a1a1a"
+          },
+          "on-surface-muted": {
+            "$value": "#71717a"
+          },
+          "primary": {
+            "$value": "#4f46e5"
+          },
+          "on-primary": {
+            "$value": "#ffffff"
+          },
+          "danger": {
+            "$value": "#dc2626"
+          },
+          "divider": {
+            "$value": "#e4e4e7"
+          }
+        }
+      },
+      "space": {
+        "$type": "dimension",
+        "tokens": {
+          "1": {
+            "$value": "4px"
+          },
+          "2": {
+            "$value": "8px"
+          },
+          "3": {
+            "$value": "12px"
+          },
+          "4": {
+            "$value": "16px"
+          }
+        }
+      },
+      "size": {
+        "$type": "dimension",
+        "tokens": {
+          "card": {
+            "$value": "320px"
+          }
+        }
+      },
+      "radius": {
+        "$type": "dimension",
+        "tokens": {
+          "sm": {
+            "$value": "4px"
+          },
+          "md": {
+            "$value": "8px"
+          },
+          "lg": {
+            "$value": "12px"
+          },
+          "full": {
+            "$value": "9999px"
+          }
+        }
+      },
+      "text": {
+        "$type": "dimension",
+        "tokens": {
+          "sm": {
+            "$value": "12px"
+          },
+          "md": {
+            "$value": "15px"
+          },
+          "lg": {
+            "$value": "20px"
+          },
+          "xl": {
+            "$value": "28px"
+          }
+        }
+      },
+      "number": {
+        "$type": "number",
+        "tokens": {
+          "half": {
+            "$value": 0.5
+          },
+          "lh": {
+            "$value": "24px"
+          }
+        }
+      },
+      "border": {
+        "$type": "border",
+        "tokens": {
+          "subtle": {
+            "$value": {
+              "color": "#e4e4e7",
+              "width": "1px",
+              "style": "solid"
+            }
+          }
+        }
+      },
+      "shadow": {
+        "$type": "shadow",
+        "tokens": {
+          "menu": {
+            "$value": {
+              "offsetX": "0px",
+              "offsetY": "8px",
+              "blur": "24px",
+              "spread": "0px",
+              "color": "#00000033"
+            }
+          }
+        }
+      },
+      "type": {
+        "$type": "typography",
+        "tokens": {
+          "body": {
+            "$value": {
+              "fontFamily": "Inter",
+              "fontSize": "14px",
+              "fontWeight": 400,
+              "lineHeight": "20px"
+            }
+          }
+        }
+      },
+      "gradient": {
+        "$type": "gradient",
+        "tokens": {
+          "fade": {
+            "$value": {
+              "type": "linear",
+              "angle": 90,
+              "stops": [
+                {
+                  "color": "#4f46e5",
+                  "position": 0
+                },
+                {
+                  "color": "#818cf8",
+                  "position": 1
+                }
+              ]
+            }
+          }
+        }
+      }
+    }
+  }
+}
