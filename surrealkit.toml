@@ -2,7 +2,7 @@
 #
 # Topology (docs/ir-project.md §8): one SurrealKV engine embedded in the app
 # process, one engine directory in the app data directory, one namespace and
-# one database for all projects (fixed labels proto/proto). Namespace and
+# one database for all projects (fixed labels chemis/proto). Namespace and
 # database are created at app bootstrap (DEFINE NAMESPACE / DEFINE DATABASE);
 # this target only declares where `sync` applies database/schema/.
 #
@@ -14,7 +14,7 @@
 
 [target.local]
 host = "surrealkv://./data/proto-db"
-ns = "proto"
+ns = "chemis"
 db = "proto"
 primary = true
 auth_level = "none"

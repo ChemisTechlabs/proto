@@ -285,6 +285,14 @@ registry document — a versioned map `id → Component`
   primitives. Dropping a new file into the directory is enough — no central
   registry file to edit.
 
+**Export convention (decided).** Ingest splits each registry file into one
+`component` record per map entry; export rebuilds ONE registry document per
+project — a single `ComponentRegistry` map of all the project's component
+records, keyed by `name`. The original multi-file grouping is not preserved (§8
+export mapping). The rebuilt registry is written to the fixed conventional
+location `components/registry.json`, with the exported `project.json` carrying
+`"components_dir": "components"` so the loader's directory scan discovers it.
+
 ### Directory load semantics
 
 `load_project` (`src/loader.rs`) scans a project directory into a `Workspace`:
@@ -423,7 +431,7 @@ in `database/schema/*.surql`, with `surrealkit.toml` at the repo root.
 **Topology (single-user, embedded).** One SurrealKV engine embedded in the app
 process (Rust `surrealdb` crate, `kv-surrealkv` feature), one engine directory
 in the app data directory, and one namespace + one database for all projects
-(fixed labels `proto`/`proto`, created at bootstrap). Multi-project tabs share
+(fixed labels `chemis`/`proto`, created at bootstrap). Multi-project tabs share
 the engine; projects are logical partitions inside the single database, never
 separate databases. The schema is applied at app startup through SurrealKit as a
 Rust library (`embed_schema!`); the embedded engine takes an exclusive lock, so
@@ -686,7 +694,12 @@ top-level fields. Placements export from `->places->frame` edges back into the
 board file's `frames` array: edge `name` → placement `id`, `out` → the frame
 reference, edge data → `position` / `viewport?` / `mode?` / `state?`; emission
 order is deterministic (by `name`) because placement order is not semantic.
-`project.boards` exports in array order (menu order).
+`project.boards` exports in array order (menu order). Component registries
+follow the same normalization: ingest splits each `components_dir` registry file
+into one `component` record per map entry (map key → `name`); export rebuilds
+ONE registry document per project — a single `ComponentRegistry` map of all the
+project's component records. The original multi-file grouping is not preserved,
+like source-path preservation.
 
 **Open points.** Source-path preservation for round-trip export (flatten
 convention `<name>.frame.json` vs arbitrary workspace layouts;
@@ -694,12 +707,10 @@ convention `<name>.frame.json` vs arbitrary workspace layouts;
 retention duration (starting default 30d); whether pre-existing store rows exist
 — if they do, the storage timestamps need a backfill migration and the hardened
 `frame.theme` link needs a repair pass (ASSERT/DEFAULT are not retroactive; any
-UPDATE re-validates the whole record); the asset reference spelling, bare id vs
-`asset:`-prefixed (product decision required before ingest code —
-[ir-data-events.md](ir-data-events.md) §4); asset file lifecycle (orphan GC,
-refcount before deleting shared content-addressed files); the workspace↔store
-byte round-trip (import/export copy semantics, bundle assembly, §1); the
-interaction of numbered data migrations with the IR-dialect chain
+UPDATE re-validates the whole record); asset file lifecycle (orphan GC, refcount
+before deleting shared content-addressed files); the workspace↔store byte
+round-trip (import/export copy semantics, bundle assembly, §1); the interaction
+of numbered data migrations with the IR-dialect chain
 ([ir-lifecycle.md](ir-lifecycle.md) §3) and the rollback contract above; the
 `meta` DDL-version source of truth and where
 `DEFINE NAMESPACE`/`DEFINE DATABASE` live.

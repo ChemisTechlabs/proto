@@ -18,11 +18,15 @@
 pub mod canvas;
 pub mod component;
 pub mod document;
+pub mod live_update;
 pub mod loader;
+#[cfg(feature = "mcp")]
+pub mod mcp;
 pub mod node;
 pub mod primitives;
 pub mod prop_schema;
 pub mod schema;
+pub mod storage;
 pub mod style;
 pub mod theme;
 pub mod validate;
@@ -38,6 +42,7 @@ pub use document::{
 pub use loader::{LoadError, load_project};
 pub use node::{A11y, Node, NodePatch, NodeType, Repeat, SelectItem, SelectOptions, StateLayer};
 pub use primitives::{PrimitiveProps, Props};
+pub use storage::{DDL_VERSION, StorageError, Store};
 pub use style::Style;
 pub use theme::{Theme, ThemeSet, TokenError, TokenGroup, TokenLeaf};
 pub use validate::{

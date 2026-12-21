@@ -9,10 +9,40 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 schemars = { version = "1.2.3", features = ["derive"] }
 gpui-kit = { version = "1", optional = true }
+# Embedded store (docs/ir-project.md section 8): one SurrealKV engine in the
+# app process. `default-features = false` keeps the remote protocols and TLS
+# stacks out; surrealkit still enables surrealdb's `protocol-http`/`jwks`.
+surrealdb = { version = "4.1.2", default-features = false, features = ["kv-surrealkv"] }
+# Schema sync as a Rust library (`embed_schema!`), no CLI features.
+surrealkit = { version = "1.0.0-rc.3", default-features = false }
+# Dedicated runtime owned by src/storage (the GPUI canvas is not a tokio app).
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }
+# Live-query stream consumption (src/storage/live.rs): surrealdb::Stream
+# implements futures::Stream and the SDK does not re-export StreamExt.
+# Already in the tree through surrealdb itself (0.3.34).
+futures = "0.3"
+# In-process MCP server (src/mcp, Phase 4): the official Rust SDK, streamable
+# HTTP server transport only. `default-features = false` keeps the client
+# transports, auth stacks and encoding helpers out.
+rmcp = { version = "3.16", optional = true, default-features = false, features = [
+  "macros",
+  "server",
+  "transport-streamable-http-server",
+] }
+# HTTP server hosting the rmcp streamable-HTTP tower service (the same
+# hosting pattern the rmcp test suite uses). http1 + tokio only.
+axum = { version = "0.8", optional = true, default-features = false, features = ["http1", "tokio"] }
+# CancellationToken for the MCP server shutdown signal (rmcp's server
+# config takes one; the crate does not re-export tokio-util).
+tokio-util = { version = "0.7", optional = true }
 
 [features]
 default = []
-gui = ["dep:gpui-kit"]
+# In-process MCP server over the shared store (src/mcp). Pulls the tokio
+# features the HTTP transport and its tests need; the default build stays
+# lean without them.
+mcp = ["dep:rmcp", "dep:axum", "dep:tokio-util", "tokio/net", "tokio/io-util", "tokio/time"]
+gui = ["dep:gpui-kit", "mcp"]
 # Drives the proto-canvas window from a script (gpui-kit driver). Implies
 # `gui`; needs debug assertions and GPUI_KIT_DRIVER=stdin or socket:<path>.
 driver = ["gui", "gpui-kit/driver"]
@@ -24,3 +54,14 @@ required-features = ["gui"]
 
 [dev-dependencies]
 jsonschema = "0.66.1"
+tempfile = "3"
+
+# Build-size diet: full debuginfo (default 2) on the surrealdb/gpui dependency
+# tree produces tens of GB of retained codegen-unit objects across feature
+# combinations. Line-tables-only keeps panic locations and backtraces usable
+# at a fraction of the size.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.test]
+debug = "line-tables-only"

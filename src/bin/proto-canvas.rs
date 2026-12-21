@@ -7,9 +7,19 @@
 //!
 //! Dev/test entry points:
 //!
-//! - `PROTO_CANVAS_PROJECT=<dir>` opens the project directory at startup
-//!   through the same load/validate path as the Open button (the gpui-kit
-//!   driver cannot operate the native file picker).
+//! - The **Open** button (or `Cmd/Ctrl+O`) lists the projects stored in the
+//!   embedded SurrealDB store and opens one from the database; "Import from
+//!   directory…" keeps the native file picker for filesystem projects.
+//! - `PROTO_CANVAS_PROJECT=<dir>` ingests the project directory into the
+//!   store at startup and opens it from the database through the same path
+//!   as the picker (the gpui-kit driver cannot operate the native picker).
+//! - `PROTO_CANVAS_DB=<dir>` overrides the store directory (default: the
+//!   platform app-data directory under `proto/proto-db`, falling back to
+//!   `./data/proto-db`, matching `surrealkit.toml`).
+//! - When the store opens, the in-process MCP server (the `mcp` feature,
+//!   implied by `gui`) starts alongside it, sharing the same store —
+//!   `PROTO_MCP=0` disables it, `PROTO_MCP_PORT` overrides the default port
+//!   8765. Agents connect at `http://127.0.0.1:<port>/mcp`; see `proto::mcp`.
 //! - `GPUI_KIT_DRIVER=stdin` with `--features driver` drives the window from
 //!   a script (clicks, screenshots, `quit`); see the gpui-kit driver docs.
 

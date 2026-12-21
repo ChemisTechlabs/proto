@@ -152,11 +152,29 @@
 //! empty content root), so no fallback path exists; window tests remain
 //! gated on the `driver` feature.
 //!
+//! Phase 3b-2 (live updates, issue #5): the canvas opens projects from the
+//! embedded store, not only the filesystem. [`live_bridge`] owns one
+//! lazily-opened [`Store`] and a [`LiveHub`]; the Open button lists
+//! `Store::list_projects()` in a picker dialog (the native file picker
+//! stays as the import action), and the [`AUTO_OPEN_ENV`] directory is
+//! ingested into the store and then opened from the DB. Live-query
+//! [`Change`] events cross from the store's tokio runtime to the GPUI
+//! executor through runtime-agnostic edges (broadcast `recv()` awaited in
+//! `cx.spawn_in`; store reads spawned on the store runtime and awaited via
+//! `JoinHandle`). Each event resolves through the pure
+//! [`crate::live_update`] brain — affected-set resolution plus the
+//! record-id-keyed render cache — so only the affected placements are
+//! invalidated and recomputed; `cx.notify()` fires only at the edges.
+//! Filesystem-opened projects keep the previous direct render path.
+//!
 //! Gated behind the `gui` cargo feature (see `src/lib.rs`); default builds
 //! stay free of GUI dependencies.
 
 // Explicit imports, not `use gpui_kit::*`: the kit re-exports a `test` attribute
 // macro that would shadow the builtin `#[test]` in this module's test submodule.
+use crate::live_update::{CachedGeometry, CachedRect, RecordIndex, RenderCache};
+use crate::storage::Store;
+use crate::storage::live::LiveHub;
 use crate::{IrError, Severity, ThemeSet, Workspace, load_project, validate_workspace};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::button::ButtonVariants as _;
@@ -187,6 +205,7 @@ pub mod diagnostics;
 pub mod eval;
 pub mod eval_nodes;
 pub mod frame_plan;
+mod live_bridge;
 pub mod presentation;
 pub mod scroll_router;
 pub mod viewport;
@@ -608,6 +627,13 @@ pub struct ProjectState {
     /// Board tabs of this project; the active tab selects the board shown
     /// in the canvas.
     pub tabs: BoardTabs,
+    /// Phase 3b-2: the live-update state of a store-opened project — the
+    /// record-id index and render cache the live bridge maintains. `None`
+    /// for filesystem-opened projects (no record ids, no live bridge).
+    pub db: Option<DbProjectState>,
+    /// Phase 3b-2: bumped on every applied live change; part of the tree
+    /// sync key so content changes rebuild the component tree.
+    pub(crate) content_revision: u64,
     /// Per-board viewport (zoom scale) state, keyed by stable board path.
     /// Preserved when switching board tabs within this project.
     pub viewports: ViewportStore,
@@ -641,6 +667,24 @@ pub struct ProjectState {
     pub(crate) tree: std::collections::HashMap<String, BoardTreeState>,
 }
 
+/// Phase 3b-2: the store identity and live-update state of an open project
+/// (present only for projects opened from the embedded store).
+pub struct DbProjectState {
+    /// The project short name (the key the store getters take).
+    pub name: String,
+    /// The record-id index the live bridge maintains.
+    pub index: RecordIndex,
+    /// The render cache, behind a `RefCell` because the render path holds
+    /// `&self` while the bridge mutates it from update tasks.
+    pub cache: std::cell::RefCell<RenderCache>,
+    /// Whether the live bridge has finished subscribing every observable
+    /// table and run its initial resync. Set by the bridge task; readers
+    /// (the driver test) use it to order writes after the bridge is
+    /// listening, so a write can never land in the open→subscribe window
+    /// where no receiver exists yet.
+    pub live_ready: bool,
+}
+
 impl ProjectState {
     /// Create a new project state from a loaded project. Assigns a unique
     /// generation and pre-creates scroll handles for all boards.
@@ -654,6 +698,8 @@ impl ProjectState {
             loaded,
             generation,
             tabs,
+            db: None,
+            content_revision: 0,
             viewports: ViewportStore::new(),
             scroll_handles,
             viewport_sizes: std::cell::RefCell::new(std::collections::HashMap::new()),
@@ -702,13 +748,26 @@ pub enum OpenProjectResult {
 /// The picked file's parent directory is the project directory; callers
 /// pass that directory. On success returns [`OpenProjectResult::Opened`]
 /// with the workspace and theme set; on any failure returns the
-/// corresponding variant with dialog-ready message(s).
+/// corresponding variant with dialog-ready message(s). The filesystem
+/// loader stays the CLI/import path; the canvas opens projects from the
+/// embedded store through the same [`validate_loaded`] pipeline (Phase
+/// 3b-2).
 pub fn try_open_project(dir: &Path) -> OpenProjectResult {
     let workspace = match load_project(dir) {
         Ok(ws) => ws,
         Err(e) => return OpenProjectResult::LoadFailed(e.to_string()),
     };
+    match validate_loaded(workspace) {
+        Ok(loaded) => OpenProjectResult::Opened(loaded),
+        Err(failure) => failure,
+    }
+}
 
+/// The shared open pipeline (Phase 3b-2): validate a loaded workspace and
+/// build its theme set. Used by both the filesystem flow
+/// ([`try_open_project`]) and the store flow (`live_bridge`), so both open
+/// paths validate identically.
+fn validate_loaded(workspace: Workspace) -> Result<LoadedProject, OpenProjectResult> {
     let findings = validate_workspace(&workspace);
     let errors: Vec<String> = findings
         .iter()
@@ -716,22 +775,23 @@ pub fn try_open_project(dir: &Path) -> OpenProjectResult {
         .map(IrError::format_finding)
         .collect();
     if !errors.is_empty() {
-        return OpenProjectResult::ValidationBlocked(errors);
+        return Err(OpenProjectResult::ValidationBlocked(errors));
     }
 
     let themes = match ThemeSet::new(&workspace.themes) {
         Ok(set) => set,
-        Err(e) => return OpenProjectResult::ThemeFailed(e.to_string()),
+        Err(e) => return Err(OpenProjectResult::ThemeFailed(e.to_string())),
     };
 
-    OpenProjectResult::Opened(LoadedProject { workspace, themes })
+    Ok(LoadedProject { workspace, themes })
 }
 
 /// Environment variable of the dev/test auto-open affordance: when set to a
-/// project directory, [`CanvasView::new`] opens that project at startup
-/// through the same [`try_open_project`] path and outcome handling as the
-/// picker flow. The gpui-kit driver cannot operate the native file picker,
-/// so driver-driven visual verification uses this variable instead.
+/// project directory, [`CanvasView::new`] ingests that directory into the
+/// embedded store and opens the project from the DB at startup (Phase
+/// 3b-2), through the same validate/theme pipeline as the picker flow. The
+/// gpui-kit driver cannot operate the native file picker, so driver-driven
+/// visual verification uses this variable instead.
 pub const AUTO_OPEN_ENV: &str = "PROTO_CANVAS_PROJECT";
 
 /// Pure classification of an awaited file-picker result (the receiver of
@@ -829,6 +889,19 @@ impl BoardTabs {
     /// tab resets to the first board.
     pub fn reset(&mut self, workspace: &Workspace) {
         *self = Self::from_workspace(workspace);
+    }
+
+    /// Replace the tabs with those of `workspace`, preserving the active
+    /// board when its path is still present (Phase 3b-2: live updates
+    /// rebuild the tabs on board changes without stealing the user's tab).
+    pub fn reset_preserving(&mut self, workspace: &Workspace) {
+        let active = self.active_path().map(str::to_owned);
+        *self = Self::from_workspace(workspace);
+        if let Some(path) = active
+            && let Some(index) = self.paths.iter().position(|p| p == &path)
+        {
+            self.active = index;
+        }
     }
 
     /// Tab labels in board order.
@@ -949,8 +1022,10 @@ pub struct CanvasView {
     /// changes; the Tree panel renders from this entity.
     tree_state: Entity<TreeState>,
     /// Wave D': key of the last synced tree — (project dir, board path,
-    /// generation). `sync_tree` rebuilds only when it changes.
-    tree_synced: Option<(PathBuf, String, u64)>,
+    /// generation, content revision). `sync_tree` rebuilds only when it
+    /// changes; the content revision (Phase 3b-2) makes live-update content
+    /// changes rebuild the tree too.
+    tree_synced: Option<(PathBuf, String, u64, u64)>,
     /// Wave D': item-id keyed row info of the currently synced tree
     /// (selection mapping + kind suffixes). Shared with the Tree panel's
     /// row renderer via `Rc`.
@@ -961,6 +1036,22 @@ pub struct CanvasView {
     /// Retains the wave-D' tree observe subscription (selection tracking).
     /// Never read — the subscription's drop is the unsubscribe.
     _tree_observe_subscription: Subscription,
+    /// Phase 3b-2: the embedded store, opened lazily on first DB use (the
+    /// auto-open flow or a store project open). Shared with the bridge
+    /// tasks through `Arc`.
+    pub(crate) store: Option<std::sync::Arc<Store>>,
+    /// Phase 3b-2: the live-query hub over the store.
+    pub(crate) live_hub: Option<std::sync::Arc<LiveHub>>,
+    /// Phase 3b-2: whether a store open is in flight (a second request
+    /// while opening is dropped — the auto-open is the only startup op).
+    pub(crate) store_open_pending: bool,
+    /// Phase 3b-2: the store directory (see `live_bridge::default_store_path`).
+    pub(crate) store_path: PathBuf,
+    /// Phase 4: the in-process MCP server over the same store, started when
+    /// the store opens (unless `PROTO_MCP=0`). The `gui` feature implies
+    /// `mcp`; the gate keeps the canvas compilable without it.
+    #[cfg(feature = "mcp")]
+    pub(crate) mcp_server: Option<crate::mcp::McpServer>,
 }
 
 /// Map one component-tree model row to a gpui-kit tree item, applying the
@@ -987,10 +1078,10 @@ impl CanvasView {
     /// the new semantic tokens.
     ///
     /// Dev/test entry point: when the [`AUTO_OPEN_ENV`] environment variable
-    /// is set, its value is treated as a project directory and opened at
-    /// startup through the same [`try_open_project`] path and outcome
-    /// handling as the picker flow (success stores the project and rebuilds
-    /// the tabs; failure shows the same alert dialogs).
+    /// is set, its value is treated as a project directory, ingested into
+    /// the embedded store, and opened from the DB at startup (Phase 3b-2;
+    /// success stores the project and rebuilds the tabs, failure shows the
+    /// same alert dialogs).
     ///
     /// The apply is deferred through a spawned task: dialogs need the kit
     /// `Root`'s component window state, which only exists after this
@@ -1038,20 +1129,6 @@ impl CanvasView {
             }
         });
 
-        if let Some(dir) = std::env::var_os(AUTO_OPEN_ENV) {
-            let dir = PathBuf::from(&dir);
-            let result = try_open_project(&dir);
-            cx.spawn_in(window, async move |this, cx| {
-                let _ = cx.update(|window, app| {
-                    let _ = this.update(app, |view, cx| {
-                        if view.apply_open_result(&dir, window, cx, result) {
-                            cx.notify();
-                        }
-                    });
-                });
-            })
-            .detach();
-        }
         // Wave C' (D12 revised): native File > Open menu alongside the top
         // bar's Open button. The action dispatches through the focus path
         // to the root's on_action handler; the key bindings above are global.
@@ -1104,7 +1181,7 @@ impl CanvasView {
             area.set_dock_size(DockPlacement::Left, px(280.0), window, cx);
         });
 
-        Self {
+        let mut view = Self {
             projects: std::collections::HashMap::new(),
             project_order: Vec::new(),
             active_project: None,
@@ -1128,7 +1205,27 @@ impl CanvasView {
             tree_rows: std::rc::Rc::new(std::collections::HashMap::new()),
             _tree_event_subscription: tree_event_subscription,
             _tree_observe_subscription: tree_observe_subscription,
+            store: None,
+            live_hub: None,
+            store_open_pending: false,
+            store_path: live_bridge::default_store_path(),
+            #[cfg(feature = "mcp")]
+            mcp_server: None,
+        };
+        // Dev/test entry point (Phase 3b-2): when the [`AUTO_OPEN_ENV`]
+        // environment variable is set, its directory is ingested into the
+        // embedded store and the project is then opened from the DB through
+        // the same pipeline as any store project. The apply is deferred
+        // through a spawned task: dialogs need the kit `Root`'s component
+        // window state, which only exists after this constructor returns.
+        if let Some(dir) = std::env::var_os(AUTO_OPEN_ENV) {
+            view.ensure_store(
+                window,
+                cx,
+                live_bridge::PendingStoreOp::IngestAndOpen(PathBuf::from(&dir)),
+            );
         }
+        view
     }
 
     /// Apply the outcome of [`try_open_project`] exactly like the picker
@@ -1149,49 +1246,61 @@ impl CanvasView {
     ) -> bool {
         match result {
             OpenProjectResult::Opened(loaded) => {
-                let dir = dir.to_path_buf();
-                // If this project is already open, replace its state with
-                // a fresh generation (reload). Otherwise add it as new.
-                let generation = self.next_generation;
-                self.next_generation += 1;
-                let state = ProjectState::new(loaded, generation);
-                if !self.projects.contains_key(&dir) {
-                    self.project_order.push(dir.clone());
-                }
-                self.projects.insert(dir.clone(), state);
-                self.active_project = Some(dir);
-                // Wave 7: clear gesture state on successful project open
-                // so a drag/pinch/scroll cannot migrate to another project.
-                self.space_held = false;
-                self.pan_active = false;
-                self.pan_button = None;
-                self.pan_last_position = None;
-                self.pan_board_path = None;
-                self.last_pinch_instant = None;
-                self.scroll_gesture_owner = None;
-                self.scroll_gesture_last_instant = None;
-                // Wave D': rebuild the component tree for the new project.
-                self.sync_tree(cx);
-                true
+                self.store_open_project(dir.to_path_buf(), loaded, None, cx)
             }
-            OpenProjectResult::LoadFailed(message) => {
-                show_error_dialog(window, cx, "Cannot open project", &message);
-                false
-            }
-            OpenProjectResult::ValidationBlocked(lines) => {
-                show_error_dialog(window, cx, "Project has errors", &lines.join("\n"));
-                false
-            }
-            OpenProjectResult::ThemeFailed(message) => {
-                show_error_dialog(window, cx, "Cannot load themes", &message);
+            failure => {
+                show_open_failure(window, cx, failure);
                 false
             }
         }
     }
 
-    /// The "Open" button handler: prompt for a `project.json` file, then
-    /// load and validate the picked file's parent directory.
-    fn open_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// The shared success path of both open flows (Phase 3b-2): store the
+    /// project state under `key`, make it the active project, clear gesture
+    /// state and rebuild the component tree. `db` carries the live-update
+    /// state for store-opened projects (`None` for filesystem opens).
+    ///
+    /// Returns `true` — a project was stored; the caller should notify.
+    fn store_open_project(
+        &mut self,
+        key: PathBuf,
+        loaded: LoadedProject,
+        db: Option<DbProjectState>,
+        cx: &mut App,
+    ) -> bool {
+        // If this project is already open, replace its state with a fresh
+        // generation (reload). Otherwise add it as new.
+        let generation = self.next_generation;
+        self.next_generation += 1;
+        let mut state = ProjectState::new(loaded, generation);
+        state.db = db;
+        if !self.projects.contains_key(&key) {
+            self.project_order.push(key.clone());
+        }
+        self.projects.insert(key.clone(), state);
+        self.active_project = Some(key);
+        // Wave 7: clear gesture state on successful project open
+        // so a drag/pinch/scroll cannot migrate to another project.
+        self.space_held = false;
+        self.pan_active = false;
+        self.pan_button = None;
+        self.pan_last_position = None;
+        self.pan_board_path = None;
+        self.last_pinch_instant = None;
+        self.scroll_gesture_owner = None;
+        self.scroll_gesture_last_instant = None;
+        // Wave D': rebuild the component tree for the new project.
+        self.sync_tree(cx);
+        true
+    }
+
+    /// The filesystem open flow (the import path since Phase 3b-2): prompt
+    /// for a `project.json` file, then load and validate the picked file's
+    /// parent directory. The Open button itself lists the store's projects
+    /// (`live_bridge::CanvasView::open_project`); this flow stays reachable
+    /// through the picker dialog's import action and keeps the filesystem
+    /// loader in use for CLI/import.
+    fn open_project_filesystem(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -2060,6 +2169,24 @@ fn show_error_dialog(window: &mut Window, cx: &mut App, title: &str, message: &s
     });
 }
 
+/// Show the alert dialog of a failed open (Phase 3b-2: shared by the
+/// filesystem and the store open flows, so both surface failures
+/// identically). `Opened` is not a failure and shows nothing.
+fn show_open_failure(window: &mut Window, cx: &mut App, result: OpenProjectResult) {
+    match result {
+        OpenProjectResult::LoadFailed(message) => {
+            show_error_dialog(window, cx, "Cannot open project", &message);
+        }
+        OpenProjectResult::ValidationBlocked(lines) => {
+            show_error_dialog(window, cx, "Project has errors", &lines.join("\n"));
+        }
+        OpenProjectResult::ThemeFailed(message) => {
+            show_error_dialog(window, cx, "Cannot load themes", &message);
+        }
+        OpenProjectResult::Opened(_) => {}
+    }
+}
+
 impl Render for CanvasView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // The app theme's semantic color tokens: every chrome color in this
@@ -2250,13 +2377,18 @@ impl CanvasView {
         let key = self.active_project.as_ref().and_then(|dir| {
             let state = self.projects.get(dir)?;
             let board_path = state.tabs.active_path()?.to_string();
-            Some((dir.clone(), board_path, state.generation))
+            Some((
+                dir.clone(),
+                board_path,
+                state.generation,
+                state.content_revision,
+            ))
         });
         if key == self.tree_synced {
             return;
         }
         self.tree_synced = key.clone();
-        let rows = key.as_ref().and_then(|(dir, board_path, _)| {
+        let rows = key.as_ref().and_then(|(dir, board_path, _, _)| {
             let state = self.projects.get(dir)?;
             let (_, board) = state
                 .loaded
@@ -2274,7 +2406,7 @@ impl CanvasView {
                 .update(cx, |state, cx| state.set_items(Vec::new(), cx));
             return;
         };
-        let (dir, board_path, _) = key.expect("rows imply a key");
+        let (dir, board_path, _, _) = key.expect("rows imply a key");
         // Per-board tree state: on first show, the top-level placement
         // rows start expanded so the frame roots are visible immediately.
         {
@@ -2441,7 +2573,43 @@ impl CanvasView {
         let viewport = state.viewports.get_or_default(board_path);
         let scale = viewport.scale();
 
-        let rects = board_canvas::placement_rects(&project.workspace, board);
+        // Phase 3b-2: store-opened projects resolve placement geometry
+        // through the render cache keyed by places-edge record id, so a
+        // live update recomputes only the invalidated placements;
+        // filesystem-opened projects keep the direct computation.
+        let rects = match &state.db {
+            Some(db) => {
+                let mut cache = db.cache.borrow_mut();
+                board
+                    .frames
+                    .iter()
+                    .map(|placement| {
+                        let edge_rid = db.index.edge_rid(board_path, &placement.id);
+                        let cached = edge_rid
+                            .and_then(|rid| cache.geometry(rid).map(|entry| entry.rect.clone()));
+                        match cached {
+                            Some(rect) => rect.to_rect(&placement.id),
+                            None => {
+                                let rect =
+                                    board_canvas::placement_rect(&project.workspace, placement);
+                                if let Some(rid) = edge_rid {
+                                    cache.put_geometry(
+                                        rid.to_string(),
+                                        CachedGeometry {
+                                            board_key: board_path.to_string(),
+                                            placement_id: placement.id.clone(),
+                                            rect: CachedRect::from_rect(&rect),
+                                        },
+                                    );
+                                }
+                                rect
+                            }
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            }
+            None => board_canvas::placement_rects(&project.workspace, board),
+        };
         // Wave B' (D2): the scrollable content is the placements bbox
         // expanded by a dynamic margin of one viewport per side, so any
         // placement can be scrolled completely out of view at any zoom.

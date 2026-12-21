@@ -49,6 +49,7 @@
 //! time.
 
 use super::LoadedProject;
+use crate::live_update::CachedRect;
 use crate::{Board, IrValue, Placement, ThemeRef, ThemeSet, Workspace};
 use gpui_kit::component::ColorTokens;
 use gpui_kit::{Hsla, Rgba, rgb, rgba};
@@ -130,47 +131,83 @@ pub struct PlacementRect {
     pub resolved: bool,
 }
 
-/// One rectangle per placement of `board`, in board order.
+/// The canvas rect of one placement (Phase 3b-2: the live-update render
+/// cache recomputes single placements after invalidation;
+/// [`placement_rects`] delegates here per placement).
 ///
 /// The frame is looked up by path equality in `workspace.frames`. A missing
 /// frame yields an unresolved rect with a default size and an
 /// `unresolved frame: {path}` label — never a panic.
+pub fn placement_rect(workspace: &Workspace, placement: &Placement) -> PlacementRect {
+    let frame = workspace
+        .frames
+        .iter()
+        .find(|(path, _)| path == &placement.frame)
+        .map(|(_, frame)| frame);
+    match frame {
+        None => PlacementRect {
+            id: placement.id.clone(),
+            x: placement.position.x as f32,
+            y: placement.position.y as f32,
+            w: UNRESOLVED_DEFAULT_SIZE.0,
+            h: UNRESOLVED_DEFAULT_SIZE.1,
+            label: format!("unresolved frame: {}", placement.frame),
+            resolved: false,
+        },
+        Some(frame) => {
+            let (w, h) = effective_viewport(placement, frame).size();
+            let frame_name = frame.title.clone().unwrap_or_else(|| frame.id.clone());
+            PlacementRect {
+                id: placement.id.clone(),
+                x: placement.position.x as f32,
+                y: placement.position.y as f32,
+                w: w as f32,
+                h: h as f32,
+                label: format!("{} · {} · {}x{}", placement.id, frame_name, w, h),
+                resolved: true,
+            }
+        }
+    }
+}
+
+/// One rectangle per placement of `board`, in board order.
 pub fn placement_rects(workspace: &Workspace, board: &Board) -> Vec<PlacementRect> {
     board
         .frames
         .iter()
-        .map(|placement| {
-            let frame = workspace
-                .frames
-                .iter()
-                .find(|(path, _)| path == &placement.frame)
-                .map(|(_, frame)| frame);
-            match frame {
-                None => PlacementRect {
-                    id: placement.id.clone(),
-                    x: placement.position.x as f32,
-                    y: placement.position.y as f32,
-                    w: UNRESOLVED_DEFAULT_SIZE.0,
-                    h: UNRESOLVED_DEFAULT_SIZE.1,
-                    label: format!("unresolved frame: {}", placement.frame),
-                    resolved: false,
-                },
-                Some(frame) => {
-                    let (w, h) = effective_viewport(placement, frame).size();
-                    let frame_name = frame.title.clone().unwrap_or_else(|| frame.id.clone());
-                    PlacementRect {
-                        id: placement.id.clone(),
-                        x: placement.position.x as f32,
-                        y: placement.position.y as f32,
-                        w: w as f32,
-                        h: h as f32,
-                        label: format!("{} · {} · {}x{}", placement.id, frame_name, w, h),
-                        resolved: true,
-                    }
-                }
-            }
-        })
+        .map(|placement| placement_rect(workspace, placement))
         .collect()
+}
+
+/// Phase 3b-2 render-cache conversions between the gui rect and the pure
+/// cached form (`crate::live_update::CachedRect` stays free of GPUI types,
+/// so the conversions live here, next to [`PlacementRect`]).
+impl CachedRect {
+    /// The cached form of a placement rect.
+    pub fn from_rect(rect: &PlacementRect) -> Self {
+        Self {
+            x: rect.x,
+            y: rect.y,
+            w: rect.w,
+            h: rect.h,
+            label: rect.label.clone(),
+            resolved: rect.resolved,
+        }
+    }
+
+    /// Back to the render-path rect; `id` is the placement id (the label
+    /// already carries it, the id field itself is not cached).
+    pub fn to_rect(&self, id: &str) -> PlacementRect {
+        PlacementRect {
+            id: id.to_string(),
+            x: self.x,
+            y: self.y,
+            w: self.w,
+            h: self.h,
+            label: self.label.clone(),
+            resolved: self.resolved,
+        }
+    }
 }
 
 /// The theme a placement renders with: the frame's theme name always, the

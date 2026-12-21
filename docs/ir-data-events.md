@@ -179,11 +179,12 @@ the storage format. `kind=svg` also carries vector-drawing output referenced as
 SVG assets (future work). `origin_path` records the original import
 path/filename as provenance only — never used for rendering or export.
 
-**Open point.** The reference spelling (bare id vs `asset:`-prefixed) needs a
-product decision before ingest/validation code is written. No file under
-`examples/` currently references asset ids; the only asset-id spellings in the
-repo are inline Rust test constants (`src/document.rs`), which use both
-spellings inconsistently (`asset:flag-br` vs plain `logo`) — evidence that the
-decision is genuinely open. Asset file lifecycle (orphan GC, refcount before
-deleting shared content-addressed files, exclusion of asset bytes from the
-rollback contract) is tracked in [ir-project.md](ir-project.md) §8 open points.
+**Reference spelling (decided).** Bare id, resolved through the project asset
+registry by name — e.g. `"src": "logo"` — consistent with how theme and
+component references already work as bare names resolved in Rust; the
+`asset:`-prefixed spelling is not used. No file under `examples/` currently
+references asset ids; the inline Rust test constants in `src/document.rs` still
+carry both spellings (`asset:flag-br` vs plain `logo`) and predate this
+decision. Asset file lifecycle (orphan GC, refcount before deleting shared
+content-addressed files, exclusion of asset bytes from the rollback contract) is
+tracked in [ir-project.md](ir-project.md) §8 open points.
