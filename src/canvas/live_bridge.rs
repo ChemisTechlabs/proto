@@ -7,10 +7,11 @@
 //! any change, repaint specific canvas component.":
 //!
 //! - The canvas owns ONE [`Store`], opened lazily on first DB use at
-//!   [`default_store_path`] (the `PROTO_CANVAS_DB` environment variable
-//!   overrides it; the default is the platform app-data directory, falling
-//!   back to `./data/proto-db` — the same relative path
-//!   `surrealkit.toml`'s `local` target uses). A `LockHeld` open failure
+//!   [`default_store_path`]. The store directory resolution is shared with
+//!   the CLI (`src/storage/paths.rs`): the `PROTO_CANVAS_DB` environment
+//!   variable overrides it, the default is the platform app-data directory,
+//!   falling back to `./data/proto-db` — the same relative path
+//!   `surrealkit.toml`'s `local` target uses. A `LockHeld` open failure
 //!   (another process holds the engine directory) surfaces as an alert
 //!   dialog per the existing error pattern.
 //! - Projects open from the store through the same pipeline shape as the
@@ -95,57 +96,14 @@ use crate::storage::Store;
 use crate::storage::crud::{ProjectEntry, ProjectRecords};
 use crate::storage::live::{Change, ChangeAction, LiveHub, OBSERVABLE_TABLES};
 
+// The store directory resolution moved to `src/storage/paths.rs` (phase 5,
+// shared with the CLI); re-exported here so the canvas keeps one import site.
+pub use crate::storage::paths::default_store_path;
+
 use super::{
     CanvasView, DbProjectState, LoadedProject, OpenProjectResult, show_open_failure,
     validate_loaded,
 };
-
-/// The environment variable overriding the store directory (Phase 3b-2).
-/// Used by tests and dev runs to point the canvas at a scratch store.
-pub const STORE_ENV: &str = "PROTO_CANVAS_DB";
-
-/// The store directory: `PROTO_CANVAS_DB` when set, else the platform
-/// app-data directory (`<data>/proto/proto-db`), else `./data/proto-db` —
-/// the same relative path `surrealkit.toml`'s `local` target uses, so the
-/// SurrealKit CLI and the app agree on the location. The engine takes an
-/// exclusive lock on the directory, so exactly one app instance opens it.
-pub fn default_store_path() -> PathBuf {
-    store_path_from(
-        std::env::var_os(STORE_ENV).map(PathBuf::from),
-        platform_data_dir(),
-    )
-}
-
-/// The pure core of [`default_store_path`], testable without touching the
-/// process environment.
-fn store_path_from(env_override: Option<PathBuf>, platform_data: Option<PathBuf>) -> PathBuf {
-    env_override
-        .or_else(|| platform_data.map(|dir| dir.join("proto").join("proto-db")))
-        .unwrap_or_else(|| PathBuf::from("./data/proto-db"))
-}
-
-/// The platform app-data directory, when the conventional environment
-/// variables are present.
-#[cfg(target_os = "macos")]
-fn platform_data_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Library/Application Support"))
-}
-
-/// The platform app-data directory, when the conventional environment
-/// variables are present.
-#[cfg(target_os = "windows")]
-fn platform_data_dir() -> Option<PathBuf> {
-    std::env::var_os("APPDATA").map(PathBuf::from)
-}
-
-/// The platform app-data directory, when the conventional environment
-/// variables are present.
-#[cfg(all(unix, not(target_os = "macos")))]
-fn platform_data_dir() -> Option<PathBuf> {
-    std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
-}
 
 /// The project-tab key of a store-opened project: `db://<name>`. The open
 /// projects collection is keyed by `PathBuf` (filesystem projects use their
@@ -788,30 +746,6 @@ async fn resync_project(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn store_path_prefers_the_env_override() {
-        assert_eq!(
-            store_path_from(
-                Some(PathBuf::from("/tmp/scratch-db")),
-                Some(PathBuf::from("/data"))
-            ),
-            PathBuf::from("/tmp/scratch-db")
-        );
-    }
-
-    #[test]
-    fn store_path_uses_the_platform_data_dir_then_the_relative_default() {
-        assert_eq!(
-            store_path_from(None, Some(PathBuf::from("/data"))),
-            PathBuf::from("/data/proto/proto-db")
-        );
-        assert_eq!(
-            store_path_from(None, None),
-            PathBuf::from("./data/proto-db"),
-            "the fallback matches surrealkit.toml's local target"
-        );
-    }
 
     #[test]
     fn db_project_keys_are_synthetic_and_stable() {

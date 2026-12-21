@@ -1,5 +1,6 @@
 //! Smoke CLI: parse one JSON document and report kind + id, export or check
-//! the combined IR JSON Schema, or load and validate a whole project directory.
+//! the combined IR JSON Schema, load and validate a whole project directory,
+//! or read the embedded store the canvas app uses.
 //!
 //! - `proto <document.json>` — parse and describe one document.
 //! - `proto schema [path]` — print the combined schema, or write it to `path`
@@ -9,12 +10,27 @@
 //! - `proto validate <project-dir>` — load the project directory and print
 //!   every validation finding; exit 0 when no Error-severity finding exists,
 //!   1 otherwise, 2 on load errors.
+//! - `proto validate --db <project-name>` — the same validation, but loading
+//!   the project from the embedded store instead of the filesystem; same
+//!   finding format and exit codes (2 on load/store errors, including an
+//!   unknown project name).
+//! - `proto projects` — list the projects in the embedded store (name and
+//!   title); exit 0 on success, 2 on store errors.
+//!
+//! The store commands read the same embedded SurrealKV store as the
+//! `proto-canvas` app, at the shared resolved path (`src/storage/paths.rs`:
+//! `PROTO_CANVAS_DB` override, platform app-data directory, `./data/proto-db`
+//! fallback). The engine takes an exclusive lock on the store directory, so
+//! while the app (or another process) has the store open these commands fail
+//! with a clear "already open" error — close the app first.
 
-use proto::{Document, Severity, schema, validate_workspace};
+use proto::storage::crud::ProjectEntry;
+use proto::storage::paths::default_store_path;
+use proto::{Document, IrError, Severity, StorageError, Store, schema, validate_workspace};
 use std::path::Path;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: proto <document.json> | proto schema [path] | proto schema --check | proto validate <project-dir>";
+const USAGE: &str = "usage: proto <document.json> | proto schema [path] | proto schema --check | proto validate <project-dir> | proto validate --db <project-name> | proto projects";
 
 /// The committed schema artifact, absolute so `--check` works from any cwd.
 const COMMITTED_SCHEMA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/schemas/ir.schema.json");
@@ -32,6 +48,10 @@ enum Command {
     SchemaCheck,
     /// `proto validate <project-dir>`
     Validate(String),
+    /// `proto validate --db <project-name>`
+    ValidateDb(String),
+    /// `proto projects`
+    Projects,
 }
 
 fn parse_args(args: &[String]) -> Result<Command, &'static str> {
@@ -39,7 +59,13 @@ fn parse_args(args: &[String]) -> Result<Command, &'static str> {
         [command] if command == "schema" => Ok(Command::SchemaPrint),
         [command, flag] if command == "schema" && flag == "--check" => Ok(Command::SchemaCheck),
         [command, path] if command == "schema" => Ok(Command::SchemaWrite(path.clone())),
-        [command, dir] if command == "validate" => Ok(Command::Validate(dir.clone())),
+        [command, flag, name] if command == "validate" && flag == "--db" => {
+            Ok(Command::ValidateDb(name.clone()))
+        }
+        [command, dir] if command == "validate" && dir != "--db" => {
+            Ok(Command::Validate(dir.clone()))
+        }
+        [command] if command == "projects" => Ok(Command::Projects),
         [path] if path.ends_with(".json") => Ok(Command::Describe(path.clone())),
         _ => Err(USAGE),
     }
@@ -65,6 +91,8 @@ fn main() -> ExitCode {
         },
         Ok(Command::SchemaCheck) => schema_check_command(),
         Ok(Command::Validate(dir)) => validate_command(&dir),
+        Ok(Command::ValidateDb(name)) => validate_db_command(&name),
+        Ok(Command::Projects) => projects_command(),
         Err(usage) => {
             eprintln!("{usage}");
             ExitCode::FAILURE
@@ -124,9 +152,53 @@ fn validate_command(dir: &str) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let findings = validate_workspace(&workspace);
+    report_findings(&validate_workspace(&workspace))
+}
+
+/// `proto validate --db <project-name>`: load the project from the embedded
+/// store at the resolved path, then the same validation and finding format as
+/// the filesystem form; exit 0/1 on the worst severity, 2 on load/store
+/// errors (an unknown project name, a locked store, ...).
+fn validate_db_command(name: &str) -> ExitCode {
+    let path = default_store_path();
+    match block_on_store(validate_db_findings_at(&path, name)) {
+        Ok(findings) => report_findings(&findings),
+        Err(message) => {
+            eprintln!("error: {message}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+/// `proto projects`: list the projects in the embedded store at the resolved
+/// path, one `name<TAB>title` line each, ordered by name; exit 0 on success,
+/// 2 on store errors.
+fn projects_command() -> ExitCode {
+    let path = default_store_path();
+    match block_on_store(list_projects_at(&path)) {
+        Ok(projects) => {
+            if projects.is_empty() {
+                println!("no projects in the store at {}", path.display());
+            }
+            for project in &projects {
+                println!("{}\t{}", project.name, project.title);
+            }
+            ExitCode::SUCCESS
+        }
+        Err(message) => {
+            eprintln!("error: {message}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+/// Print every finding as `severity path: [Kind] message` and return the
+/// exit code: 0 when no Error-severity finding exists, 1 otherwise. Shared
+/// by the filesystem and the store-backed validate forms so both render
+/// findings identically.
+fn report_findings(findings: &[IrError]) -> ExitCode {
     let mut errors = 0usize;
-    for finding in &findings {
+    for finding in findings {
         println!("{}", finding.format_finding());
         if finding.severity == Severity::Error {
             errors += 1;
@@ -136,6 +208,64 @@ fn validate_command(dir: &str) -> ExitCode {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
+    }
+}
+
+/// Drive an async store operation to completion on a fresh tokio runtime.
+/// The CLI is synchronous and has no runtime of its own; `Store::open`
+/// awaits its bootstrap JoinHandle (runtime-agnostic — see
+/// `src/storage/mod.rs`) and the store's dedicated runtime keeps the
+/// engine's background tasks alive for the whole call, so a plain
+/// `Runtime::block_on` is all the bridge needs. The runtime is dropped
+/// outside any async context when the command returns.
+fn block_on_store<T>(
+    operation: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    let runtime = tokio::runtime::Runtime::new()
+        .map_err(|e| format!("cannot build the async runtime: {e}"))?;
+    runtime.block_on(operation)
+}
+
+/// Async core of `proto projects`: open the store at `path`, list its
+/// projects, and close it. Failures are mapped to user-facing messages.
+async fn list_projects_at(path: &Path) -> Result<Vec<ProjectEntry>, String> {
+    let store = Store::open(path).await.map_err(|e| store_error(path, e))?;
+    let projects = store
+        .list_projects()
+        .await
+        .map_err(|e| store_error(path, e));
+    // Best-effort close: the read is complete; on process exit the Drop
+    // safety net releases the engine regardless.
+    let _ = store.close().await;
+    projects
+}
+
+/// Async core of `proto validate --db <name>`: open the store at `path`,
+/// load the project's workspace by name, validate it, and close the store.
+async fn validate_db_findings_at(path: &Path, name: &str) -> Result<Vec<IrError>, String> {
+    let store = Store::open(path).await.map_err(|e| store_error(path, e))?;
+    let workspace = store
+        .load_workspace(name)
+        .await
+        .map_err(|e| store_error(path, e));
+    let _ = store.close().await;
+    let workspace = workspace?;
+    Ok(validate_workspace(&workspace))
+}
+
+/// Map a store failure to the user-facing message the CLI prints. `LockHeld`
+/// gets explicit guidance: the embedded engine takes an exclusive lock on
+/// the store directory, so the canvas app (or another process) must release
+/// it before CLI store commands can run. A `Data` error (e.g. an unknown
+/// project name) carries its own clear message.
+fn store_error(path: &Path, error: StorageError) -> String {
+    match error {
+        StorageError::LockHeld { .. } => format!(
+            "the store at {} is already open by another process — close the proto-canvas app and retry (the embedded engine takes an exclusive lock on the store directory)",
+            path.display()
+        ),
+        StorageError::Data { message } => format!("{message} (store at {})", path.display()),
+        other => format!("cannot use the store at {}: {other}", path.display()),
     }
 }
 
@@ -153,6 +283,13 @@ mod tests {
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// The load-bearing example workspace used by the store round-trip tests.
+    fn fixture_dir() -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("examples")
+            .join("hello_tabs_proto")
     }
 
     #[test]
@@ -186,6 +323,11 @@ mod tests {
             parse_args(&args(&["validate", "examples/hello_tabs_proto"])),
             Ok(Command::Validate("examples/hello_tabs_proto".into()))
         );
+        assert_eq!(
+            parse_args(&args(&["validate", "--db", "hello-tabs"])),
+            Ok(Command::ValidateDb("hello-tabs".into()))
+        );
+        assert_eq!(parse_args(&args(&["projects"])), Ok(Command::Projects));
     }
 
     #[test]
@@ -195,10 +337,69 @@ mod tests {
             &["schema", "a", "b"][..],
             &["validate"][..],
             &["validate", "a", "b"][..],
+            &["validate", "--db"][..],
+            &["validate", "--db", "a", "b"][..],
+            &["projects", "extra"][..],
             &["bogus"][..],
             &["document.txt"][..],
         ] {
             assert_eq!(parse_args(&args(list)), Err(USAGE), "{list:?}");
         }
+    }
+
+    /// Phase 5: the store-backed validate produces exactly the findings the
+    /// filesystem validate produces on the same fixture. The fixture is
+    /// ingested into a temp store (then closed, so the command logic can
+    /// reopen it like a real CLI run), and both finding lists are compared;
+    /// the fixture must validate with zero Error-severity findings.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn db_validate_matches_the_filesystem_validate_on_the_fixture() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).await.expect("open store");
+        let workspace = proto::load_project(&fixture_dir()).expect("load fixture");
+        store.ingest_workspace(&workspace).await.expect("ingest");
+        store.close().await.expect("close releases the lock");
+
+        let filesystem = validate_workspace(&workspace);
+        let from_db = validate_db_findings_at(dir.path(), "hello-tabs")
+            .await
+            .expect("validate from the store");
+        assert_eq!(from_db, filesystem, "DB and filesystem findings differ");
+        assert!(
+            !from_db.iter().any(|f| f.severity == Severity::Error),
+            "the fixture must have zero Error-severity findings: {from_db:#?}"
+        );
+    }
+
+    /// An unknown project name is an exit-2-class error with a clear message
+    /// (the command prints it prefixed with `error: ` and exits 2).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unknown_project_name_is_a_clear_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let message = validate_db_findings_at(dir.path(), "no-such-project")
+            .await
+            .expect_err("an unknown project must fail");
+        assert!(
+            message.contains("`no-such-project` not found"),
+            "got: {message}"
+        );
+        assert!(message.contains("store at"), "got: {message}");
+    }
+
+    /// While a store is open (the canvas app's situation), the CLI store
+    /// commands surface the LockHeld failure as a clear, actionable message
+    /// instead of a raw engine error.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn lock_held_surfaces_a_clear_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path())
+            .await
+            .expect("first open holds the lock");
+        let message = list_projects_at(dir.path())
+            .await
+            .expect_err("a second open of the same directory must fail");
+        assert!(message.contains("already open"), "got: {message}");
+        assert!(message.contains("exclusive lock"), "got: {message}");
+        store.close().await.expect("close releases the lock");
     }
 }

@@ -54,6 +54,7 @@ use tokio::runtime::Runtime;
 pub mod crud;
 pub mod live;
 pub mod mapping;
+pub mod paths;
 
 /// The schema DDL version this build writes to `meta:ddl_version` on first
 /// open. The code constant is the source of truth — a documented open point
