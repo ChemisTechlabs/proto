@@ -77,8 +77,12 @@
 //! opacity, per-box border-inset overflow clipping and — since item 5 —
 //! INNER SCROLLING with native gpui-base scrollbars routed through the
 //! Wave A2 scroll router; text leaves support multiline
-//! content and font weight/family. No images or SVG; `image` and
-//! `overlay` (Wave 13) render as identified placeholders.
+//! content and font weight/family. No images or SVG; `image`
+//! (Wave 13) renders as an identified placeholder, while `overlay`
+//! paints as a placement-level layer — hoisted out of the plan tree by
+//! `frame_plan::hoist_overlays` and appended here as the placement
+//! box's last children inside absolute full-placement wrapper groups
+//! (see `build_placement`), so it escapes the flow and paints last.
 //! Component instances expand in the shared planner (Wave 11) BEFORE
 //! conversion, and `button` plans as a box render plus its label text
 //! child or free children while `text_input`/`select` plan as a chrome
@@ -243,8 +247,8 @@ use super::frame_plan::ScrollRegistry;
 use super::frame_plan::{
     BoxRender, FrameScrollEntry, NodePlan, NodeRender, OverflowMode, PaintPlan, ParentCtx,
     SizeSpec, StackPlacement, TextRender, TrackSpec, board_scroll_element_id, grid_row_chunks,
-    namespaced_element_id, overflow_mode, placement_id_prefix, plan_frame, scroll_registry_key,
-    scrollbar_mode,
+    hoist_overlays, namespaced_element_id, overflow_mode, placement_id_prefix, plan_frame,
+    scroll_registry_key, scrollbar_mode,
 };
 use super::presentation::FALLBACK_TEXT_COLOR;
 use super::{CustomScrollMetrics, LoadedProject, OwnerHitState};
@@ -3388,24 +3392,47 @@ fn build_placement(
                 Some(placement),
             );
             let plan = plan_frame(&ctx, 1.0, id_prefix, &mut diags);
+            // Overlay flow-escape (the overlay step): lift every overlay
+            // out of the plan tree (`frame_plan::hoist_overlays`) and
+            // convert each against the placement viewport, wrapped in an
+            // absolute full-placement group ([`wrap_overlay_proto`]).
+            // They are appended as the placement box's LAST children
+            // below, so they cover the whole placement regardless of
+            // their declared parent's geometry and paint above all
+            // non-overlay content (paint order is tree order).
+            let (plan, overlays) = hoist_overlays(plan);
+            let overlay_nodes: Vec<ProtoNode> = overlays
+                .iter()
+                .filter_map(|overlay| {
+                    plan_to_proto_with_colors(
+                        overlay,
+                        &ParentCtx::Viewport,
+                        1.0,
+                        ConvertColors {
+                            placeholder_text: colors.foreground,
+                        },
+                    )
+                    .map(|node| wrap_overlay_proto(&plan_root_path(overlay), node))
+                })
+                .collect();
             match &plan {
                 NodePlan::Hidden => {
                     // The deleted native emitter emitted no content for a
                     // hidden root (`emit_node` → None): the placement
                     // renders as outline + fill only. An inert empty
                     // Group mirrors that (paints nothing, lays out
-                    // nothing).
+                    // nothing). A root overlay lands here too (its slot
+                    // is Hidden after hoisting) — the hoisted overlays
+                    // still paint.
+                    let mut content = vec![ProtoNode::Group(ProtoGroup {
+                        path: format!("{id_prefix}/content-empty"),
+                        style: base_style(),
+                        children: Vec::new(),
+                    })];
+                    content.extend(overlay_nodes);
                     PlacementBuild {
                         node: ProtoNode::Box(placement_proto_box(
-                            id_prefix,
-                            rect,
-                            fill,
-                            colors,
-                            ProtoNode::Group(ProtoGroup {
-                                path: format!("{id_prefix}/content-empty"),
-                                style: base_style(),
-                                children: Vec::new(),
-                            }),
+                            id_prefix, rect, fill, colors, content,
                         )),
                         diags,
                     }
@@ -3418,12 +3445,16 @@ fn build_placement(
                         placeholder_text: colors.foreground,
                     },
                 ) {
-                    Some(frame_root) => PlacementBuild {
-                        node: ProtoNode::Box(placement_proto_box(
-                            id_prefix, rect, fill, colors, frame_root,
-                        )),
-                        diags,
-                    },
+                    Some(frame_root) => {
+                        let mut content = vec![frame_root];
+                        content.extend(overlay_nodes);
+                        PlacementBuild {
+                            node: ProtoNode::Box(placement_proto_box(
+                                id_prefix, rect, fill, colors, content,
+                            )),
+                            diags,
+                        }
+                    }
                     None => {
                         // DEFENSIVE TOTALITY GUARD — unreachable by
                         // construction: conversion is total (the only
@@ -3448,9 +3479,11 @@ fn build_placement(
                                 placeholder_text: colors.foreground,
                             },
                         );
+                        let mut content = vec![fallback];
+                        content.extend(overlay_nodes);
                         PlacementBuild {
                             node: ProtoNode::Box(placement_proto_box(
-                                id_prefix, rect, fill, colors, fallback,
+                                id_prefix, rect, fill, colors, content,
                             )),
                             diags,
                         }
@@ -3494,7 +3527,7 @@ fn placement_proto_box(
     rect: &PlacementRect,
     fill: Rgba,
     colors: &ColorTokens,
-    frame_root: ProtoNode,
+    content: Vec<ProtoNode>,
 ) -> ProtoBox {
     let mut placement_style = base_style();
     placement_style.display = Display::Flex;
@@ -3534,8 +3567,40 @@ fn placement_proto_box(
         // (the deleted `placement_frame_element`).
         clip_children: true,
         scroll: None,
-        children: vec![frame_root],
+        children: content,
     }
+}
+
+/// Wrap one converted hoisted overlay in its placement-relative wrapper
+/// Group (the overlay step): absolutely positioned with all insets zero
+/// and sized to 100% on both axes, so it covers the whole placement
+/// (the placement box is the positioned containing block) regardless of
+/// the geometry of the parent container the overlay was declared in —
+/// the CSS `.modal { position: fixed; inset: 0 }` pattern of the design
+/// reference. The explicit zero insets pin the origin deterministically
+/// (an auto inset would resolve against the flex static position), and
+/// the fraction size mirrors the proven stack center wrapper
+/// ([`wrap_stack_child_proto`]). The wrapper is pure layout scaffolding
+/// — the existing [`ProtoNode::Group`] arms of every tree walker handle
+/// it, so no new walker arms exist: no paint, no hitbox, no clip of its
+/// own. The overlay box inside carries the scrim paint and lays out its
+/// children per its own align/justify/padding. Appended as the LAST
+/// child of the placement box, the wrapper paints above all non-overlay
+/// content (paint order is tree order).
+fn wrap_overlay_proto(path: &str, child: ProtoNode) -> ProtoNode {
+    let mut style = base_style();
+    style.display = Display::Block;
+    style.position = Position::Absolute;
+    style.inset = Edges::all(Length::from(px(0.0)));
+    style.size = size(
+        Length::Definite(DefiniteLength::Fraction(1.0)),
+        Length::Definite(DefiniteLength::Fraction(1.0)),
+    );
+    ProtoNode::Group(ProtoGroup {
+        path: format!("{path}/overlay-wrap"),
+        style,
+        children: vec![child],
+    })
 }
 
 /// Build the rect-only/unresolved placement box: absolutely
@@ -4793,7 +4858,7 @@ mod tests {
             scroll: None,
             children: vec![],
         });
-        let b = placement_proto_box("pre:", &rect, fill, &colors, root);
+        let b = placement_proto_box("pre:", &rect, fill, &colors, vec![root]);
         assert_eq!(b.background, Some(Background::from(Hsla::from(fill))));
         let border = b.border.expect("outline");
         assert_eq!(border.space, BorderSpace::Screen);
@@ -6567,6 +6632,330 @@ mod tests {
             second.path
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    // -- Overlay (the overlay step: placement-level flow escape) ---------
+
+    /// Write a minimal temp project whose frame declares a VISIBLE
+    /// overlay nested inside a small fixed-size parent: the scrim comes
+    /// from `style.background` (`$color.overlay` = #141b248c), the
+    /// overlay centers its children (`align`/`justify` center,
+    /// `$space.4` = 16px padding) and its child box is 460px wide.
+    fn write_overlay_project(dir: &std::path::Path) {
+        fn write(dir: &std::path::Path, name: &str, content: &str) {
+            std::fs::write(dir.join(name), content).unwrap();
+        }
+        std::fs::create_dir_all(dir).unwrap();
+        write(
+            dir,
+            "project.json",
+            r##"{
+  "Project": {
+    "schema_version": "1.0.0",
+    "meta": {
+      "id": "cc-overlay",
+      "name": "CC Overlay",
+      "author": "test",
+      "created": "2026-01-01",
+      "updated": "2026-01-01"
+    },
+    "defaults": { "theme": "brand", "mode": "light" },
+    "boards": ["board.json"],
+    "frames": ["overlay.frame.json"],
+    "themes": ["brand.theme.json"]
+  }
+}"##,
+        );
+        write(
+            dir,
+            "brand.theme.json",
+            r##"{
+  "Theme": {
+    "name": "brand",
+    "mode": "light",
+    "groups": {
+      "color": {
+        "$type": "color",
+        "tokens": {
+          "surface": { "$value": "#ffffff" },
+          "canvas": { "$value": "#f0f0f2" },
+          "on-surface": { "$value": "#1a1a1a" },
+          "overlay": { "$value": "#141b248c" }
+        }
+      },
+      "space": {
+        "$type": "dimension",
+        "tokens": { "4": { "$value": "16px" } }
+      }
+    }
+  }
+}"##,
+        );
+        write(
+            dir,
+            "board.json",
+            r##"{
+  "Board": {
+    "meta": { "id": "cc", "title": "CC Overlay" },
+    "parent": { "project": "cc-overlay" },
+    "layout": "absolute",
+    "frames": [
+      {
+        "id": "p-overlay",
+        "frame": "overlay.frame.json",
+        "position": { "x": 0, "y": 0 }
+      }
+    ]
+  }
+}"##,
+        );
+        write(
+            dir,
+            "overlay.frame.json",
+            r##"{
+  "Frame": {
+    "id": "overlay",
+    "title": "Overlay",
+    "theme": { "name": "brand", "mode": "light" },
+    "viewport": { "width": 320, "height": 200 },
+    "state": {
+      "ui.open": { "type": "bool", "default": true }
+    },
+    "root": {
+      "id": "root",
+      "type": "container",
+      "props": { "container": { "layout": "column" } },
+      "style": { "background": "$color.surface" },
+      "children": [
+        {
+          "id": "small",
+          "type": "container",
+          "props": { "container": {
+            "width": { "mode": "fixed", "value": 100 },
+            "height": { "mode": "fixed", "value": 80 }
+          } },
+          "children": [
+            {
+              "id": "ov",
+              "type": "overlay",
+              "props": { "overlay": {
+                "align": "center",
+                "justify": "center",
+                "padding": "$space.4",
+                "width": { "mode": "fill" },
+                "height": { "mode": "fill" }
+              } },
+              "style": { "background": "$color.overlay" },
+              "visible": "@ui.open",
+              "children": [
+                {
+                  "id": "box",
+                  "type": "container",
+                  "props": { "container": {
+                    "width": { "mode": "fixed", "value": 460 }
+                  } },
+                  "style": { "background": "$color.surface" }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "label",
+          "type": "text",
+          "props": { "text": { "content": "content" } }
+        }
+      ]
+    }
+  }
+}"##,
+        );
+    }
+
+    /// Collect the paths of every box/group/text node in a subtree.
+    fn collect_paths(node: &ProtoNode, out: &mut Vec<String>) {
+        match node {
+            ProtoNode::Box(b) => {
+                out.push(b.path.clone());
+                for child in &b.children {
+                    collect_paths(child, out);
+                }
+            }
+            ProtoNode::Group(g) => {
+                out.push(g.path.clone());
+                for child in &g.children {
+                    collect_paths(child, out);
+                }
+            }
+            ProtoNode::Text(t) => out.push(t.path.clone()),
+            ProtoNode::Chrome(c) => out.push(c.path.clone()),
+        }
+    }
+
+    #[test]
+    fn build_placement_hoists_the_overlay_to_the_placement_level_and_paints_it_last() {
+        let tmp = std::env::temp_dir().join(format!("proto-cc-overlay-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        write_overlay_project(&tmp);
+        let project = load_project_dir(&tmp);
+        let board = board_of(&project, "board.json");
+        let rects = super::super::board_canvas::placement_rects(&project.workspace, board);
+        let colors = ColorTokens::light();
+
+        let id_prefix = placement_id_prefix(5, "board.json", "p-overlay");
+        let build = build_placement(&project, &id_prefix, &board.frames[0], &rects[0], &colors);
+        assert!(build.diags.is_empty(), "diags: {:?}", build.diags.items());
+        let ProtoNode::Box(placement_box) = &build.node else {
+            panic!("placement node must be a box")
+        };
+
+        // Paint order is tree order (pinned by the window tests): the
+        // overlay wrapper is the LAST child of the placement box, after
+        // all non-overlay content — the overlay paints last.
+        assert_eq!(placement_box.children.len(), 2);
+        let ProtoNode::Box(frame_root) = &placement_box.children[0] else {
+            panic!("first child must be the frame root box")
+        };
+        assert_eq!(frame_root.path, "root");
+        let ProtoNode::Group(wrapper) = &placement_box.children[1] else {
+            panic!("the overlay must be the last child, wrapped in a Group")
+        };
+        assert_eq!(wrapper.path, "root/small/ov/overlay-wrap");
+
+        // The wrapper covers the whole placement regardless of the
+        // declaring parent's geometry: absolutely positioned, zero
+        // insets, full size on both axes (the placement box is the
+        // positioned containing block).
+        assert_eq!(wrapper.style.position, Position::Absolute);
+        assert_eq!(wrapper.style.inset, Edges::all(Length::from(px(0.0))));
+        assert_eq!(
+            wrapper.style.size.width,
+            Length::Definite(DefiniteLength::Fraction(1.0))
+        );
+        assert_eq!(
+            wrapper.style.size.height,
+            Length::Definite(DefiniteLength::Fraction(1.0))
+        );
+
+        // The overlay box inside carries the scrim (the resolved
+        // $color.overlay = #141b248c), fills the wrapper, and lays out
+        // its children per its align/justify/padding props.
+        let ProtoNode::Box(overlay) = &wrapper.children[0] else {
+            panic!("the wrapper must hold the overlay box")
+        };
+        assert_eq!(overlay.path, "root/small/ov");
+        assert_eq!(
+            overlay.background,
+            Some(Background::from(Hsla::from(gpui_kit::rgba(0x141b248c))))
+        );
+        assert_eq!(
+            overlay.style.size.width,
+            Length::Definite(DefiniteLength::Fraction(1.0))
+        );
+        assert_eq!(
+            overlay.style.size.height,
+            Length::Definite(DefiniteLength::Fraction(1.0))
+        );
+        assert_eq!(overlay.style.align_items, Some(AlignItems::Center));
+        assert_eq!(overlay.style.justify_content, Some(AlignContent::Center));
+        assert_eq!(
+            overlay.style.padding,
+            Edges::all(DefiniteLength::from(px(16.0)))
+        );
+        // Children paint above the scrim, inside the overlay box.
+        let ProtoNode::Box(box_child) = &overlay.children[0] else {
+            panic!("the overlay child must convert to a box")
+        };
+        assert_eq!(box_child.path, "root/small/ov/box");
+        assert_eq!(box_child.style.size.width, Length::from(px(460.0)));
+
+        // Flow escape: the overlay left its declared position — the
+        // frame content subtree no longer contains it (its slot
+        // consumed no layout space).
+        let mut content_paths = Vec::new();
+        collect_paths(&placement_box.children[0], &mut content_paths);
+        assert!(
+            content_paths.iter().all(|p| !p.contains("/ov")),
+            "the overlay must not render inline: {content_paths:?}"
+        );
+        assert!(content_paths.iter().any(|p| p == "root/small"));
+        assert!(content_paths.iter().any(|p| p == "root/label"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn build_placement_catalog_modal_paints_last_with_the_overlay_scrim() {
+        // Proof over the real fixture, through the placement builder.
+        let mut project = example_project("component_catalog_proto");
+        let colors = ColorTokens::light();
+        let id_prefix = placement_id_prefix(5, "catalog.board.json", "catalog-desktop");
+
+        // Default state (`ui.modal_open` false): the modal renders
+        // hidden — no overlay wrapper anywhere (CORRECT static
+        // behavior, no special-casing).
+        {
+            let board = board_of(&project, "catalog.board.json");
+            let rects = super::super::board_canvas::placement_rects(&project.workspace, board);
+            let build = build_placement(&project, &id_prefix, &board.frames[0], &rects[0], &colors);
+            let ProtoNode::Box(placement_box) = &build.node else {
+                panic!("placement node must be a box")
+            };
+            let mut paths = Vec::new();
+            for child in &placement_box.children {
+                collect_paths(child, &mut paths);
+            }
+            assert!(
+                paths.iter().all(|p| !p.ends_with("/overlay-wrap")),
+                "the hidden catalog modal must not paint: {paths:?}"
+            );
+        }
+
+        // Force the state open: the modal overlay hoists to the
+        // placement level and paints last with the $color.overlay scrim.
+        for (path, frame) in &mut project.workspace.frames {
+            if path == "catalog.frame.json" {
+                frame
+                    .state
+                    .get_mut("ui.modal_open")
+                    .expect("ui.modal_open state var")
+                    .default = crate::IrValue::Bool(true);
+            }
+        }
+        let board = board_of(&project, "catalog.board.json");
+        let rects = super::super::board_canvas::placement_rects(&project.workspace, board);
+        let build = build_placement(&project, &id_prefix, &board.frames[0], &rects[0], &colors);
+        let ProtoNode::Box(placement_box) = &build.node else {
+            panic!("placement node must be a box")
+        };
+        let Some(ProtoNode::Group(wrapper)) = placement_box.children.last() else {
+            panic!("the overlay wrapper must be the LAST placement child (paints last)")
+        };
+        assert_eq!(
+            wrapper.path,
+            "root/main/content/sec-misc/d-modal/d-modal-body/modal/overlay-wrap"
+        );
+        assert_eq!(wrapper.style.position, Position::Absolute);
+        let ProtoNode::Box(overlay) = &wrapper.children[0] else {
+            panic!("the wrapper must hold the overlay box")
+        };
+        // The scrim: $color.overlay = #141b248c in the catalog theme.
+        assert_eq!(
+            overlay.background,
+            Some(Background::from(Hsla::from(gpui_kit::rgba(0x141b248c))))
+        );
+        // The 460px modal-box child, inside the overlay box.
+        let mut overlay_paths = Vec::new();
+        collect_paths(&wrapper.children[0], &mut overlay_paths);
+        assert!(
+            overlay_paths
+                .iter()
+                .any(|p| p.ends_with("/modal/modal-box")),
+            "the modal-box must paint inside the overlay: {overlay_paths:?}"
+        );
+        let ProtoNode::Box(modal_box) = &overlay.children[0] else {
+            panic!("the modal-box must be the overlay's child")
+        };
+        assert_eq!(modal_box.style.size.width, Length::from(px(460.0)));
     }
 
     /// Write a minimal temp project whose only frame root is a text leaf
@@ -10051,8 +10440,20 @@ mod tests {
                 clip_children: true,
                 scroll: None,
                 children: vec![
-                    ProtoNode::Box(placement_proto_box("pa:", &rect_a, fill, &colors, leaf())),
-                    ProtoNode::Box(placement_proto_box("pb:", &rect_b, fill, &colors, leaf())),
+                    ProtoNode::Box(placement_proto_box(
+                        "pa:",
+                        &rect_a,
+                        fill,
+                        &colors,
+                        vec![leaf()],
+                    )),
+                    ProtoNode::Box(placement_proto_box(
+                        "pb:",
+                        &rect_b,
+                        fill,
+                        &colors,
+                        vec![leaf()],
+                    )),
                     ProtoNode::Box(unresolved_placement_proto_box(
                         "pc:", &rect_c, fill, &colors,
                     )),
@@ -11808,6 +12209,104 @@ mod tests {
                 assert!(
                     bound_x > 0.005 + EPS || bound_y > 0.005 + EPS,
                     "fixture C must produce a non-zero snapping residual term"
+                );
+            })
+            .unwrap();
+        }
+
+        /// The overlay step end-to-end through the real layout/paint
+        /// engine: mount the actual [`build_placement`] output of the
+        /// overlay fixture project and assert, through the probe, that
+        /// (a) the overlay covers the full placement although it is
+        /// declared inside a 100x80 parent (the flow escape), and (b)
+        /// its scrim paints after all non-overlay content while its own
+        /// children paint above the scrim (paint last).
+        #[gpui_kit::test]
+        async fn overlay_covers_the_full_placement_and_paints_last(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            use gpui_kit::test::TestWindowExt as _;
+            let tmp =
+                std::env::temp_dir().join(format!("proto-cc-overlay-win-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&tmp);
+            write_overlay_project(&tmp);
+            let project = load_project_dir(&tmp);
+            let board = board_of(&project, "board.json");
+            let rects = crate::canvas::board_canvas::placement_rects(&project.workspace, board);
+            let colors = ColorTokens::light();
+            let id_prefix = placement_id_prefix(5, "board.json", "p-overlay");
+            let build = build_placement(&project, &id_prefix, &board.frames[0], &rects[0], &colors);
+            let _ = std::fs::remove_dir_all(&tmp);
+            assert!(build.diags.is_empty(), "diags: {:?}", build.diags.items());
+
+            let probe = Rc::new(Probe::default());
+            let (handle, _view) = open_host_tree(cx, 1.0, probe.clone(), build.node).await;
+            cx.update_window(handle, |_view, window, cx| {
+                window.render_frame(cx);
+                let screen = probe.screen_rects.borrow().clone();
+                let rect = |path: &str| {
+                    screen
+                        .iter()
+                        .find(|(p, _)| p == path)
+                        .map(|(_, r)| *r)
+                        .unwrap_or_else(|| panic!("missing screen rect for {path}"))
+                };
+                // Flow escape, verified by the real layout engine: the
+                // overlay box covers the placement content area (the
+                // 320x200 placement minus the 1px chrome border inset),
+                // NOT its 100x80 declaring parent.
+                let placement = rect(&format!("{id_prefix}/placement"));
+                let small = rect("root/small");
+                let overlay = rect("root/small/ov");
+                assert_eq!(small.size.width.as_f32(), 100.0);
+                assert_eq!(small.size.height.as_f32(), 80.0);
+                let eps = 0.01;
+                assert!(
+                    (overlay.size.width.as_f32() - (placement.size.width.as_f32() - 2.0)).abs()
+                        < eps,
+                    "overlay must cover the full placement width: {overlay:?} vs {placement:?}"
+                );
+                assert!(
+                    (overlay.size.height.as_f32() - (placement.size.height.as_f32() - 2.0)).abs()
+                        < eps,
+                    "overlay must cover the full placement height: {overlay:?} vs {placement:?}"
+                );
+                assert!(
+                    (overlay.origin.x.as_f32() - (placement.origin.x.as_f32() + 1.0)).abs() < eps
+                        && (overlay.origin.y.as_f32() - (placement.origin.y.as_f32() + 1.0)).abs()
+                            < eps,
+                    "overlay must origin at the placement content area: {overlay:?} vs {placement:?}"
+                );
+
+                // Paint last: the scrim's background quad paints after
+                // every non-overlay content entry (the placement chrome
+                // hairline is editor chrome, excluded), and the
+                // overlay's own child paints above the scrim.
+                let order = probe.paint_order.borrow().clone();
+                let overlay_idx = order
+                    .iter()
+                    .position(|(p, ph)| p == "root/small/ov" && *ph == PaintPhase::BoxBackground)
+                    .expect("the overlay scrim paints");
+                let placement_path = format!("{id_prefix}/placement");
+                for (i, (p, _)) in order.iter().enumerate() {
+                    let is_overlay_subtree =
+                        p == "root/small/ov" || p.starts_with("root/small/ov/");
+                    if !is_overlay_subtree && p != &placement_path {
+                        assert!(
+                            i < overlay_idx,
+                            "non-overlay content {p} must paint before the scrim: {order:?}"
+                        );
+                    }
+                }
+                let child_idx = order
+                    .iter()
+                    .position(|(p, ph)| {
+                        p == "root/small/ov/box" && *ph == PaintPhase::BoxBackground
+                    })
+                    .expect("the overlay child paints");
+                assert!(
+                    child_idx > overlay_idx,
+                    "children paint above the scrim: {order:?}"
                 );
             })
             .unwrap();

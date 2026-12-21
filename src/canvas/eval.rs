@@ -45,8 +45,10 @@
 //! [`super::eval_components`]: it resolves the instance props in the
 //! instance's scope and enters an expansion scope (props + chain) through
 //! [`EvalScope::enter_expansion`]. Frame states and breakpoints remain
-//! Wave 11 work; `image` and `overlay` remain unpainted (Wave 13) —
-//! `button` paints since the primitive-defaults step (built-in base
+//! Wave 11 work; `image` remains unpainted (Wave 13) and `overlay`
+//! paints since the overlay step (static placement-level layer,
+//! [`super::frame_plan::plan_overlay`]) — `button` paints since the
+//! primitive-defaults step (built-in base
 //! measures in [`super::primitive_defaults`], planned in
 //! [`super::frame_plan`]), `text_input`/`select` since the leaf-controls
 //! step (their initial values read through [`super::eval_nodes`]), and

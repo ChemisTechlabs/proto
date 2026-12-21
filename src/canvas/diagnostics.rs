@@ -77,14 +77,19 @@ pub enum DiagnosticKind {
     TypeMismatch,
     /// A style value of the wrong shape for its key (bad enum literal).
     InvalidEnumValue,
-    /// A node type with no renderer (`image`, overlay — Wave 13 — or an
-    /// unknown component name).
+    /// A node type with no renderer (`image` — Wave 13 — or an unknown
+    /// component name).
     UnsupportedNodeType,
     /// A stack child `position.anchor` naming anything other than the
     /// stack node itself: identified and the default center anchor applies
     /// (the maintainer-approved Wave 9 policy; sibling anchoring is not
     /// implemented).
     UnsupportedStackAnchor,
+    /// An `overlay` node declares the `anchor` prop (popover-style
+    /// anchoring to a trigger node): anchoring is future work, so the
+    /// overlay is identified and falls back to placement-relative
+    /// covering (the static overlay paint, `frame_plan::plan_overlay`).
+    UnsupportedOverlayAnchor,
     /// A stack child `position` prop outside a `layout: "stack"` parent
     /// (a validation Error; the renderer ignores it).
     MisplacedPosition,
@@ -148,6 +153,7 @@ impl DiagnosticKind {
             DiagnosticKind::InvalidEnumValue => "invalid-enum-value",
             DiagnosticKind::UnsupportedNodeType => "unsupported-node-type",
             DiagnosticKind::UnsupportedStackAnchor => "unsupported-stack-anchor",
+            DiagnosticKind::UnsupportedOverlayAnchor => "unsupported-overlay-anchor",
             DiagnosticKind::MisplacedPosition => "misplaced-position",
             DiagnosticKind::UnsupportedBorderStyle => "unsupported-border-style",
             DiagnosticKind::UnsupportedGradientPaint => "unsupported-gradient-paint",
@@ -352,6 +358,7 @@ mod tests {
             DiagnosticKind::InvalidEnumValue,
             DiagnosticKind::UnsupportedNodeType,
             DiagnosticKind::UnsupportedStackAnchor,
+            DiagnosticKind::UnsupportedOverlayAnchor,
             DiagnosticKind::MisplacedPosition,
             DiagnosticKind::UnsupportedBorderStyle,
             DiagnosticKind::UnsupportedGradientPaint,

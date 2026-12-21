@@ -46,9 +46,12 @@
 //! Unsupported or unresolved input never panics and never silently turns
 //! supported structural content into a rect-only label:
 //!
-//! - unsupported node types (`image` and `overlay`, Wave 13) render an
+//! - unsupported node types (`image`, Wave 13) render an
 //!   identified placeholder and record
-//!   [`DiagnosticKind::UnsupportedNodeType`]; `button` plans as a real
+//!   [`DiagnosticKind::UnsupportedNodeType`]; `overlay` plans as a
+//!   placement-level layer that escapes the flow and paints last —
+//!   static only, no events/focus/dismissal (see [`plan_overlay`],
+//!   [`hoist_overlays`]); `button` plans as a real
 //!   box plus its label text or free children (see [`plan_button`]);
 //!   `text_input` and `select` plan as a chrome box plus a synthetic
 //!   content text child — the bound initial value or the placeholder
@@ -80,7 +83,7 @@
 //!   declared positions are never clamped.
 //!
 //! Wave A2 (single-owner scroll routing) landed; Wave 11 frame
-//! states/breakpoints and Wave 13 (images/overlay/assets) are out of
+//! states/breakpoints and Wave 13 (images/assets) are out of
 //! scope; the fallbacks above identify exactly that. `button` paints
 //! since the primitive-defaults step: its built-in base measures live in
 //! [`super::primitive_defaults`] and wire in as the bottom cascade layer
@@ -97,7 +100,11 @@
 //! synthetic child boxes planned here ([`plan_checkbox`], [`plan_radio`],
 //! [`plan_switch`], [`plan_slider`]); the slider look is an engine
 //! approximation (the IR carried no measures for it — documented at
-//! [`plan_slider`]).
+//! [`plan_slider`]). `overlay` paints since the overlay step — static
+//! only: it plans as a full-placement box ([`plan_overlay`]) and escapes
+//! the flow through [`hoist_overlays`], which lifts every overlay out of
+//! the plan tree so the conversion paints it last, above all non-overlay
+//! content; no events, no focus trap, no Esc handling.
 
 use super::OwnerHitState;
 use super::diagnostics::{DiagnosticKind, RenderDiagnostic, RenderDiagnostics, join_node_path};
@@ -110,8 +117,8 @@ use super::presentation::{
 use super::primitive_defaults::{self, PrimitiveLayoutDefaults};
 use crate::primitives::{
     Align, ButtonProps, CheckboxProps, ContainerProps, GridTrack, InputType, Justify, Layout,
-    Measure, Number, RadioProps, Scroll, SelectProps, Size, Sizing, SliderProps, Spacing,
-    StackPosition, SwitchProps, TextInputProps, Token,
+    Measure, Number, OverlayProps, RadioProps, Scroll, SelectProps, Size, Sizing, SliderProps,
+    Spacing, StackPosition, SwitchProps, TextInputProps, Token,
 };
 use crate::primitives::{PrimitiveProps, Props};
 use crate::{IrValue, Node, NodeType, Prop, SelectItem, SelectOptions, TokenError};
@@ -416,12 +423,16 @@ pub struct NodeRender {
 /// in `custom_canvas` maps all of them through the existing box/text/
 /// stack arms, so no new paint-tree shapes exist. The synthetic shape
 /// children themselves plan as [`RenderKind::Container`] boxes (or
-/// [`RenderKind::Text`] leaves for glyphs/labels).
+/// [`RenderKind::Text`] leaves for glyphs/labels). `Overlay` plans as a
+/// full-placement box (the scrim plus its children) and is marked so
+/// [`hoist_overlays`] can lift it out of the plan tree: the overlay
+/// escapes the flow and paints last (see [`plan_overlay`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RenderKind {
     Page,
     Container,
     Text,
+    Overlay,
     Button,
     TextInput,
     Select,
@@ -531,6 +542,12 @@ pub fn scroll_registry_key(element_id: &str) -> String {
 /// element ids across boards or project opens. Diagnostics are collected
 /// into the caller's [`RenderDiagnostics`]. The root renders once (a root
 /// `repeat` is not expanded).
+///
+/// Overlay nodes plan INLINE at their declared position (as
+/// placement-viewport children, [`plan_overlay`]); the plan tree cannot
+/// express placement-relative geometry, so the caller lifts them out
+/// with [`hoist_overlays`] before conversion — the production caller is
+/// `custom_canvas::build_placement`.
 pub fn plan_frame(
     ctx: &EvalContext,
     scale: f32,
@@ -549,6 +566,79 @@ pub fn plan_frame(
         id_prefix,
         diags,
     )
+}
+
+/// Hoist every overlay node out of a finished plan tree (the overlay
+/// step's flow-escape mechanism).
+///
+/// `overlay` escapes the flow (docs/ir-primitives.md): it is positioned
+/// relative to the whole placement, not its parent container, and paints
+/// above all sibling content. A plan node always lays out inside its
+/// parent, so the plan tree cannot express that directly — the planner
+/// plans overlays inline ([`plan_overlay`], marked
+/// [`RenderKind::Overlay`]) and this pure pass lifts them out
+/// afterwards: every overlay node is REMOVED from its parent's children
+/// (the slot consumes no layout space — exactly what escaping the flow
+/// means, and it keeps the overlay out of grid row chunking and flex
+/// distribution at conversion) and collected into the returned list in
+/// tree order (an overlay before the nested overlays of its own subtree,
+/// so a nested overlay paints above its parent overlay).
+///
+/// The conversion (`custom_canvas::build_placement`) appends the hoisted
+/// overlays as the LAST children of the placement box, each wrapped in an
+/// absolutely-positioned full-placement group: paint order is tree order,
+/// so they paint above all non-overlay content, and the wrapper covers
+/// the whole placement regardless of the geometry of the parent the
+/// overlay was declared in. No tree-walker arms were needed for any of
+/// this — the wrappers are the existing `ProtoNode::Group` scaffolding.
+///
+/// A hidden overlay never reaches this pass (strict `false` visibility
+/// returns [`NodePlan::Hidden`] before dispatch). A root overlay leaves
+/// [`NodePlan::Hidden`] at the root and moves itself into the list.
+pub fn hoist_overlays(plan: NodePlan) -> (NodePlan, Vec<NodePlan>) {
+    let mut overlays = Vec::new();
+    let root = match plan {
+        NodePlan::Node(mut render) if render.kind == RenderKind::Overlay => {
+            let mut nested = Vec::new();
+            hoist_children(&mut render, &mut nested);
+            overlays.push(NodePlan::Node(render));
+            overlays.append(&mut nested);
+            NodePlan::Hidden
+        }
+        NodePlan::Node(mut render) => {
+            hoist_children(&mut render, &mut overlays);
+            NodePlan::Node(render)
+        }
+        other => other,
+    };
+    (root, overlays)
+}
+
+/// Extract the overlay nodes from `render`'s children (recursively),
+/// appending them to `overlays` in tree order; the overlay slots are
+/// removed from the child list.
+fn hoist_children(render: &mut NodeRender, overlays: &mut Vec<NodePlan>) {
+    let mut kept = Vec::with_capacity(render.children.len());
+    for child in std::mem::take(&mut render.children) {
+        match child {
+            NodePlan::Node(mut child_render) => {
+                if child_render.kind == RenderKind::Overlay {
+                    // Tree order: the overlay itself first, then any
+                    // nested overlays hoisted out of its own subtree
+                    // (they paint above it).
+                    let mut nested = Vec::new();
+                    hoist_children(&mut child_render, &mut nested);
+                    overlays.push(NodePlan::Node(child_render));
+                    overlays.append(&mut nested);
+                } else {
+                    hoist_children(&mut child_render, overlays);
+                    kept.push(NodePlan::Node(child_render));
+                }
+            }
+            other => kept.push(other),
+        }
+    }
+    render.children = kept;
 }
 
 /// Plan one child position of a parent: a node with `repeat` expands into
@@ -780,15 +870,25 @@ fn plan_node_once(
             id_prefix,
             diags,
         ),
+        NodeType::Overlay => plan_overlay(
+            ctx,
+            node,
+            scope,
+            path,
+            &element_id,
+            parent,
+            scale,
+            &style,
+            paint,
+            id_prefix,
+            diags,
+        ),
         _ => {
             diags.push(RenderDiagnostic::new(
                 path,
                 Some(node.kind.clone()),
                 DiagnosticKind::UnsupportedNodeType,
-                format!(
-                    "`{}` has no renderer yet (image and overlay are Wave 13)",
-                    node.kind
-                ),
+                format!("`{}` has no renderer yet (image is Wave 13)", node.kind),
             ));
             NodePlan::Placeholder {
                 element_id: element_id.clone(),
@@ -1253,6 +1353,29 @@ impl<'a> BoxPropRefs<'a> {
             max_height: &props.max_height,
         }
     }
+
+    fn of_overlay(props: &'a OverlayProps) -> Self {
+        Self {
+            layout: &props.layout,
+            scroll: &props.scroll,
+            gap: &props.gap,
+            padding: &props.padding,
+            margin: &props.margin,
+            align: &props.align,
+            justify: &props.justify,
+            position: &props.position,
+            columns: &props.columns,
+            row_gap: &props.row_gap,
+            col_gap: &props.col_gap,
+            wrap: &props.wrap,
+            width: &props.width,
+            height: &props.height,
+            min_width: &props.min_width,
+            max_width: &props.max_width,
+            min_height: &props.min_height,
+            max_height: &props.max_height,
+        }
+    }
 }
 
 /// The documented `page`/`container` box defaults
@@ -1540,6 +1663,126 @@ fn plan_box_like(
         stack,
         children,
     })
+}
+
+/// An overlay props struct with every field absent (the empty-map
+/// sentinel case): an overlay node with no `props` key is all-defaults.
+fn empty_overlay_props() -> OverlayProps {
+    serde_json::from_str("{}").expect("all overlay props fields are optional")
+}
+
+/// Plan an `overlay` node (static paint only — no events, no focus
+/// trap, no Esc handling): a box that escapes the flow, positioned
+/// relative to the whole placement and painting above all sibling
+/// content (docs/ir-primitives.md, `overlay`).
+///
+/// **Flow escape (recorded mechanism):** the plan tree cannot express
+/// placement-relative geometry — a plan node always lays out inside its
+/// parent — so the overlay plans INLINE at its declared position, marked
+/// [`RenderKind::Overlay`], and [`hoist_overlays`] lifts it out of the
+/// tree after planning; the conversion appends it as the last child of
+/// the placement box inside an absolute full-placement wrapper. Because
+/// that is its FINAL context, the overlay plans here as if it were
+/// already a direct child of the placement viewport: `parent` is passed
+/// as [`ParentCtx::Viewport`] to [`plan_box_like`], so sizing defaults
+/// to FILL on both axes (a declared sizing prop still wins) and no stack
+/// placement applies. The overlay's own children plan under its own
+/// layout-derived context, laid out per its align/justify/padding props
+/// (center/center in the catalog modal).
+///
+/// **Scrim (recorded decision):** the scrim is the resolved
+/// `style.background` of the cascade — the catalog declares
+/// `"style": {"background": "$color.overlay"}` (#141b248c). NO built-in
+/// default scrim is invented when the style declares none: the scrim is
+/// an explicit style declaration (like a container background), the
+/// normative spec assigns the overlay no paint defaults, and the engine
+/// never approximates an undeclared paint. An overlay without a
+/// background paints no scrim quad; its children still paint.
+///
+/// **Layout defaults:** the documented box defaults
+/// ([`CONTAINER_LAYOUT_DEFAULTS`]) apply below the node props — the
+/// spec lists no overlay-specific layout defaults and the catalog
+/// declares its centering explicitly.
+///
+/// **`anchor`:** popover-style anchoring to a trigger node is future
+/// work. Its presence records a [`DiagnosticKind::UnsupportedOverlayAnchor`]
+/// diagnostic and falls back to placement-relative covering (the prop is
+/// still evaluated, so a broken ref keeps its own reference diagnostic).
+///
+/// **`dismissible` / `on_dismiss`:** not executed, no paint effect, no
+/// diagnostic for their presence — `dismissible` is not even evaluated,
+/// so a broken ref inside it stays silent (the same ignore policy as the
+/// button `label` when children win).
+#[allow(clippy::too_many_arguments)]
+fn plan_overlay(
+    ctx: &EvalContext,
+    node: &Node,
+    scope: &EvalScope,
+    path: &str,
+    element_id: &str,
+    _parent: &ParentCtx,
+    scale: f32,
+    style: &ResolvedStyle,
+    paint: PaintPlan,
+    id_prefix: &str,
+    diags: &mut RenderDiagnostics,
+) -> NodePlan {
+    // Absent props parse as the empty-map sentinel (`Props::Component({})`,
+    // docs/ir.md §3); an overlay with no props is all-defaults.
+    let default_overlay: OverlayProps;
+    let overlay: &OverlayProps = match &node.props {
+        Props::Primitive(PrimitiveProps::Overlay(p)) => p,
+        Props::Component(map) if map.is_empty() => {
+            default_overlay = empty_overlay_props();
+            &default_overlay
+        }
+        _ => {
+            diags.push(RenderDiagnostic::new(
+                path,
+                Some(node.kind.clone()),
+                DiagnosticKind::UnsupportedNodeType,
+                format!("`{}` carries mismatched props", node.kind),
+            ));
+            return NodePlan::Placeholder {
+                element_id: element_id.to_string(),
+                label: format!("unsupported: {}", node.kind),
+            };
+        }
+    };
+
+    // Popover anchoring is future work: identify the declared anchor and
+    // fall back to placement-relative covering.
+    if overlay.anchor.is_some() {
+        let anchor = eval_opt_prop(ctx, &overlay.anchor, scope, path, diags);
+        diags.push(RenderDiagnostic::new(
+            path,
+            Some(anchor.unwrap_or_else(|| node.kind.clone())),
+            DiagnosticKind::UnsupportedOverlayAnchor,
+            "overlay `anchor` (popover anchoring) is not implemented yet; \
+             falling back to placement-relative covering",
+        ));
+    }
+
+    // The overlay escapes the flow: plan it as a placement-viewport
+    // child (fill-by-default sizing, no stack placement) — see the doc
+    // comment above. `hoist_overlays` moves it to the placement level
+    // after planning.
+    plan_box_like(
+        ctx,
+        node,
+        scope,
+        path,
+        element_id,
+        &ParentCtx::Viewport,
+        scale,
+        RenderKind::Overlay,
+        style,
+        paint,
+        BoxPropRefs::of_overlay(overlay),
+        CONTAINER_LAYOUT_DEFAULTS,
+        id_prefix,
+        diags,
+    )
 }
 
 /// A button props struct with every field absent (the empty-map
@@ -7808,5 +8051,323 @@ mod tests {
         // pre-existing router behavior).
         let (dx, dy) = super::super::scroll_router::native_axis_delta(entry.mode, -10.0, 0.0);
         assert_eq!((dx, dy), (0.0, -10.0));
+    }
+
+    // -- Overlay (the overlay step: static placement-level paint) --------
+
+    /// Plan a constructed frame whose root page carries the given
+    /// children (against the hello_tabs theme), hoist the overlays, and
+    /// return the remaining plan, the hoisted overlay list and the
+    /// diagnostics.
+    fn plan_with_overlays(children: &[Node]) -> (NodePlan, Vec<NodePlan>, RenderDiagnostics) {
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let frame = component_frame(&[], &[], children);
+        let ctx = constructed_ctx(&workspace, &themes, &frame);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "p", &mut diags);
+        let (plan, overlays) = hoist_overlays(plan);
+        (plan, overlays, diags)
+    }
+
+    #[test]
+    fn overlay_plans_full_placement_from_inside_a_nested_small_parent() {
+        let (plan, overlays, diags) = plan_with_overlays(&[parse_node(
+            r##"{ "id": "small", "type": "container",
+                 "props": { "container": {
+                     "width": { "mode": "fixed", "value": 100 },
+                     "height": { "mode": "fixed", "value": 80 } } },
+                 "children": [
+                   { "id": "ov", "type": "overlay",
+                     "style": { "background": "#141b248c" },
+                     "children": [
+                       { "id": "box", "type": "container",
+                         "props": { "container": {
+                             "width": { "mode": "fixed", "value": 460 } } } }
+                     ] }
+                 ] }"##,
+        )]);
+
+        // The overlay plans as a full-fill box (placement-viewport
+        // sizing default), NOT hugging its 100x80 parent.
+        assert_eq!(overlays.len(), 1);
+        let NodePlan::Node(overlay) = &overlays[0] else {
+            panic!("expected the hoisted overlay, got {:?}", overlays[0]);
+        };
+        assert_eq!(overlay.kind, RenderKind::Overlay);
+        assert_eq!(overlay.node_path, "root/small/ov");
+        assert_eq!(overlay.width, SizeSpec::Fill);
+        assert_eq!(overlay.height, SizeSpec::Fill);
+        // The scrim is the resolved style.background (#RRGGBBAA literal).
+        assert_eq!(
+            overlay.paint.background,
+            Some(Background::Color(rgba(0x141b248c)))
+        );
+        // Children paint inside the overlay box.
+        assert_eq!(overlay.children.len(), 1);
+        let NodePlan::Node(box_child) = &overlay.children[0] else {
+            panic!("expected the overlay child, got {:?}", overlay.children[0]);
+        };
+        assert_eq!(box_child.node_path, "root/small/ov/box");
+        assert_eq!(box_child.width, SizeSpec::Fixed(460.0));
+
+        // Flow escape: the hoist removed the overlay from its parent's
+        // children — the slot consumes no layout space.
+        let small = find_render(&plan, "root/small").expect("small parent plans");
+        assert!(
+            small.children.is_empty(),
+            "the overlay slot must consume no layout space: {:?}",
+            small.children
+        );
+        assert!(find_render(&plan, "root/small/ov").is_none());
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+    }
+
+    #[test]
+    fn hoist_overlays_collects_in_tree_order_so_overlays_paint_last() {
+        // Content sibling, then two overlays (one nested inside the
+        // other): the hoisted list is in tree order — the conversion
+        // appends it AFTER all non-overlay content (paint order is tree
+        // order, so the overlays paint last), and a nested overlay
+        // follows its parent overlay (it paints above it).
+        let (plan, overlays, diags) = plan_with_overlays(&[
+            parse_node(r#"{ "id": "content", "type": "container" }"#),
+            parse_node(
+                r#"{ "id": "ov-outer", "type": "overlay",
+                     "children": [
+                       { "id": "ov-inner", "type": "overlay" }
+                     ] }"#,
+            ),
+            parse_node(r#"{ "id": "ov-last", "type": "overlay" }"#),
+        ]);
+        let paths: Vec<&str> = overlays
+            .iter()
+            .map(|plan| match plan {
+                NodePlan::Node(render) => render.node_path.as_str(),
+                other => panic!("expected overlay nodes, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            paths,
+            ["root/ov-outer", "root/ov-outer/ov-inner", "root/ov-last"]
+        );
+        // The non-overlay content stays in the tree, overlays removed.
+        let root = find_render(&plan, "root").expect("root plans");
+        let kept: Vec<&str> = root
+            .children
+            .iter()
+            .map(|child| match child {
+                NodePlan::Node(render) => render.node_path.as_str(),
+                other => panic!("unexpected child {other:?}"),
+            })
+            .collect();
+        assert_eq!(kept, ["root/content"]);
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+    }
+
+    #[test]
+    fn overlay_children_lay_out_per_align_justify_and_padding() {
+        let (_plan, overlays, diags) = plan_with_overlays(&[parse_node(
+            r#"{ "id": "ov", "type": "overlay",
+                 "props": { "overlay": {
+                     "align": "center", "justify": "center",
+                     "padding": "$space.4",
+                     "width": { "mode": "fill" }, "height": { "mode": "fill" } } },
+                 "children": [
+                   { "id": "box", "type": "container" }
+                 ] }"#,
+        )]);
+        assert_eq!(overlays.len(), 1);
+        let NodePlan::Node(overlay) = &overlays[0] else {
+            panic!("expected the hoisted overlay, got {:?}", overlays[0]);
+        };
+        let layout = overlay.layout.as_ref().expect("overlay box layout");
+        assert_eq!(layout.align, Align::Center);
+        assert_eq!(layout.justify, Justify::Center);
+        // $space.4 = 16px in the hello_tabs brand theme.
+        assert_eq!(layout.padding, [16.0; 4]);
+        assert_eq!(overlay.width, SizeSpec::Fill);
+        assert_eq!(overlay.height, SizeSpec::Fill);
+        assert_eq!(overlay.children.len(), 1);
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+    }
+
+    #[test]
+    fn overlay_visible_false_renders_nothing() {
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let mut frame = component_frame(
+            &[],
+            &[],
+            &[parse_node(
+                r##"{ "id": "ov", "type": "overlay", "visible": "@ui.closed",
+                     "style": { "background": "#141b248c" } }"##,
+            )],
+        );
+        frame.state.insert(
+            "ui.closed".to_string(),
+            crate::StateVar {
+                kind: "bool".into(),
+                default: IrValue::Bool(false),
+            },
+        );
+        let ctx = constructed_ctx(&workspace, &themes, &frame);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "p", &mut diags);
+        let (plan, overlays) = hoist_overlays(plan);
+        // Strict boolean visibility: the hidden overlay renders nothing
+        // and never reaches the hoist.
+        assert!(overlays.is_empty(), "a hidden overlay never hoists");
+        let root = find_render(&plan, "root").expect("root plans");
+        assert!(root.children.is_empty());
+        assert!(
+            diags
+                .of_kind(DiagnosticKind::UnsupportedNodeType)
+                .is_empty(),
+            "a hidden overlay is not an unsupported node: {:?}",
+            diags.items()
+        );
+    }
+
+    #[test]
+    fn overlay_anchor_records_a_diagnostic_and_falls_back_to_covering() {
+        let (_plan, overlays, diags) = plan_with_overlays(&[parse_node(
+            r##"{ "id": "ov", "type": "overlay",
+                 "props": { "overlay": { "anchor": "trigger" } },
+                 "style": { "background": "#141b248c" } }"##,
+        )]);
+        // Fallback: the overlay still plans as a full-placement cover.
+        assert_eq!(overlays.len(), 1);
+        let NodePlan::Node(overlay) = &overlays[0] else {
+            panic!("expected the hoisted overlay, got {:?}", overlays[0]);
+        };
+        assert_eq!(overlay.kind, RenderKind::Overlay);
+        assert_eq!(overlay.width, SizeSpec::Fill);
+        assert_eq!(overlay.height, SizeSpec::Fill);
+        let anchor_diags = diags.of_kind(DiagnosticKind::UnsupportedOverlayAnchor);
+        assert_eq!(anchor_diags.len(), 1, "diags: {:?}", diags.items());
+        assert_eq!(anchor_diags[0].node_path(), "root/ov");
+        assert_eq!(anchor_diags[0].reference(), Some("trigger"));
+    }
+
+    #[test]
+    fn overlay_dismissible_and_on_dismiss_are_silent() {
+        // Not executed, no paint effect, no diagnostic for their
+        // presence — dismissible is not even evaluated (a broken ref
+        // inside it stays silent, the button-label ignore policy).
+        let (_plan, overlays, diags) = plan_with_overlays(&[parse_node(
+            r#"{ "id": "ov", "type": "overlay",
+                 "props": { "overlay": { "dismissible": "@data.missing" } },
+                 "events": { "on_dismiss": "close_modal" } }"#,
+        )]);
+        assert_eq!(overlays.len(), 1);
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+    }
+
+    #[test]
+    fn root_overlay_hoists_to_the_placement_level() {
+        // A frame whose ROOT is an overlay: the root slot becomes
+        // Hidden (the placement renders no in-flow content) and the
+        // overlay itself moves into the hoisted list.
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let mut frame = constructed_frame();
+        frame.root = parse_node(
+            r##"{ "id": "root", "type": "overlay",
+                 "style": { "background": "#141b248c" },
+                 "children": [
+                   { "id": "box", "type": "container" }
+                 ] }"##,
+        );
+        let ctx = constructed_ctx(&workspace, &themes, &frame);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "p", &mut diags);
+        let (plan, overlays) = hoist_overlays(plan);
+        assert!(matches!(plan, NodePlan::Hidden));
+        assert_eq!(overlays.len(), 1);
+        let NodePlan::Node(overlay) = &overlays[0] else {
+            panic!("expected the hoisted overlay, got {:?}", overlays[0]);
+        };
+        assert_eq!(overlay.node_path, "root");
+        assert_eq!(overlay.kind, RenderKind::Overlay);
+        assert_eq!(overlay.width, SizeSpec::Fill);
+        assert_eq!(overlay.height, SizeSpec::Fill);
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+    }
+
+    #[test]
+    fn catalog_modal_plans_full_placement_with_scrim_and_centered_box() {
+        // Proof over the real fixture: the catalog modal overlay.
+        let (workspace, themes) = example_project("component_catalog_proto");
+        let mut frame = frame_of(&workspace, "catalog.frame.json").clone();
+        let modal_path = "root/main/content/sec-misc/d-modal/d-modal-body/modal";
+
+        // The catalog modal starts hidden (`ui.modal_open` default
+        // false) — the CORRECT static behavior: strict boolean
+        // visibility renders nothing, no unsupported placeholder.
+        {
+            let ctx = EvalContext::new(&workspace, &themes, "catalog.frame.json", &frame, None);
+            let mut diags = RenderDiagnostics::new();
+            let plan = plan_frame(&ctx, 1.0, "catalog", &mut diags);
+            let (_plan, overlays) = hoist_overlays(plan);
+            assert!(overlays.is_empty(), "the catalog modal starts hidden");
+            assert!(
+                diags
+                    .of_kind(DiagnosticKind::UnsupportedNodeType)
+                    .iter()
+                    .all(|d| !d.message().contains("`overlay`")),
+                "no overlay placeholder: {:?}",
+                diags.items()
+            );
+        }
+
+        // Force the state open and re-plan: the overlay hoists to the
+        // placement level with the $color.overlay scrim and the 460px
+        // modal-box centered per the overlay's center/center props.
+        frame
+            .state
+            .get_mut("ui.modal_open")
+            .expect("ui.modal_open state var")
+            .default = IrValue::Bool(true);
+        let ctx = EvalContext::new(&workspace, &themes, "catalog.frame.json", &frame, None);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "catalog", &mut diags);
+        let (plan, overlays) = hoist_overlays(plan);
+        assert_eq!(overlays.len(), 1, "exactly the catalog modal hoists");
+        let NodePlan::Node(overlay) = &overlays[0] else {
+            panic!("expected the hoisted overlay, got {:?}", overlays[0]);
+        };
+        assert_eq!(overlay.node_path, modal_path);
+        assert_eq!(overlay.kind, RenderKind::Overlay);
+        // Full placement: the declared fill/fill sizing.
+        assert_eq!(overlay.width, SizeSpec::Fill);
+        assert_eq!(overlay.height, SizeSpec::Fill);
+        // The scrim: $color.overlay = #141b248c in the catalog theme.
+        assert_eq!(
+            overlay.paint.background,
+            Some(Background::Color(rgba(0x141b248c)))
+        );
+        // Children laid out per the overlay props: center/center,
+        // $space.4 = 16px padding in the catalog theme.
+        let layout = overlay.layout.as_ref().expect("overlay box layout");
+        assert_eq!(layout.align, Align::Center);
+        assert_eq!(layout.justify, Justify::Center);
+        assert_eq!(layout.padding, [16.0; 4]);
+        // The 460px modal-box child, centered by the overlay's layout.
+        assert_eq!(overlay.children.len(), 1);
+        let NodePlan::Node(modal_box) = &overlay.children[0] else {
+            panic!(
+                "expected the modal-box child, got {:?}",
+                overlay.children[0]
+            );
+        };
+        assert_eq!(modal_box.node_path, format!("{modal_path}/modal-box"));
+        assert_eq!(modal_box.width, SizeSpec::Fixed(460.0));
+        // The overlay left its declared position: no inline render.
+        assert!(find_render(&plan, modal_path).is_none());
+        assert!(
+            diags
+                .of_kind(DiagnosticKind::UnsupportedNodeType)
+                .is_empty(),
+            "diags: {:?}",
+            diags.items()
+        );
     }
 }

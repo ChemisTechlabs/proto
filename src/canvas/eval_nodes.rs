@@ -26,8 +26,9 @@
 //!   writes.
 //!
 //! Frame states and breakpoints remain Wave 11 work; component instance
-//! expansion (Wave 11) lives in [`super::eval_components`]; `image` and
-//! `overlay` remain unpainted (Wave 13) — `button` paints since the
+//! expansion (Wave 11) lives in [`super::eval_components`]; `image`
+//! remains unpainted (Wave 13) and `overlay` paints since the overlay
+//! step (static placement-level layer) — `button` paints since the
 //! primitive-defaults step, `text_input` / `select` since the
 //! leaf-controls step, and `checkbox` / `radio` / `switch` / `slider`
 //! since the composite-controls step: their disabled opacity, alt chrome,

@@ -135,7 +135,7 @@
 //! scroll none/vertical/horizontal/both with clipping and resolved
 //! `style.scrollbar` presentation) and `text` leaves with real content and
 //! resolved paint. All IR geometry scales with the canvas zoom; app chrome
-//! does not. Unsupported node types (`image`, overlay — Wave 13)
+//! does not. Unsupported node types (`image` — Wave 13)
 //! render identified placeholders
 //! with diagnostics. Unresolved placements keep the wave-3
 //! rectangle/label/indicator behavior.
@@ -176,8 +176,21 @@
 //! instance props (resolved in the instance's scope), instance children
 //! append, and nested instances expand recursively with cycle detection.
 //! Unknown component names keep the identified placeholder. Frame
-//! states/breakpoints remain Wave 11 work; `image` and `overlay` remain
+//! states/breakpoints remain Wave 11 work; `image` remains
 //! unpainted (Wave 13).
+//!
+//! The overlay step paints `overlay` (static only — no events, no focus
+//! trap, no Esc handling; visibility follows the strict boolean
+//! evaluation): an overlay plans as a full-placement box — the resolved
+//! `style.background` scrim plus its children laid out per its
+//! align/justify/padding props — and escapes the flow through
+//! [`frame_plan::hoist_overlays`], which lifts every overlay out of the
+//! plan tree; the placement builder appends them as the placement box's
+//! last children inside absolute full-placement wrapper groups, so they
+//! cover the whole placement and paint above all non-overlay content.
+//! `anchor` (popover anchoring) is future work — identified with an
+//! `unsupported-overlay-anchor` diagnostic and a placement-relative
+//! fallback; `dismissible`/`on_dismiss` are not executed.
 //!
 //! Canvas-engine migration (phases 1-3, final): the pure, unit-tested
 //! planner, plan types, element-id helpers and the view-owned inner scroll
