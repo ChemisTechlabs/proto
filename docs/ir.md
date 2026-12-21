@@ -114,15 +114,21 @@ under `../examples/`:
     structure notes
 - `component_catalog_proto/` — flatten-mode IR workspace mapping the HTML
   component catalog into one frame document (classes, frame-local components,
-  inline data, repeats) plus a theme covering every token ref it uses:
+  inline data, repeats) plus the `brand` theme in two modes — the base `light`
+  document and a `dark` override-mode document — covering every token ref it
+  uses:
   - [component_catalog_proto/project.json](../examples/component_catalog_proto/project.json)
     — entry point
   - [component_catalog_proto/catalog.board.json](../examples/component_catalog_proto/catalog.board.json)
-    — board document
+    — board document (two placements of the one frame: light + `mode: "dark"`
+    override)
   - [component_catalog_proto/catalog.frame.json](../examples/component_catalog_proto/catalog.frame.json)
     — the frame (the IR)
   - [component_catalog_proto/catalog.theme.json](../examples/component_catalog_proto/catalog.theme.json)
-    — typed `Theme` document
+    — typed `Theme` document, base `light` mode
+  - [component_catalog_proto/catalog.dark.theme.json](../examples/component_catalog_proto/catalog.dark.theme.json)
+    — typed `Theme` document, `dark` override mode (`extends: "brand"`; carries
+    only the tokens that differ)
   - [component_catalog_proto/README.md](../examples/component_catalog_proto/README.md)
     — structure notes + HTML-to-IR mapping table
 - `layout_gallery_proto/` — flatten-mode IR workspace exercising the canvas

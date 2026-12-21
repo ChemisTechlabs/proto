@@ -699,4 +699,224 @@ mod tests {
         };
         assert_eq!(shadow["blur"], IrValue::Str("24px".into()));
     }
+
+    /// The real catalog fixture pair — base `light` + override `dark` —
+    /// loaded from disk, for end-to-end cascade proofs over the
+    /// load-bearing fixtures (the amoled pair above is inline).
+    fn catalog_set() -> ThemeSet {
+        let doc =
+            Document::from_json(&example("component_catalog_proto/catalog.theme.json")).unwrap();
+        let Document::Theme(base) = doc else {
+            panic!("expected Theme");
+        };
+        let doc = Document::from_json(&example("component_catalog_proto/catalog.dark.theme.json"))
+            .unwrap();
+        let Document::Theme(dark) = doc else {
+            panic!("expected Theme");
+        };
+        ThemeSet::new(&[base, dark]).unwrap()
+    }
+
+    #[test]
+    fn catalog_dark_document_carries_only_the_tokens_that_differ() {
+        let doc = Document::from_json(&example("component_catalog_proto/catalog.dark.theme.json"))
+            .unwrap();
+        let Document::Theme(dark) = doc else {
+            panic!("expected Theme");
+        };
+        let doc =
+            Document::from_json(&example("component_catalog_proto/catalog.theme.json")).unwrap();
+        let Document::Theme(base) = doc else {
+            panic!("expected Theme");
+        };
+
+        // Override-mode shape: same theme name, mode `dark`, extends the base.
+        assert_eq!(dark.name, "brand");
+        assert_eq!(dark.mode, "dark");
+        assert_eq!(dark.extends.as_deref(), Some("brand"));
+        // Only the color-carrying groups; radius/space/text/type carry no
+        // color and stay absent so they fall back through `extends`.
+        assert_eq!(dark.groups.len(), 3);
+        assert_eq!(dark.groups["color"].tokens.len(), 37);
+        assert_eq!(dark.groups["border"].tokens.len(), 16);
+        assert_eq!(dark.groups["gradient"].tokens.len(), 1);
+
+        // Every carried color token differs from the base value (no
+        // redundant carry), and every carried token name exists in the base.
+        for (group_name, group) in &dark.groups {
+            for (token_name, leaf) in &group.tokens {
+                let base_leaf = &base.groups[group_name].tokens[token_name];
+                assert_ne!(
+                    leaf.value, base_leaf.value,
+                    "{group_name}.{token_name} carries the base value"
+                );
+            }
+        }
+        // The one color token dark does NOT carry: $color.accent maps the
+        // CSS literal `.avatar.c5` (#7a5af8), not a custom property, so the
+        // dark palette never overrides it.
+        assert!(!dark.groups["color"].tokens.contains_key("accent"));
+        assert_eq!(
+            base.groups["color"].tokens["accent"].value,
+            IrValue::Str("#7a5af8".into())
+        );
+        // Spot-check the CSS dark palette values (styles.css dark block).
+        let color = &dark.groups["color"].tokens;
+        assert_eq!(color["bg"].value, IrValue::Str("#0f141b".into()));
+        assert_eq!(color["surface"].value, IrValue::Str("#161d27".into()));
+        assert_eq!(color["primary"].value, IrValue::Str("#5b8cff".into()));
+        assert_eq!(color["on-accent"].value, IrValue::Str("#0f141b".into()));
+        // --modal-overlay rgba(0,0,0,0.65) as #RRGGBBAA (0.65*255 rounded).
+        assert_eq!(color["overlay"].value, IrValue::Str("#000000a6".into()));
+        // .box.dark tracks --box-dark-bg/--box-dark-text, not --sidebar-bg.
+        assert_eq!(color["inverse-bg"].value, IrValue::Str("#232f3e".into()));
+        assert_eq!(color["inverse-text"].value, IrValue::Str("#e8edf3".into()));
+    }
+
+    #[test]
+    fn catalog_dark_mode_wins_per_token_and_keeps_composite_shapes() {
+        let set = catalog_set();
+        let light = theme_ref("brand", "light");
+        let dark = theme_ref("brand", "dark");
+
+        // Scalar color tokens: the mode document wins.
+        assert_eq!(
+            set.resolve_token(&light, "$color.bg").unwrap(),
+            IrValue::Str("#f4f6f9".into())
+        );
+        assert_eq!(
+            set.resolve_token(&dark, "$color.bg").unwrap(),
+            IrValue::Str("#0f141b".into())
+        );
+        assert_eq!(
+            set.resolve_token(&dark, "$color.surface").unwrap(),
+            IrValue::Str("#161d27".into())
+        );
+        assert_eq!(
+            set.resolve_token(&dark, "$color.text").unwrap(),
+            IrValue::Str("#dde4ec".into())
+        );
+
+        // Border composites embed literal colors: the dark document carries
+        // the whole composite with ONLY the color swapped — width, style and
+        // the per-side overrides are identical to the base.
+        for token in [
+            "subtle",
+            "subtle-bottom",
+            "subtle-top",
+            "accent",
+            "dotted-bottom",
+        ] {
+            let IrValue::Map(light_border) = set
+                .resolve_token(&light, &format!("$border.{token}"))
+                .unwrap()
+            else {
+                panic!("expected a composite map");
+            };
+            let IrValue::Map(dark_border) = set
+                .resolve_token(&dark, &format!("$border.{token}"))
+                .unwrap()
+            else {
+                panic!("expected a composite map");
+            };
+            assert_ne!(dark_border["color"], light_border["color"], "{token}");
+            for key in ["width", "style", "sides"] {
+                assert_eq!(
+                    dark_border.get(key),
+                    light_border.get(key),
+                    "{token}: {key} must not change"
+                );
+            }
+        }
+        let IrValue::Map(dark_subtle) = set.resolve_token(&dark, "$border.subtle").unwrap() else {
+            panic!("expected a composite map");
+        };
+        assert_eq!(dark_subtle["color"], IrValue::Str("#2a3542".into()));
+
+        // The gradient carries both stops: start tracks --primary, end
+        // tracks --card-media-end (#3d5a99); angle and positions unchanged.
+        let IrValue::Map(light_gradient) =
+            set.resolve_token(&light, "$gradient.card-media").unwrap()
+        else {
+            panic!("expected a composite map");
+        };
+        let IrValue::Map(dark_gradient) = set.resolve_token(&dark, "$gradient.card-media").unwrap()
+        else {
+            panic!("expected a composite map");
+        };
+        assert_eq!(dark_gradient["angle"], light_gradient["angle"]);
+        let IrValue::List(light_stops) = &light_gradient["stops"] else {
+            panic!("expected a stops list");
+        };
+        let IrValue::List(dark_stops) = &dark_gradient["stops"] else {
+            panic!("expected a stops list");
+        };
+        assert_eq!(dark_stops.len(), 2);
+        for (dark_stop, light_stop) in dark_stops.iter().zip(light_stops.iter()) {
+            let IrValue::Map(dark_stop) = dark_stop else {
+                panic!("expected a stop map");
+            };
+            let IrValue::Map(light_stop) = light_stop else {
+                panic!("expected a stop map");
+            };
+            assert_eq!(dark_stop["position"], light_stop["position"]);
+        }
+        let IrValue::Map(first) = &dark_stops[0] else {
+            panic!("expected a stop map");
+        };
+        let IrValue::Map(second) = &dark_stops[1] else {
+            panic!("expected a stop map");
+        };
+        assert_eq!(first["color"], IrValue::Str("#5b8cff".into()));
+        assert_eq!(second["color"], IrValue::Str("#3d5a99".into()));
+    }
+
+    #[test]
+    fn catalog_dark_absent_tokens_fall_back_through_extends() {
+        let set = catalog_set();
+        let dark = theme_ref("brand", "dark");
+
+        // $color.accent is absent from the dark document: falls back.
+        assert_eq!(
+            set.resolve_token(&dark, "$color.accent").unwrap(),
+            IrValue::Str("#7a5af8".into())
+        );
+        // The dimension and typography groups carry no color: absent from
+        // the dark document, they fall back whole (composites included).
+        assert_eq!(
+            set.resolve_token(&dark, "$space.4").unwrap(),
+            IrValue::Str("16px".into())
+        );
+        assert_eq!(
+            set.resolve_token(&dark, "$radius.md").unwrap(),
+            IrValue::Str("8px".into())
+        );
+        assert_eq!(
+            set.resolve_token(&dark, "$text.lg").unwrap(),
+            IrValue::Str("15px".into())
+        );
+        let IrValue::Map(body) = set.resolve_token(&dark, "$type.body-sm").unwrap() else {
+            panic!("expected a composite map");
+        };
+        assert_eq!(body["fontFamily"], IrValue::Str("Segoe UI".into()));
+        assert_eq!(body["fontSize"], IrValue::Str("13px".into()));
+        assert_eq!(body["fontWeight"], IrValue::Int(400));
+    }
+
+    #[test]
+    fn catalog_unknown_mode_or_theme_is_an_error() {
+        let set = catalog_set();
+        // An unknown mode never falls back silently to the base mode.
+        assert_eq!(
+            set.resolve_token(&theme_ref("brand", "amoled"), "$color.bg"),
+            Err(TokenError::UnknownMode {
+                theme: "brand".into(),
+                mode: "amoled".into()
+            })
+        );
+        assert_eq!(
+            set.resolve_token(&theme_ref("nope", "dark"), "$color.bg"),
+            Err(TokenError::UnknownTheme("nope".into()))
+        );
+    }
 }

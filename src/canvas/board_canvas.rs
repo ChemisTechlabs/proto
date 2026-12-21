@@ -437,8 +437,11 @@ mod tests {
     fn catalog_board_rects_match_the_fixtures() {
         let project = example_project("component_catalog_proto");
         let rects = placement_rects(&project.workspace, board_of(&project, "catalog.board.json"));
-        assert_eq!(rects.len(), 1);
+        assert_eq!(rects.len(), 2);
         assert_rect(&rects[0], "catalog-desktop", 0.0, 0.0, 1440.0, 900.0);
+        // The dark mode override re-renders the SAME frame (never a copy) at
+        // 1440 + 64px to the right, snapped to the 8px grid (1504 = 188 * 8).
+        assert_rect(&rects[1], "catalog-dark", 1504.0, 0.0, 1440.0, 900.0);
     }
 
     #[test]

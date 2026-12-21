@@ -15,6 +15,6 @@
     },
     "boards": ["catalog.board.json"],
     "frames": ["catalog.frame.json"],
-    "themes": ["catalog.theme.json"]
+    "themes": ["catalog.theme.json", "catalog.dark.theme.json"]
   }
 }

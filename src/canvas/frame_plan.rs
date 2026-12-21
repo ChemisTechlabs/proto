@@ -4949,6 +4949,93 @@ mod tests {
     }
 
     #[test]
+    fn catalog_dark_placement_plans_dark_paint_the_light_placement_keeps_light() {
+        // End-to-end proof of the placement `mode` override over the real
+        // fixtures: the board places catalog.frame.json twice — once with
+        // the frame's own light mode, once with `mode: "dark"` — and the
+        // planner resolves the effective theme per placement
+        // (`board_canvas::effective_theme_ref` through `EvalContext::new`),
+        // so the SAME frame plans dark paint on the dark placement and
+        // keeps light paint on the light one. The frame is never copied.
+        let (workspace, themes) = example_project("component_catalog_proto");
+        let frame = frame_of(&workspace, "catalog.frame.json");
+        let board = &workspace
+            .boards
+            .iter()
+            .find(|(path, _)| path == "catalog.board.json")
+            .expect("catalog board")
+            .1;
+        let plan_with = |id: &str| {
+            let placement = board
+                .frames
+                .iter()
+                .find(|p| p.id == id)
+                .unwrap_or_else(|| panic!("placement {id}"));
+            let ctx = EvalContext::new(
+                &workspace,
+                &themes,
+                "catalog.frame.json",
+                frame,
+                Some(placement),
+            );
+            let mut diags = RenderDiagnostics::new();
+            plan_frame(&ctx, 1.0, id, &mut diags)
+        };
+        let light = plan_with("catalog-desktop");
+        let dark = plan_with("catalog-dark");
+
+        // Page background: the root's `app` class paints $color.bg.
+        let light_root = find_render(&light, "root").expect("light root");
+        assert_eq!(
+            light_root.paint.background,
+            Some(Background::Color(rgb(0xf4f6f9)))
+        );
+        let dark_root = find_render(&dark, "root").expect("dark root");
+        assert_eq!(
+            dark_root.paint.background,
+            Some(Background::Color(rgb(0x0f141b)))
+        );
+
+        // Surface: the topbar paints $color.surface.
+        let light_topbar = find_render(&light, "root/main/topbar").expect("light topbar");
+        assert_eq!(
+            light_topbar.paint.background,
+            Some(Background::Color(rgb(0xffffff)))
+        );
+        let dark_topbar = find_render(&dark, "root/main/topbar").expect("dark topbar");
+        assert_eq!(
+            dark_topbar.paint.background,
+            Some(Background::Color(rgb(0x161d27)))
+        );
+
+        // Border composite: the topbar's $border.subtle-bottom keeps its
+        // per-side shape and swaps only the color (--border #d8dee6 ->
+        // #2a3542).
+        let light_border = light_topbar.paint.border.as_ref().expect("light border");
+        assert_eq!(light_border.color, rgb(0xd8dee6));
+        assert_eq!(light_border.widths, [0.0, 0.0, 1.0, 0.0]);
+        let dark_border = dark_topbar.paint.border.as_ref().expect("dark border");
+        assert_eq!(dark_border.color, rgb(0x2a3542));
+        assert_eq!(dark_border.widths, [0.0, 0.0, 1.0, 0.0]);
+
+        // A token the dark document does not carry falls back through
+        // `extends`: card3's avatar keeps the CSS-literal $color.accent
+        // (#7a5af8, the `.avatar.c5` literal) in BOTH modes.
+        let avatar_path =
+            "root/main/content/sec-cards/d-cards/d-cards-body/card3/card3-body/avatar";
+        let light_avatar = find_render(&light, avatar_path).expect("light avatar");
+        assert_eq!(
+            light_avatar.paint.background,
+            Some(Background::Color(rgb(0x7a5af8)))
+        );
+        let dark_avatar = find_render(&dark, avatar_path).expect("dark avatar");
+        assert_eq!(
+            dark_avatar.paint.background,
+            Some(Background::Color(rgb(0x7a5af8)))
+        );
+    }
+
+    #[test]
     fn catalog_fixture_static_fidelity_paints() {
         // Proof over the real fixture: the static (non-binding) fidelity
         // wiring of the catalog overhaul — exact tone backgrounds, variant

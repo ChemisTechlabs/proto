@@ -18,13 +18,14 @@ and the root tree — is unchanged.
 
 ## Files
 
-| file                 | role                                                                                                                        |
-| -------------------- | --------------------------------------------------------------------------------------------------------------------------- |
-| `project.json`       | workspace entry point: centralized `schema_version`, meta, defaults, and the explicit `boards`/`frames`/`themes` path lists |
-| `catalog.board.json` | the board: absolute canvas placing `catalog.frame.json` at `(0, 0)` on an 8px snap grid                                     |
-| `catalog.frame.json` | the frame document: the whole catalog page as one IR tree (envelope + root node)                                            |
-| `catalog.theme.json` | the `brand` / `light` theme: every token ref used by the frame, as DTCG-typed groups                                        |
-| `README.md`          | this file: structure notes (flatten-export convention)                                                                      |
+| file                      | role                                                                                                                                                                    |
+| ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `project.json`            | workspace entry point: centralized `schema_version`, meta, defaults, and the explicit `boards`/`frames`/`themes` path lists                                             |
+| `catalog.board.json`      | the board: absolute canvas placing `catalog.frame.json` twice on an 8px snap grid — `catalog-desktop` at `(0, 0)` and `catalog-dark` at `(1504, 0)` with `mode: "dark"` |
+| `catalog.frame.json`      | the frame document: the whole catalog page as one IR tree (envelope + root node)                                                                                        |
+| `catalog.theme.json`      | the `brand` / `light` base theme: every token ref used by the frame, as DTCG-typed groups                                                                               |
+| `catalog.dark.theme.json` | the `brand` / `dark` override-mode theme (`extends: "brand"`): only the tokens whose dark value differs                                                                 |
+| `README.md`               | this file: structure notes (flatten-export convention)                                                                                                                  |
 
 ## Conventions
 
@@ -32,7 +33,8 @@ and the root tree — is unchanged.
 `catalog.theme.json` — plus the fixed entry point `project.json`. In the flatten
 layout every file sits at the **same level** as `project.json`; the classic
 subdirectory layout (`boards/main.json`, `themes/brand.json`) loads equally. An
-override mode would be `<name>.<mode>.theme.json`.
+override mode is `<name>.<mode>.theme.json` — this project carries one:
+`catalog.dark.theme.json`.
 
 **Root kind tags.** Every document is externally tagged: `{"Project": {...}}`,
 `{"Board": {...}}`, `{"Frame": {...}}`, `{"Theme": {...}}`. The tag alone
@@ -62,7 +64,11 @@ declares it as an allowed property on every root branch. Two layers of checking:
 - `project.json` lists `boards`/`frames`/`themes` as **relative paths**
   (`"catalog.board.json"`); boards load exclusively from that list.
 - A board placement's `frame` field holds a **relative path**
-  (`"catalog.frame.json"`) — placements reference frames, never copy them.
+  (`"catalog.frame.json"`) — placements reference frames, never copy them. A
+  placement may also override the frame's theme `mode` (`"mode": "dark"` on the
+  `catalog-dark` placement): the effective theme ref is the frame's theme name
+  with the placement's mode when present, else the frame's mode
+  (`board_canvas::effective_theme_ref`).
 - A frame's `theme` is `{"name": "brand", "mode": "light"}` — **by name**, not
   path. It selects exactly one loaded `Theme` document indexed by
   `(name, mode)`; an unknown pair is an error, never a silent fallback.
@@ -98,6 +104,30 @@ tokens staged for later passes (the `$text.*` size scale, `$space.11px`), and
 legacy tokens kept at their original values (`$radius.lg`, `$type.body-lg`,
 `$type.body-sm`, `$type.display`, `$type.heading-2`, `$type.heading-4`,
 `$type.label`, `$type.lead`).
+
+**Dark mode.** `catalog.dark.theme.json` is the override-mode document of the
+same theme `brand` (`mode: "dark"`, `extends: "brand"`), named per the flatten
+convention `<name>.<mode>.theme.json`. Resolution is per token
+(`ThemeSet::resolve_token`): the mode document wins, a token it does not carry
+falls back through `extends` to the base — so the dark document carries only the
+**54 tokens whose dark value differs** from the base: 37 `$color.*` (the
+`prefers-color-scheme: dark` custom-property overrides of
+`../component_catalog_html/styles.css`), all 16 `$border.*` composites (each
+embeds a literal color, so each is carried with ONLY the color swapped —
+width/style/per-side shapes unchanged), and `$gradient.card-media` (both stops:
+start tracks `--primary`, end tracks `--card-media-end` `#3d5a99`). Everything
+else stays absent and falls back: the `$radius.*`/`$space.*`/`$text.*`/`$type.*`
+groups (no color content) and `$color.accent`, which maps the CSS literal
+`.avatar.c5 { background: #7a5af8 }` — not a custom property, so dark never
+overrides it. Mapping decisions worth noting: `$color.inverse-bg` /
+`$color.inverse-text` track `--box-dark-bg` / `--box-dark-text` (the `.box.dark`
+rule), not `--sidebar-bg`; `$color.on-surface` tracks `--text` (`.field > label`
+inherits the body color); `$color.overlay` is `--modal-overlay`
+`rgba(0,0,0,0.65)` written `#000000a6` (alpha `0.65*255` rounded, the same
+convention as the base `#141b248c` for `rgba(20,27,36,0.55)`). The board's
+second placement `catalog-dark` (at `(1504, 0)` — the 1440px frame width plus a
+64px gap, snapped to the 8px grid) selects the dark mode with `"mode": "dark"`;
+the frame is never copied.
 
 ## Mapping table (HTML/CSS → IR)
 
@@ -141,7 +171,7 @@ legacy tokens kept at their original values (`$radius.lg`, `$type.body-lg`,
 | `linear-gradient(135deg, …)` card media                                                                                                                                                                                                                                    | gradient token: `style: { "background": "$gradient.card-media" }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | inline `style="width: 72%"`                                                                                                                                                                                                                                                | layout prop `width: ( mode: "fixed", value: 72 )` — the IR `Measure` has no percentage mode, so the px value is a documented approximation (open point, see below)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | `<input type="date"/"color"/"file">`                                                                                                                                                                                                                                       | composites (component over `text_input`/`button`/`overlay`), not primitives                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| `prefers-color-scheme: dark` media query                                                                                                                                                                                                                                   | theme modes: an override-mode Theme document (`extends: "brand"`) + placement `mode` override; the frame is never copied. This project ships the `light` base mode only                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `prefers-color-scheme: dark` media query                                                                                                                                                                                                                                   | theme modes: the override-mode Theme document `catalog.dark.theme.json` (`extends: "brand"`, only the tokens that differ) + the board's second placement `catalog-dark` with `mode: "dark"`; the frame is never copied                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | `<strong>/<em>/<mark>/<code>` inline                                                                                                                                                                                                                                       | rich text runs — open point                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | CSS custom properties (`--primary`…)                                                                                                                                                                                                                                       | DTCG tokens in `catalog.theme.json`; nodes only store `$...` refs                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | ~1000 lines of repeated markup                                                                                                                                                                                                                                             | 1 frame document: components (`alert`, `badge`, `box`, `demo`, `field`, `section`, `table`) written once + `repeat` over inline data (`data.value`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
@@ -210,8 +240,8 @@ conversions (documented below).
   (negative margins inexpressible — the stack is not rendered as a stack; its
   first avatar KL renders as a plain avatar and MN/OP/+9 are not rendered).
 - **Accepted deviations** (already mapped, kept consistent): inline-list links
-  as ghost buttons (no link primitive), hover/focus/active states unmapped,
-  light base mode only, rich inline text runs, tooltip hover bubble,
+  as ghost buttons (no link primitive), hover/focus/active states unmapped, rich
+  inline text runs, tooltip hover bubble,
   text-transform/uppercase/letter-spacing/list markers inexpressible, negative
   margins inexpressible (the `.avatar-stack` overlap — see above).
 

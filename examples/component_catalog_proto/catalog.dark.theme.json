@@ -1,0 +1,300 @@
+{
+  "$schema": "../../schemas/ir.schema.json",
+  "Theme": {
+    "name": "brand",
+    "mode": "dark",
+    "extends": "brand",
+    "description": "Brand dark mode for the component catalog: the override-mode document (extends \"brand\"), carrying only the tokens whose dark value differs from the base - per-token resolution falls back through extends for everything else (docs/ir-project.md section 4). Palette from the prefers-color-scheme: dark custom-property overrides of examples/component_catalog_html/styles.css. Mapping decisions: $color.accent stays absent (it maps the CSS literal .avatar.c5 #7a5af8, not a custom property, so dark does not override it); $color.inverse-bg/$color.inverse-text track --box-dark-bg/--box-dark-text (the .box.dark rule), not --sidebar-bg; $color.on-surface tracks --text (.field > label inherits the body color); $color.overlay is --modal-overlay rgba(0,0,0,0.65) written as #000000a6 (alpha 0.65*255 rounded, same convention as the base #141b248c for rgba(20,27,36,0.55)). Every $border.* composite embeds a literal color, so all 16 are carried with only the color swapped (width/style/sides unchanged): subtle* track --border, strong/dashed/strong-2px-bottom track --border-strong, dotted* track --muted, accent/primary track --primary, sidebar tracks --sidebar-border, and danger/info/success/warning track their channel color. $gradient.card-media carries both stops: start tracks --primary, end tracks --card-media-end (#3d5a99). Radius, space, text and type groups carry no color and stay absent.",
+    "groups": {
+      "color": {
+        "$type": "color",
+        "tokens": {
+          "alert-danger-text": {
+            "$value": "#f09090"
+          },
+          "alert-info-text": {
+            "$value": "#8ecbe8"
+          },
+          "alert-success-text": {
+            "$value": "#7fd6a4"
+          },
+          "alert-warning-text": {
+            "$value": "#ecc26e"
+          },
+          "bg": {
+            "$value": "#0f141b"
+          },
+          "code-bg": {
+            "$value": "#0a0e14"
+          },
+          "code-text": {
+            "$value": "#c8d4e0"
+          },
+          "danger": {
+            "$value": "#e06060"
+          },
+          "danger-hover": {
+            "$value": "#eb7b7b"
+          },
+          "danger-soft": {
+            "$value": "#3a1f1f"
+          },
+          "info": {
+            "$value": "#55b0dd"
+          },
+          "info-soft": {
+            "$value": "#17303d"
+          },
+          "inverse-bg": {
+            "$value": "#232f3e"
+          },
+          "inverse-text": {
+            "$value": "#e8edf3"
+          },
+          "lay-bg": {
+            "$value": "#131a24"
+          },
+          "muted": {
+            "$value": "#8b98a8"
+          },
+          "on-accent": {
+            "$value": "#0f141b"
+          },
+          "on-surface": {
+            "$value": "#dde4ec"
+          },
+          "overlay": {
+            "$value": "#000000a6"
+          },
+          "primary": {
+            "$value": "#5b8cff"
+          },
+          "primary-hover": {
+            "$value": "#7ba1ff"
+          },
+          "primary-soft": {
+            "$value": "#1b2a4a"
+          },
+          "sidebar-bg": {
+            "$value": "#0b0f15"
+          },
+          "sidebar-border": {
+            "$value": "#1e2733"
+          },
+          "sidebar-brand": {
+            "$value": "#e8edf3"
+          },
+          "sidebar-hover-bg": {
+            "$value": "#1a2330"
+          },
+          "sidebar-section": {
+            "$value": "#5d6b7c"
+          },
+          "sidebar-text": {
+            "$value": "#a8b4c2"
+          },
+          "success": {
+            "$value": "#4cc07a"
+          },
+          "success-soft": {
+            "$value": "#17352a"
+          },
+          "surface": {
+            "$value": "#161d27"
+          },
+          "surface-alt": {
+            "$value": "#1d2632"
+          },
+          "text": {
+            "$value": "#dde4ec"
+          },
+          "tooltip-bg": {
+            "$value": "#2c3947"
+          },
+          "tooltip-text": {
+            "$value": "#e8edf3"
+          },
+          "warning": {
+            "$value": "#d9a13b"
+          },
+          "warning-soft": {
+            "$value": "#3a2f14"
+          }
+        }
+      },
+      "border": {
+        "$type": "border",
+        "tokens": {
+          "accent": {
+            "$value": {
+              "color": "#5b8cff",
+              "width": "0px",
+              "style": "solid",
+              "sides": {
+                "left": {
+                  "width": "4px"
+                }
+              }
+            }
+          },
+          "danger": {
+            "$value": {
+              "color": "#e06060",
+              "width": "1px",
+              "style": "solid"
+            }
+          },
+          "dashed": {
+            "$value": {
+              "color": "#3a4757",
+              "width": "1px",
+              "style": "dashed"
+            }
+          },
+          "dotted": {
+            "$value": {
+              "color": "#8b98a8",
+              "width": "1px",
+              "style": "dotted"
+            }
+          },
+          "dotted-bottom": {
+            "$value": {
+              "color": "#8b98a8",
+              "width": "0px",
+              "style": "dotted",
+              "sides": {
+                "bottom": {
+                  "width": "1px"
+                }
+              }
+            }
+          },
+          "info": {
+            "$value": {
+              "color": "#55b0dd",
+              "width": "1px",
+              "style": "solid"
+            }
+          },
+          "primary": {
+            "$value": {
+              "color": "#5b8cff",
+              "width": "1px",
+              "style": "solid"
+            }
+          },
+          "sidebar": {
+            "$value": {
+              "color": "#1e2733",
+              "width": "0px",
+              "style": "solid",
+              "sides": {
+                "bottom": {
+                  "width": "1px"
+                }
+              }
+            }
+          },
+          "strong": {
+            "$value": {
+              "color": "#3a4757",
+              "width": "1px",
+              "style": "solid"
+            }
+          },
+          "strong-2px-bottom": {
+            "$value": {
+              "color": "#3a4757",
+              "width": "0px",
+              "style": "solid",
+              "sides": {
+                "bottom": {
+                  "width": "2px"
+                }
+              }
+            }
+          },
+          "subtle": {
+            "$value": {
+              "color": "#2a3542",
+              "width": "1px",
+              "style": "solid"
+            }
+          },
+          "subtle-2px": {
+            "$value": {
+              "color": "#2a3542",
+              "width": "0px",
+              "style": "solid",
+              "sides": {
+                "bottom": {
+                  "width": "2px"
+                }
+              }
+            }
+          },
+          "subtle-bottom": {
+            "$value": {
+              "color": "#2a3542",
+              "width": "0px",
+              "style": "solid",
+              "sides": {
+                "bottom": {
+                  "width": "1px"
+                }
+              }
+            }
+          },
+          "subtle-top": {
+            "$value": {
+              "color": "#2a3542",
+              "width": "0px",
+              "style": "solid",
+              "sides": {
+                "top": {
+                  "width": "1px"
+                }
+              }
+            }
+          },
+          "success": {
+            "$value": {
+              "color": "#4cc07a",
+              "width": "1px",
+              "style": "solid"
+            }
+          },
+          "warning": {
+            "$value": {
+              "color": "#d9a13b",
+              "width": "1px",
+              "style": "solid"
+            }
+          }
+        }
+      },
+      "gradient": {
+        "$type": "gradient",
+        "tokens": {
+          "card-media": {
+            "$value": {
+              "type": "linear",
+              "angle": 135,
+              "stops": [
+                {
+                  "color": "#5b8cff",
+                  "position": 0
+                },
+                {
+                  "color": "#3d5a99",
+                  "position": 1
+                }
+              ]
+            }
+          }
+        }
+      }
+    }
+  }
+}

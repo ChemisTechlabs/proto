@@ -509,7 +509,8 @@ mod tests {
         assert!(ws.project.is_some());
         assert_eq!(ws.boards.len(), 1);
         assert_eq!(ws.frames.len(), 1);
-        assert_eq!(ws.themes.len(), 1);
+        // The base light mode plus the dark override-mode document.
+        assert_eq!(ws.themes.len(), 2);
 
         let findings = validate_workspace(&ws);
         let errors: Vec<_> = findings

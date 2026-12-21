@@ -195,9 +195,13 @@ cascade with cycle detection. The shared implementation is
 `ThemeSet::resolve_token` in `src/theme.rs` (pipeline step 6) — canvas,
 exporters, and the validator all call it; see [ir-styles.md](ir-styles.md)
 §2–§3. Examples:
-[../examples/hello_tabs_proto/brand.theme.json](../examples/hello_tabs_proto/brand.theme.json)
-and
-[../examples/component_catalog_proto/catalog.theme.json](../examples/component_catalog_proto/catalog.theme.json).
+[../examples/hello_tabs_proto/brand.theme.json](../examples/hello_tabs_proto/brand.theme.json),
+the base
+[../examples/component_catalog_proto/catalog.theme.json](../examples/component_catalog_proto/catalog.theme.json)
+and its override-mode document
+[../examples/component_catalog_proto/catalog.dark.theme.json](../examples/component_catalog_proto/catalog.dark.theme.json)
+(`extends: "brand"`; the board's second placement selects it through a `mode`
+override, §5 — the frame is never copied).
 
 **Enforced at validation** (`check_theme`, `src/validate.rs`): group and token
 names are non-empty `[A-Za-z0-9_-]` segments; `$type` values (group-level and

@@ -21,6 +21,15 @@
           "x": 0,
           "y": 0
         }
+      },
+      {
+        "id": "catalog-dark",
+        "frame": "catalog.frame.json",
+        "position": {
+          "x": 1504,
+          "y": 0
+        },
+        "mode": "dark"
       }
     ]
   }
