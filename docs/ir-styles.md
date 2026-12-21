@@ -93,6 +93,7 @@ forbids the shape, it is a parse/validation error, not a degradation case:
 | -------------------------------------------------- | ----------------------------- | ---------------------------------------------------------------------------------------------------------------- |
 | scrollbar styling                                  | SwiftUI                       | native indicators only; the emitter documents the degradation                                                    |
 | `wrap` on `row`/`column`                           | targets without wrapping      | degrade to a non-wrapping row/column; the emitter documents the degradation                                      |
+| `text.wrap: nowrap`                                | targets without no-wrap text  | degrade to wrapping text; the emitter documents the degradation                                                  |
 | `border` style `dotted`                            | GPUI canvas (solid/dashed)    | renders dashed; the canvas records `unsupported-border-style`                                                    |
 | `linear` gradient, stop count ≠ 2                  | GPUI canvas (two stops)       | first stop color paints; the canvas records `unsupported-gradient-paint`                                         |
 | `linear` gradient stop position outside 0..=1      | GPUI canvas (0..=1 positions) | identified (`unsupported-gradient-paint`); first stop color paints; declared positions are never clamped         |

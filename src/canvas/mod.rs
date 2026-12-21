@@ -6381,6 +6381,44 @@ mod tests {
             .unwrap();
         }
 
+        /// Catalog codeblock horizontal scroll proof: the `pre` wrap
+        /// (scroll horizontal) must have a POSITIVE effective max offset
+        /// on x — the fixture sets `wrap: "nowrap"` on the code text, so
+        /// the text measures and reports its full unwrapped width (wider
+        /// than the viewport) instead of wrapping, and the horizontal
+        /// scrollbar engages. Before the `text.wrap` prop existed the
+        /// code text always wrapped and the range was zero (the README
+        /// open point this test closes).
+        #[gpui_kit::test]
+        async fn catalog_codeblock_scroller_has_positive_horizontal_range_production(
+            cx: &mut TestAppContext,
+        ) {
+            let dir =
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/component_catalog_proto");
+            let (window_handle, view) = open_project_dir(cx, dir).await;
+
+            cx.update_window(window_handle, |_any_view, window, cx| {
+                settle_board(window, cx, &view, "catalog.board.json");
+                let generation = view.read(cx).active_project_state().unwrap().generation;
+                let prefix = frame_plan::placement_id_prefix(
+                    generation,
+                    "catalog.board.json",
+                    "catalog-desktop",
+                );
+                let node_path = "root/main/content/sec-typography/d-code/d-code-body/pre";
+                let element_id = frame_plan::namespaced_element_id(&prefix, node_path);
+                let key = frame_plan::scroll_registry_key(&element_id);
+                let entry = frame_scroll_entry(&view, cx, &key);
+                let max = entry.effective_max_offset();
+                assert!(
+                    max.x.as_f32() > 0.0,
+                    "codeblock scroller {node_path} must have a positive horizontal \
+                     range (nowrap code text exceeds the viewport), got {max:?}"
+                );
+            })
+            .unwrap();
+        }
+
         /// Wave A2: over non-scrolling frame content (the `plain` container,
         /// inside the frame but outside every scroller) the BOARD owns the
         /// gesture.

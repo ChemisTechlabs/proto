@@ -97,7 +97,10 @@ primitive of the stated layer:
 - **layout / scroll / spacing** — `layout`, `scroll`, `gap`, `padding`,
   `margin`, `align`, `justify`, `columns`, `row_gap`, `col_gap`, `position`,
   `wrap` stay **box-only** (`container`, `overlay`, `button`, `checkbox`,
-  `radio`, `switch`, and `page` as the `container` alias).
+  `radio`, `switch`, and `page` as the `container` alias). The box block's
+  `wrap` is the flex-line bool; the `text` leaf carries its own `wrap` enum prop
+  — same JSON key, different meaning (see the `text` table below), like
+  `image.position` vs the box block's `position`.
 - **initial control state** — `disabled` on the 7 interactive primitives and
   `readonly` on `text_input` declare how the control starts; the interaction
   state layers (`disabled`, `invalid`) stay the styling channel
@@ -171,10 +174,11 @@ the rendered column count resolves from it as follows:
 
 ### `text` — leaf
 
-| prop      | required | type               | description                                              |
-| --------- | -------- | ------------------ | -------------------------------------------------------- |
-| `content` | yes      | string             | literal, or a `@...` ref via bindings                    |
-| `size`    | no       | TokenRef `$text.*` | typography scale; full typography via `style.typography` |
+| prop      | required            | type               | description                                              |
+| --------- | ------------------- | ------------------ | -------------------------------------------------------- |
+| `content` | yes                 | string             | literal, or a `@...` ref via bindings                    |
+| `size`    | no                  | TokenRef `$text.*` | typography scale; full typography via `style.typography` |
+| `wrap`    | no (default `wrap`) | `wrap \| nowrap`   | text wrapping mode; semantics below                      |
 
 ```json
 {
@@ -184,6 +188,19 @@ the rendered column count resolves from it as follows:
   "style": { "color": "$color.on-surface" }
 }
 ```
+
+**Wrapping (`wrap`).** `wrap` (the default) soft-wraps the text at the available
+width, so the leaf never exceeds its container — existing documents render
+unchanged. `nowrap` never soft-wraps: the text measures and reports its **full
+unwrapped width** as its laid-out width and paints one line per explicit
+newline, overflowing instead of wrapping. Because a scroller's scroll range is
+the union of its direct children's layout bounds, a `nowrap` text wider than the
+viewport gives an enclosing `scroll: "horizontal"` container a positive scroll
+range (the codeblock case in `examples/component_catalog_proto`). The text node
+itself applies no wrapping or clipping of its content; whether the overflow is
+visible at an ancestor's edge follows that ancestor's own `scroll`/clip
+behavior. An explicit `width` sizing prop on the text still wins over the nowrap
+default — the unwrapped content then overflows that width.
 
 ### `image` — leaf
 

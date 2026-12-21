@@ -226,11 +226,12 @@ conversions (documented below).
   Columns align across head and rows because the widths are shared; badge cells
   sit in fixed-width wrapper containers so the badge itself keeps hugging its
   label.
-- **Codeblock horizontal scroll** (open point): `pre { overflow-x: auto }`
-  cannot engage in the fixture — the code text wraps (the spec/engine have no
-  `nowrap`/`white-space` vocabulary), so the content never exceeds the viewport
-  width and the scroll range stays zero. Needs a no-wrap text mode in the IR
-  before the fixture can express it.
+- **Codeblock horizontal scroll**: `pre { overflow-x: auto }` maps to the `pre`
+  container's `scroll: "horizontal"` and the code text carries `wrap: "nowrap"`
+  (the `text.wrap` prop, docs/ir-primitives.md `text`), so the text measures and
+  reports its full unwrapped width instead of wrapping and the horizontal
+  scrollbar engages with a positive range (driver-proven:
+  `catalog_codeblock_scroller_has_positive_horizontal_range_production`).
 - **Remaining fidelity gaps** (later passes): `input[type=date]`/`[type=color]`
   (no `InputType` variants); table per-cell padding (the fixture pads rows, not
   cells — cell typography 13.5px is wired); the list-group active row label

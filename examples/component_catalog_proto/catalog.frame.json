@@ -3019,7 +3019,8 @@
                                   "type": "text",
                                   "props": {
                                     "text": {
-                                      "content": "fn render(catalog: &Catalog) -> String { catalog.components.iter().map(|c| format!(\"<{}>\", c.name)).collect::<Vec<_>>().join(\"\\n\") }"
+                                      "content": "fn render(catalog: &Catalog) -> String { catalog.components.iter().map(|c| format!(\"<{}>\", c.name)).collect::<Vec<_>>().join(\"\\n\") }",
+                                      "wrap": "nowrap"
                                     }
                                   },
                                   "class": ["mono"]

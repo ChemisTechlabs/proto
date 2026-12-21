@@ -118,7 +118,7 @@ use super::primitive_defaults::{self, PrimitiveLayoutDefaults};
 use crate::primitives::{
     Align, ButtonProps, CheckboxProps, ContainerProps, GridTrack, InputType, Justify, Layout,
     Measure, Number, OverlayProps, RadioProps, Scroll, SelectProps, Size, Sizing, SliderProps,
-    Spacing, StackPosition, SwitchProps, TextInputProps, Token,
+    Spacing, StackPosition, SwitchProps, TextInputProps, TextWrap, Token,
 };
 use crate::primitives::{PrimitiveProps, Props};
 use crate::{IrValue, Node, NodeType, Prop, SelectItem, SelectOptions, TokenError};
@@ -425,6 +425,10 @@ pub struct TextRender {
     /// Line height in scaled px.
     pub line_height: Option<f32>,
     pub font_family: Option<String>,
+    /// Wrapping mode (`text.wrap`): `wrap` soft-wraps at the available
+    /// width; `nowrap` measures and reports the full unwrapped width and
+    /// paints one line per explicit newline.
+    pub wrap: TextWrap,
 }
 
 /// Resolved box layout of a `page`/`container` node, metrics scaled px.
@@ -2010,6 +2014,7 @@ fn plan_button_label(
             font_weight,
             line_height,
             font_family: typo.font_family,
+            wrap: TextWrap::Wrap,
         }),
         layout: None,
         stack: None,
@@ -2047,6 +2052,11 @@ fn plan_text(
     let content = ctx
         .eval_prop(scope, &props.content, path, diags)
         .unwrap_or_else(|| "[unresolved]".to_string());
+
+    // Wrapping mode (`text.wrap`): absent (or an unresolved hole/ref)
+    // resolves to the documented default `wrap`, so existing documents
+    // plan unchanged.
+    let wrap = eval_opt_prop(ctx, &props.wrap, scope, path, diags).unwrap_or(TextWrap::Wrap);
 
     // Typography: the `size` prop (`$text.*`) and the `typography`
     // composite both carry a font size; the style composite wins when both
@@ -2128,6 +2138,7 @@ fn plan_text(
             font_weight: typo.font_weight,
             line_height,
             font_family: typo.font_family,
+            wrap,
         }),
         layout: None,
         stack,
@@ -2282,6 +2293,7 @@ fn plan_control_content(
             font_weight: typo.font_weight,
             line_height: control_paint.line_height.or(typo.line_height),
             font_family: typo.font_family,
+            wrap: TextWrap::Wrap,
         }),
         layout: None,
         stack: None,
@@ -2974,6 +2986,7 @@ fn plan_toggle_label(
             font_weight: typo.font_weight,
             line_height: control_paint.line_height.or(typo.line_height),
             font_family: typo.font_family,
+            wrap: TextWrap::Wrap,
         }),
         layout: None,
         stack: None,
@@ -3012,6 +3025,7 @@ fn plan_check_glyph(box_path: &str, id_prefix: &str, scale: f32, color: Rgba) ->
             font_weight: None,
             line_height: Some(scaled(primitive_defaults::CHECKBOX_GLYPH_FONT_SIZE, scale)),
             font_family: None,
+            wrap: TextWrap::Wrap,
         }),
         layout: None,
         stack: None,
@@ -5488,6 +5502,33 @@ mod tests {
     }
 
     #[test]
+    fn catalog_fixture_codeblock_plans_nowrap_text_in_a_horizontal_scroller() {
+        // Proof over the real fixture: the codeblock `pre` wrap plans
+        // `scroll: horizontal` and its code text plans `wrap: nowrap`, so
+        // the text measures and reports its full unwrapped width instead
+        // of wrapping and the horizontal scrollbar engages — the driver
+        // test `catalog_codeblock_scroller_has_positive_horizontal_range_production`
+        // proves the positive range on the real window.
+        let (workspace, themes) = example_project("component_catalog_proto");
+        let frame = frame_of(&workspace, "catalog.frame.json");
+        let ctx = EvalContext::new(&workspace, &themes, "catalog.frame.json", frame, None);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "catalog", &mut diags);
+
+        let pre_path = "root/main/content/sec-typography/d-code/d-code-body/pre";
+        let pre = find_render(&plan, pre_path).expect("codeblock wrap");
+        let layout = pre.layout.as_ref().expect("box layout");
+        assert_eq!(layout.scroll, Scroll::Horizontal, "codeblock scroll");
+
+        let code = find_render(&plan, &format!("{pre_path}/code")).expect("code text");
+        assert_eq!(
+            code.text.as_ref().expect("text render").wrap,
+            TextWrap::Nowrap,
+            "code text wrap"
+        );
+    }
+
+    #[test]
     fn fn_visibility_plans_an_identified_placeholder() {
         let (workspace, themes) = example_project("hello_tabs_proto");
         let mut frame = constructed_frame();
@@ -6164,6 +6205,55 @@ mod tests {
         };
         assert_eq!(render.text.as_ref().unwrap().content, "[unresolved]");
         assert!(!diags.is_empty());
+    }
+
+    #[test]
+    fn text_wrap_prop_plans_nowrap_and_defaults_to_wrap() {
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let frame = constructed_frame();
+        let ctx = constructed_ctx(&workspace, &themes, &frame);
+        let mut diags = RenderDiagnostics::new();
+        let scope = EvalScope::new();
+
+        // Absent prop -> the documented default `wrap` (existing documents
+        // plan unchanged).
+        let plain: Node = parse_node(
+            r#"{ "id": "t", "type": "text", "props": { "text": { "content": "hi" } } }"#,
+        );
+        let plan = plan_node_multi(
+            &ctx,
+            &plain,
+            &scope,
+            "root/t",
+            &ParentCtx::Viewport,
+            1.0,
+            "p",
+            &mut diags,
+        );
+        let NodePlan::Node(render) = &plan[0] else {
+            panic!();
+        };
+        assert_eq!(render.text.as_ref().unwrap().wrap, TextWrap::Wrap);
+
+        // `wrap: "nowrap"` plans through to the text render.
+        let nowrap: Node = parse_node(
+            r#"{ "id": "t", "type": "text", "props": { "text": { "content": "hi", "wrap": "nowrap" } } }"#,
+        );
+        let plan = plan_node_multi(
+            &ctx,
+            &nowrap,
+            &scope,
+            "root/t",
+            &ParentCtx::Viewport,
+            1.0,
+            "p",
+            &mut diags,
+        );
+        let NodePlan::Node(render) = &plan[0] else {
+            panic!();
+        };
+        assert_eq!(render.text.as_ref().unwrap().wrap, TextWrap::Nowrap);
+        assert!(diags.is_empty());
     }
 
     #[test]

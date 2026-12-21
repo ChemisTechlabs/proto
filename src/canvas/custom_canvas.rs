@@ -253,7 +253,7 @@ use super::frame_plan::{
 };
 use super::presentation::FALLBACK_TEXT_COLOR;
 use super::{CustomScrollMetrics, LoadedProject, OwnerHitState};
-use crate::primitives::{Align, Justify, Layout, Scroll};
+use crate::primitives::{Align, Justify, Layout, Scroll, TextWrap};
 use crate::{Board, Placement, Workspace};
 
 // Test-only observation counters for the full-path hook test:
@@ -639,6 +639,11 @@ pub struct ProtoText {
     /// production's label builder left when the plan carries no
     /// family/weight (before the legacy Div emitter was removed).
     pub font: Font,
+    /// Wrapping mode (`text.wrap`). `nowrap` measures and paints without
+    /// a wrap width: the leaf reports its full unwrapped width (an
+    /// enclosing horizontal scroller gets a positive scroll range) and
+    /// paints one line per explicit newline.
+    pub wrap: TextWrap,
 }
 
 /// Pure layout scaffolding: a wrapper with a scale-free logical style and
@@ -787,6 +792,7 @@ fn placeholder_to_proto(
         line_height_rem: Some(LABEL_LINE_HEIGHT_REM),
         color: colors.placeholder_text.opacity(inherited_opacity),
         font: Font::default(),
+        wrap: TextWrap::Wrap,
     };
     ProtoNode::Box(ProtoBox {
         path: element_id.to_string(),
@@ -1908,6 +1914,22 @@ fn text_to_proto(
     if let Some(v) = render.max_height {
         style.max_size.height = Length::from(px(v));
     }
+    // `nowrap` must keep its full unwrapped width as the LAID-OUT width,
+    // not just the measured one: the scroll range of an enclosing
+    // horizontal scroller is the union of its direct children's layout
+    // bounds (`prepaint_scroller`). A flex parent's default cross-axis
+    // stretch would clamp an auto-width leaf to the container width
+    // (taffy treats a stretched item's cross size as known and never
+    // consults the measure result), so opt out of stretch when the width
+    // is auto and no explicit fill already set `align_self`. An explicit
+    // width (fixed/fill) still wins — the text then overflows that width
+    // visibly, like CSS `white-space: nowrap`.
+    if text.wrap == TextWrap::Nowrap
+        && matches!(style.size.width, Length::Auto)
+        && style.align_self.is_none()
+    {
+        style.align_self = Some(AlignItems::FlexStart);
+    }
     Some(ProtoNode::Text(ProtoText {
         path: render.node_path.clone(),
         a11y_key,
@@ -1919,6 +1941,7 @@ fn text_to_proto(
         line_height_rem,
         color,
         font,
+        wrap: text.wrap,
     }))
 }
 
@@ -2136,6 +2159,8 @@ struct TextSpec {
     line_height: Pixels,
     color: Hsla,
     font: Font,
+    /// Wrapping mode; `nowrap` reshapes at prepaint without a wrap width.
+    wrap: TextWrap,
 }
 
 /// State carried from request_layout to prepaint.
@@ -2226,6 +2251,9 @@ struct TextKey {
     /// distinct from the canvas zoom, which remains excluded.
     scale_factor: f32,
     font: Font,
+    /// The wrapping mode changes the measured size for the same content
+    /// and width, so it is a key field.
+    wrap: TextWrap,
 }
 
 impl Element for CustomCanvas {
@@ -2485,11 +2513,13 @@ fn build_logical_tree(
                 line_height: line_height.as_f32(),
                 scale_factor: window.scale_factor(),
                 font: t.font.clone(),
+                wrap: t.wrap,
             };
             let measure_probe = probe.clone();
             let content = t.content.clone();
             let color = t.color;
             let font = t.font.clone();
+            let wrap = t.wrap;
             let layout_id = window.request_keyed_measured_layout(
                 t.style.clone(),
                 key,
@@ -2508,11 +2538,18 @@ fn build_logical_tree(
                     // width. Explicit newlines remain intact, and text
                     // that fails to shape is measured as empty rather
                     // than panicking (gpui elements/text.rs:648-681,
-                    // 755-773).
-                    let wrap_width = known.width.or(match available.width {
-                        AvailableSpace::Definite(width) => Some(width),
-                        _ => None,
-                    });
+                    // 755-773). `nowrap` (text.wrap) never passes a wrap
+                    // width: the leaf measures its full unwrapped width,
+                    // which the layout then reports to ancestor
+                    // scrollers.
+                    let wrap_width = if wrap == TextWrap::Nowrap {
+                        None
+                    } else {
+                        known.width.or(match available.width {
+                            AvailableSpace::Definite(width) => Some(width),
+                            _ => None,
+                        })
+                    };
                     let lines = window
                         .text_system()
                         .shape_text(content.clone(), font_size, &[run], wrap_width, None)
@@ -2538,6 +2575,7 @@ fn build_logical_tree(
                         line_height,
                         color: t.color,
                         font: t.font.clone(),
+                        wrap: t.wrap,
                     }),
                     scrollbar: None,
                     children: Vec::new(),
@@ -2866,11 +2904,20 @@ fn prepaint_tree(
             // width, so the residual is blank space, not overlapping
             // glyphs. Canvas-zoom-only changes leave both unchanged.
             // Unshapeable text yields no lines, never a panic.
+            // `nowrap` (text.wrap) reshapes WITHOUT a wrap width: the
+            // text paints one line per explicit newline even when an
+            // explicit width made the laid-out box narrower than the
+            // content — the glyphs overflow visibly instead of wrapping.
             let run = TextRun {
                 len: spec.content.len(),
                 font: spec.font.clone(),
                 color: spec.color,
                 ..Default::default()
+            };
+            let wrap_width = if spec.wrap == TextWrap::Nowrap {
+                None
+            } else {
+                Some(logical.size.width)
             };
             let lines = window
                 .text_system()
@@ -2878,7 +2925,7 @@ fn prepaint_tree(
                     spec.content.clone(),
                     spec.font_size,
                     &[run],
-                    Some(logical.size.width),
+                    wrap_width,
                     None,
                 )
                 .unwrap_or_default();
@@ -4455,6 +4502,7 @@ mod tests {
                 font_weight: None,
                 line_height: Some(30.0),
                 font_family: None,
+                wrap: TextWrap::Wrap,
             }),
             layout: None,
             stack: None,
@@ -4500,6 +4548,7 @@ mod tests {
                 font_weight: Some(600.0),
                 line_height: Some(18.9),
                 font_family: None,
+                wrap: TextWrap::Wrap,
             }),
             layout: None,
             stack: None,
@@ -4924,6 +4973,7 @@ mod tests {
                 font_weight,
                 line_height: None,
                 font_family: font_family.map(str::to_string),
+                wrap: TextWrap::Wrap,
             }),
             layout: None,
             stack: None,
@@ -4966,6 +5016,47 @@ mod tests {
             text.a11y_key
         };
         assert_ne!(key(first), key(second));
+    }
+
+    #[test]
+    fn nowrap_text_converts_with_wrap_mode_and_unstretched_auto_width() {
+        // `text.wrap` flows into the ProtoText, and a nowrap leaf with an
+        // auto (hug) width opts out of the flex cross-axis stretch
+        // (`align_self` FlexStart) so its LAID-OUT width can be the full
+        // unwrapped width — the union of children's layout bounds is what
+        // an enclosing horizontal scroller measures for its scroll range
+        // (`prepaint_scroller`). Wrap text and explicit widths keep their
+        // previous conversion unchanged.
+        let mut nowrap = text_plan("root/text", "code", Some(16.0), None, None, SizeSpec::Hug);
+        nowrap.text.as_mut().unwrap().wrap = TextWrap::Nowrap;
+        let Some(ProtoNode::Text(t)) =
+            plan_to_proto_in(&NodePlan::Node(nowrap), &col_parent(), 1.0)
+        else {
+            panic!("expected text")
+        };
+        assert_eq!(t.wrap, TextWrap::Nowrap);
+        assert_eq!(t.style.align_self, Some(AlignItems::FlexStart));
+
+        // Default wrap: no align_self override (the parent's stretch applies,
+        // as before this prop existed).
+        let wrap = text_plan("root/text", "code", Some(16.0), None, None, SizeSpec::Hug);
+        let Some(ProtoNode::Text(t)) = plan_to_proto_in(&NodePlan::Node(wrap), &col_parent(), 1.0)
+        else {
+            panic!("expected text")
+        };
+        assert_eq!(t.wrap, TextWrap::Wrap);
+        assert_eq!(t.style.align_self, None);
+
+        // An explicit fill width keeps its own align_self (stretch) even
+        // when nowrap — the declared sizing wins over the nowrap default.
+        let mut fill = text_plan("root/text", "code", Some(16.0), None, None, SizeSpec::Fill);
+        fill.text.as_mut().unwrap().wrap = TextWrap::Nowrap;
+        let Some(ProtoNode::Text(t)) = plan_to_proto_in(&NodePlan::Node(fill), &col_parent(), 1.0)
+        else {
+            panic!("expected text")
+        };
+        assert_eq!(t.wrap, TextWrap::Nowrap);
+        assert_eq!(t.style.align_self, Some(AlignItems::Stretch));
     }
 
     #[test]
@@ -5545,6 +5636,7 @@ mod tests {
                 font_weight: None,
                 line_height: None,
                 font_family: None,
+                wrap: TextWrap::Wrap,
             }),
             layout: None,
             stack: None,
@@ -8793,6 +8885,7 @@ mod tests {
                         line_height_rem: None,
                         color: Hsla::from(gpui_kit::rgb(0x000000)),
                         font: Font::default(),
+                        wrap: TextWrap::Wrap,
                     }),
                 ],
             })
@@ -9311,6 +9404,7 @@ mod tests {
                     line_height_rem: None,
                     color: Hsla::from(gpui_kit::rgb(0x111111)),
                     font: Font::default(),
+                    wrap: TextWrap::Wrap,
                 })
             };
             let mut root_style = base_style();
@@ -9508,6 +9602,7 @@ mod tests {
                     line_height_rem: None,
                     color: Hsla::from(gpui_kit::rgb(0x111111)),
                     font: Font::default(),
+                    wrap: TextWrap::Wrap,
                 })],
             })
         }
@@ -9726,6 +9821,7 @@ mod tests {
                     line_height_rem: None,
                     color: Hsla::from(gpui_kit::rgb(0x111111)),
                     font,
+                    wrap: TextWrap::Wrap,
                 })],
             })
         }
@@ -9749,6 +9845,7 @@ mod tests {
                 line_height_rem,
                 color: Hsla::from(gpui_kit::rgb(0x111111)),
                 font: Font::default(),
+                wrap: TextWrap::Wrap,
             })
         }
 
@@ -9925,6 +10022,119 @@ mod tests {
                     probe.measure_count.get() > measures_at_20,
                     "a rem change must invalidate keyed text measurement"
                 );
+            })
+            .unwrap();
+        }
+
+        #[gpui_kit::test]
+        async fn nowrap_text_lays_out_at_full_width_and_paints_one_line(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            use gpui_kit::test::TestWindowExt as _;
+            // text.wrap through the whole plan→proto→layout path: in a
+            // 120px column the nowrap leaf keeps its FULL unwrapped width
+            // as its laid-out width (the conversion opts it out of the
+            // cross-axis stretch) and paints a single visual line, where
+            // the same content with the default `wrap` stretches to the
+            // container and soft-wraps. This is the mechanism the
+            // codeblock horizontal scroll relies on.
+            const CONTENT: &str = "wrap wrap wrap wrap wrap wrap";
+            let nowrap = {
+                let mut render = text_plan(
+                    "root/nowrap",
+                    CONTENT,
+                    Some(16.0),
+                    None,
+                    None,
+                    SizeSpec::Hug,
+                );
+                render.text.as_mut().unwrap().wrap = TextWrap::Nowrap;
+                NodePlan::Node(render)
+            };
+            let wrap = NodePlan::Node(text_plan(
+                "root/wrap",
+                CONTENT,
+                Some(16.0),
+                None,
+                None,
+                SizeSpec::Hug,
+            ));
+            let root = NodePlan::Node(box_plan(
+                "root",
+                120.0,
+                300.0,
+                Layout::Column,
+                None,
+                vec![nowrap, wrap],
+            ));
+            let Some(tree) = plan_to_proto_in(&root, &col_parent(), 1.0) else {
+                panic!("expected supported root")
+            };
+            let probe = Rc::new(Probe::default());
+            let (handle, _view) = open_host_tree(cx, 1.0, probe.clone(), tree).await;
+            cx.update_window(handle, |_view, window, cx| {
+                window.render_frame(cx);
+
+                // Independent production-mechanism expectation: shaping
+                // without a wrap width yields one line at the full
+                // content width.
+                let run = TextRun {
+                    len: CONTENT.len(),
+                    font: Font::default(),
+                    ..Default::default()
+                };
+                let unwrapped = window
+                    .text_system()
+                    .shape_text(SharedString::from(CONTENT), px(16.0), &[run], None, None)
+                    .unwrap_or_default();
+                let full_width = unwrapped
+                    .iter()
+                    .map(|line| line.size(px(20.0)).width.as_f32())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    full_width > 120.0,
+                    "fixture must exceed the container width"
+                );
+
+                let logical = probe.logical_rects.borrow().clone();
+                let (_, nowrap_rect) = logical
+                    .iter()
+                    .find(|(p, _)| p == "root/nowrap")
+                    .expect("nowrap rect");
+                let (_, wrap_rect) = logical
+                    .iter()
+                    .find(|(p, _)| p == "root/wrap")
+                    .expect("wrap rect");
+                assert!(
+                    nowrap_rect.size.width.as_f32() > 120.0,
+                    "nowrap lays out at its full unwrapped width, overflowing the \
+                     120px container: {}",
+                    nowrap_rect.size.width.as_f32()
+                );
+                assert!(
+                    (nowrap_rect.size.width.as_f32() - full_width.ceil()).abs() < 1.0,
+                    "nowrap width matches the unwrapped shape width {full_width}: {}",
+                    nowrap_rect.size.width.as_f32()
+                );
+                assert!(
+                    wrap_rect.size.width.as_f32() <= 120.01,
+                    "wrap stays at the container width: {}",
+                    wrap_rect.size.width.as_f32()
+                );
+
+                let metrics = probe.text_metrics.borrow().clone();
+                let (_, _, _, nowrap_lines) = metrics
+                    .iter()
+                    .find(|(p, ..)| p == "root/nowrap")
+                    .expect("nowrap metrics")
+                    .clone();
+                let (_, _, _, wrap_lines) = metrics
+                    .iter()
+                    .find(|(p, ..)| p == "root/wrap")
+                    .expect("wrap metrics")
+                    .clone();
+                assert_eq!(nowrap_lines, 1, "nowrap paints a single visual line");
+                assert!(wrap_lines > 1, "wrap soft-wraps at the container width");
             })
             .unwrap();
         }

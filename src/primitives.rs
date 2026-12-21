@@ -358,6 +358,19 @@ pub enum ButtonVariant {
     Ghost,
 }
 
+/// Wrapping mode of a `text` node (`text.wrap`; docs/ir-primitives.md,
+/// `text`). `wrap` soft-wraps at the available width (the default);
+/// `nowrap` never soft-wraps — the text measures and reports its full
+/// unwrapped width (so an enclosing horizontal scroller gets a positive
+/// scroll range) and paints one line per explicit newline, overflowing
+/// instead of wrapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TextWrap {
+    Wrap,
+    Nowrap,
+}
+
 /// Local cropping rectangle of an imported `image`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -636,6 +649,10 @@ props_struct! {
         optional {
             /// Typography scale, e.g. `$text.lg`.
             size: Token,
+            /// Wrapping mode; default `wrap`. `nowrap` never soft-wraps:
+            /// the text measures and reports its full unwrapped width so an
+            /// enclosing horizontal scroller gets a positive scroll range.
+            wrap: TextWrap = TextWrap::Wrap => wrap_or_default,
             sizing,
         }
     }
@@ -1250,6 +1267,38 @@ mod tests {
     }
 
     #[test]
+    fn text_wrap_prop_parses_and_defaults() {
+        // Absent -> the documented default `wrap` (backward compatible).
+        let t: TextProps = json(r#"{"content": "hello"}"#);
+        assert_eq!(t.wrap_or_default(), Some(TextWrap::Wrap));
+        assert_eq!(t.wrap, None);
+
+        // Both closed-enum values parse.
+        let t: TextProps = json(r#"{"content": "hello", "wrap": "wrap"}"#);
+        assert_eq!(t.wrap_or_default(), Some(TextWrap::Wrap));
+        let t: TextProps = json(r#"{"content": "hello", "wrap": "nowrap"}"#);
+        assert_eq!(t.wrap_or_default(), Some(TextWrap::Nowrap));
+        assert_eq!(t.wrap, Some(Prop::Value(TextWrap::Nowrap)));
+
+        // Unknown values are parse errors (closed enum).
+        assert!(
+            serde_json::from_str::<Props>(r#"{"text": {"content": "x", "wrap": "diagonal"}}"#)
+                .is_err()
+        );
+        // The box block's bool shape is not valid on a text node either:
+        // same key, different (enum) meaning.
+        assert!(
+            serde_json::from_str::<Props>(r#"{"text": {"content": "x", "wrap": true}}"#).is_err()
+        );
+
+        // Hole or ref -> None (unresolved), like every defaulted prop.
+        let t: TextProps = json(r#"{"content": "x", "wrap": "@props.wrap"}"#);
+        assert_eq!(t.wrap_or_default(), None);
+        let t: TextProps = json(r#"{"content": "x", "wrap": "@g.wrap"}"#);
+        assert_eq!(t.wrap_or_default(), None);
+    }
+
+    #[test]
     fn shared_blocks_match_the_capability_layers() {
         let all = [
             NodeType::Page,
@@ -1279,14 +1328,18 @@ mod tests {
                     SIZING_PROPS.iter().all(|p| names.contains(p)),
                     "{kind:?}: leaf misses sizing props"
                 );
-                // ...and no box props. The one documented exception:
-                // `image.position` is the focal-point prop (`Point`), not the
-                // box block's stack `position` (`StackPosition`) — same JSON
-                // key, different meaning (docs/ir-primitives.md, `image`).
+                // ...and no box props. The documented exceptions, same JSON
+                // key with a different meaning than the box block's prop
+                // (docs/ir-primitives.md): `image.position` is the
+                // focal-point prop (`Point`), not the box block's stack
+                // `position` (`StackPosition`); `text.wrap` is the text
+                // wrapping mode (`TextWrap`), not the box block's
+                // flex-line `wrap` (bool).
                 for p in BOX_PROPS {
                     if names.contains(p) {
                         assert!(
-                            kind == NodeType::Image && *p == "position",
+                            (kind == NodeType::Image && *p == "position")
+                                || (kind == NodeType::Text && *p == "wrap"),
                             "leaf {kind:?} unexpectedly accepts box prop `{p}`"
                         );
                     }

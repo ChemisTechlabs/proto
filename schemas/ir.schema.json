@@ -2383,6 +2383,17 @@
         }
       ]
     },
+    "Prop_TextWrap": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TextWrap"
+        },
+        {
+          "type": "string",
+          "pattern": "^@"
+        }
+      ]
+    },
     "Prop_Token": {
       "anyOf": [
         {
@@ -3725,10 +3736,26 @@
               "type": "null"
             }
           ]
+        },
+        "wrap": {
+          "description": "Wrapping mode; default `wrap`. `nowrap` never soft-wraps:\nthe text measures and reports its full unwrapped width so an\nenclosing horizontal scroller gets a positive scroll range.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_TextWrap"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "additionalProperties": false,
       "required": ["content"]
+    },
+    "TextWrap": {
+      "description": "Wrapping mode of a `text` node (`text.wrap`; docs/ir-primitives.md,\n`text`). `wrap` soft-wraps at the available width (the default);\n`nowrap` never soft-wraps — the text measures and reports its full\nunwrapped width (so an enclosing horizontal scroller gets a positive\nscroll range) and paints one line per explicit newline, overflowing\ninstead of wrapping.",
+      "type": "string",
+      "enum": ["wrap", "nowrap"]
     },
     "Theme": {
       "description": "A typed theme document: one mode of one theme (`{\"Theme\": {...}}`).\n\nThe base mode document carries `extends: None`; an override mode document\nnames its base theme in `extends`. A [`ThemeRef`] `{ name, mode }`\nselects exactly one document — the one indexed by that pair; an unknown\nname or mode is an error, never a silent fallback — which then cascades\nper token over its `extends` base.",
