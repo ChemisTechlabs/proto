@@ -3,13 +3,25 @@
   "Theme": {
     "name": "brand",
     "mode": "light",
-    "description": "Brand light mode for the component catalog. Palette derived from the CSS custom properties of examples/component_catalog_html/styles.css; dimensions and typography from its rules. Defines every token ref used by catalog.frame.json.",
+    "description": "Brand light mode for the component catalog. Palette derived from the CSS custom properties of examples/component_catalog_html/styles.css; dimensions and typography from its rules. Defines every token ref used by catalog.frame.json. Naming: the original scale tokens keep their names and values; tokens added for exact CSS fidelity are named by their exact value — $space/$text by px (decimal point written as a hyphen: $text.12-75px = 12.75px) and $type composites as <size>px-w<weight>-lh<unitless line-height> (e.g. $type.15-75px-w650-lh1-55 = 15.75px/650 with the 1.55 line-height as its px equivalent, since the IR does no unit algebra). Some added tokens are staged for the frame's node-tree re-points and are not referenced yet.",
     "groups": {
       "color": {
         "$type": "color",
         "tokens": {
           "accent": {
-            "$value": "#7c5cd6"
+            "$value": "#7a5af8"
+          },
+          "alert-danger-text": {
+            "$value": "#8f2f2f"
+          },
+          "alert-info-text": {
+            "$value": "#1d5f80"
+          },
+          "alert-success-text": {
+            "$value": "#1c6b3d"
+          },
+          "alert-warning-text": {
+            "$value": "#7a5a0c"
           },
           "bg": {
             "$value": "#f4f6f9"
@@ -22,6 +34,9 @@
           },
           "danger": {
             "$value": "#d64545"
+          },
+          "danger-hover": {
+            "$value": "#b93838"
           },
           "danger-soft": {
             "$value": "#fdeaea"
@@ -56,14 +71,23 @@
           "primary": {
             "$value": "#2f6fed"
           },
+          "primary-hover": {
+            "$value": "#2559c9"
+          },
           "primary-soft": {
             "$value": "#e3ecfd"
           },
           "sidebar-bg": {
             "$value": "#1f2833"
           },
+          "sidebar-border": {
+            "$value": "#333f4d"
+          },
           "sidebar-brand": {
             "$value": "#ffffff"
+          },
+          "sidebar-hover-bg": {
+            "$value": "#2c3947"
           },
           "sidebar-section": {
             "$value": "#7d8b9b"
@@ -86,6 +110,12 @@
           "text": {
             "$value": "#1d2733"
           },
+          "tooltip-bg": {
+            "$value": "#1f2833"
+          },
+          "tooltip-text": {
+            "$value": "#ffffff"
+          },
           "warning": {
             "$value": "#b97e0f"
           },
@@ -99,7 +129,7 @@
         "tokens": {
           "accent": {
             "$value": {
-              "color": "#7c5cd6",
+              "color": "#2f6fed",
               "width": "4px",
               "style": "solid"
             }
@@ -150,6 +180,13 @@
             "$value": {
               "color": "#d8dee6",
               "width": "1px",
+              "style": "solid"
+            }
+          },
+          "subtle-2px": {
+            "$value": {
+              "color": "#d8dee6",
+              "width": "2px",
               "style": "solid"
             }
           },
@@ -207,20 +244,6 @@
           }
         }
       },
-      "shadow": {
-        "$type": "shadow",
-        "tokens": {
-          "modal": {
-            "$value": {
-              "offsetX": "0px",
-              "offsetY": "8px",
-              "blur": "24px",
-              "spread": "0px",
-              "color": "#00000033"
-            }
-          }
-        }
-      },
       "space": {
         "$type": "dimension",
         "tokens": {
@@ -238,6 +261,48 @@
           },
           "6": {
             "$value": "24px"
+          },
+          "2px": {
+            "$value": "2px"
+          },
+          "5px": {
+            "$value": "5px"
+          },
+          "6px": {
+            "$value": "6px"
+          },
+          "9px": {
+            "$value": "9px"
+          },
+          "10px": {
+            "$value": "10px"
+          },
+          "11px": {
+            "$value": "11px"
+          },
+          "14px": {
+            "$value": "14px"
+          },
+          "18px": {
+            "$value": "18px"
+          },
+          "20px": {
+            "$value": "20px"
+          },
+          "22px": {
+            "$value": "22px"
+          },
+          "28px": {
+            "$value": "28px"
+          },
+          "32px": {
+            "$value": "32px"
+          },
+          "44px": {
+            "$value": "44px"
+          },
+          "48px": {
+            "$value": "48px"
           }
         }
       },
@@ -261,12 +326,301 @@
           },
           "xl": {
             "$value": "17px"
+          },
+          "10-5px": {
+            "$value": "10.5px"
+          },
+          "10-8px": {
+            "$value": "10.8px"
+          },
+          "11-25px": {
+            "$value": "11.25px"
+          },
+          "11-7px": {
+            "$value": "11.7px"
+          },
+          "12px": {
+            "$value": "12px"
+          },
+          "12-3px": {
+            "$value": "12.3px"
+          },
+          "12-75px": {
+            "$value": "12.75px"
+          },
+          "12-9px": {
+            "$value": "12.9px"
+          },
+          "13-2px": {
+            "$value": "13.2px"
+          },
+          "13-5px": {
+            "$value": "13.5px"
+          },
+          "13-8px": {
+            "$value": "13.8px"
+          },
+          "14-25px": {
+            "$value": "14.25px"
+          },
+          "15-75px": {
+            "$value": "15.75px"
+          },
+          "16-5px": {
+            "$value": "16.5px"
+          },
+          "18px": {
+            "$value": "18px"
+          },
+          "18-75px": {
+            "$value": "18.75px"
+          },
+          "23-25px": {
+            "$value": "23.25px"
+          },
+          "25-5px": {
+            "$value": "25.5px"
+          },
+          "30px": {
+            "$value": "30px"
           }
         }
       },
       "type": {
         "$type": "typography",
         "tokens": {
+          "10-8px-w400-lh1-55": {
+            "$value": {
+              "fontFamily": "Segoe UI",
+              "fontSize": "10.8px",
+              "fontWeight": 400,
+              "lineHeight": "16.74px"
+            }
+          },
+          "11-7px-w650-lh1-55": {
+            "$value": {
+              "fontFamily": "Segoe UI",
+              "fontSize": "11.7px",
+              "fontWeight": 650,
+              "lineHeight": "18.135px"
+            }
+          },
+          "11-7px-w700-lh1-55": {
+            "$value": {
+              "fontFamily": "Segoe UI",
+              "fontSize": "11.7px",
+              "fontWeight": 700,
+              "lineHeight": "18.135px"
+            }
+          },
+          "12-3px-w600-lh1-55": {
+            "$value": {
+              "fontFamily": "Segoe UI",
+              "fontSize": "12.3px",
+              "fontWeight": 600,
+              "lineHeight": "19.065px"
+            }
+          },
+          "12-75px-w400-lh1-55": {
+            "$value": {
+              "fontFamily": "Segoe UI",
+              "fontSize": "12.75px",
+              "fontWeight": 400,
+              "lineHeight": "19.7625px"
+            }
+          },
+          "12-75px-w600-lh1-55": {
+            "$value": {
+              "fontFamily": "Segoe UI",
+              "fontSize": "12.75px",
+              "fontWeight": 600,
+              "lineHeight": "19.7625px"
+            }
+          },
+          "12-75px-w650-lh1-25": {
+            "$value": {
+              "fontFamily": "Segoe UI",
+              "fontSize": "12.75px",
+              "fontWeight": 650,
+              "lineHeight": "15.9375px"
+            }
+          },
+          "12-75px-w700-lh1-55": {
+            "$value": {
+              "fontFamily": "Segoe UI",
+              "fontSize": "12.75px",
+              "fontWeight": 700,
+              "lineHeight": "19.7625px"
+            }
+          },
+          "12px-w400-lh1-55": {
+            "$value": {
+              "fontFamily": "Segoe UI",
+              "fontSize": "12px",
+              "fontWeight": 400,
+              "lineHeight": "18.6px"
+            }
+          },
+          "13-2px-w400-lh1-55": {
+            "$value": {
+              "fontFamily": "Segoe UI",
+              "fontSize": "13.2px",
+              "fontWeight": 400,
+              "lineHeight": "20.46px"
+            }
+          },
+          "13-2px-w600-lh1-55": {
+            "$value": {
+              "fontFamily": "Segoe UI",
+              "fontSize": "13.2px",
+              "fontWeight": 600,
+              "lineHeight": "20.46px"
+            }
+          },
+          "13-2px-w650-lh1-55": {
+            "$value": {
+              "fontFamily": "Segoe UI",
+              "fontSize": "13.2px",
+              "fontWeight": 650,
+              "lineHeight": "20.46px"
+            }
+          },
+          "13-5px-w400-lh1-55": {
+            "$value": {
+              "fontFamily": "Segoe UI",
+              "fontSize": "13.5px",
+              "fontWeight": 400,
+              "lineHeight": "20.925px"
+            }
+          },
+          "13-5px-w600-lh1-55": {
+            "$value": {
+              "fontFamily": "Segoe UI",
+              "fontSize": "13.5px",
+              "fontWeight": 600,
+              "lineHeight": "20.925px"
+            }
+          },
+          "13-8px-w400-lh1-55": {
+            "$value": {
+              "fontFamily": "Segoe UI",
+              "fontSize": "13.8px",
+              "fontWeight": 400,
+              "lineHeight": "21.39px"
+            }
+          },
+          "14-25px-w650-lh1-25": {
+            "$value": {
+              "fontFamily": "Segoe UI",
+              "fontSize": "14.25px",
+              "fontWeight": 650,
+              "lineHeight": "17.8125px"
+            }
+          },
+          "15-75px-w650-lh1-25": {
+            "$value": {
+              "fontFamily": "Segoe UI",
+              "fontSize": "15.75px",
+              "fontWeight": 650,
+              "lineHeight": "19.6875px"
+            }
+          },
+          "15-75px-w650-lh1-55": {
+            "$value": {
+              "fontFamily": "Segoe UI",
+              "fontSize": "15.75px",
+              "fontWeight": 650,
+              "lineHeight": "24.4125px"
+            }
+          },
+          "15-75px-w700-lh1-55": {
+            "$value": {
+              "fontFamily": "Segoe UI",
+              "fontSize": "15.75px",
+              "fontWeight": 700,
+              "lineHeight": "24.4125px"
+            }
+          },
+          "15px-w600-lh1-4": {
+            "$value": {
+              "fontFamily": "Segoe UI",
+              "fontSize": "15px",
+              "fontWeight": 600,
+              "lineHeight": "21px"
+            }
+          },
+          "15px-w600-lh1-55": {
+            "$value": {
+              "fontFamily": "Segoe UI",
+              "fontSize": "15px",
+              "fontWeight": 600,
+              "lineHeight": "23.25px"
+            }
+          },
+          "15px-w650-lh1-55": {
+            "$value": {
+              "fontFamily": "Segoe UI",
+              "fontSize": "15px",
+              "fontWeight": 650,
+              "lineHeight": "23.25px"
+            }
+          },
+          "15px-w700-lh1-55": {
+            "$value": {
+              "fontFamily": "Segoe UI",
+              "fontSize": "15px",
+              "fontWeight": 700,
+              "lineHeight": "23.25px"
+            }
+          },
+          "16-5px-w400-lh1-55": {
+            "$value": {
+              "fontFamily": "Segoe UI",
+              "fontSize": "16.5px",
+              "fontWeight": 400,
+              "lineHeight": "25.575px"
+            }
+          },
+          "18-75px-w650-lh1-25": {
+            "$value": {
+              "fontFamily": "Segoe UI",
+              "fontSize": "18.75px",
+              "fontWeight": 650,
+              "lineHeight": "23.4375px"
+            }
+          },
+          "18px-w700-lh1-55": {
+            "$value": {
+              "fontFamily": "Segoe UI",
+              "fontSize": "18px",
+              "fontWeight": 700,
+              "lineHeight": "27.9px"
+            }
+          },
+          "23-25px-w650-lh1-25": {
+            "$value": {
+              "fontFamily": "Segoe UI",
+              "fontSize": "23.25px",
+              "fontWeight": 650,
+              "lineHeight": "29.0625px"
+            }
+          },
+          "25-5px-w700-lh1-55": {
+            "$value": {
+              "fontFamily": "Segoe UI",
+              "fontSize": "25.5px",
+              "fontWeight": 700,
+              "lineHeight": "39.525px"
+            }
+          },
+          "30px-w650-lh1-25": {
+            "$value": {
+              "fontFamily": "Segoe UI",
+              "fontSize": "30px",
+              "fontWeight": 650,
+              "lineHeight": "37.5px"
+            }
+          },
           "body-lg": {
             "$value": {
               "fontFamily": "Segoe UI",

@@ -17,7 +17,8 @@
           {
             "bg": "$color.info-soft",
             "body": "New version 0.4.2 of the catalog is available for review.",
-            "fg": "$color.info",
+            "border": "$color.info",
+            "fg": "$color.alert-info-text",
             "icon": "i",
             "title": "Heads up",
             "tone": "info"
@@ -25,7 +26,8 @@
           {
             "bg": "$color.success-soft",
             "body": "Profile updated successfully.",
-            "fg": "$color.success",
+            "border": "$color.success",
+            "fg": "$color.alert-success-text",
             "icon": "✓",
             "title": "Success",
             "tone": "success"
@@ -33,7 +35,8 @@
           {
             "bg": "$color.warning-soft",
             "body": "Your trial ends in 3 days. Add a payment method to keep access.",
-            "fg": "$color.warning",
+            "border": "$color.warning",
+            "fg": "$color.alert-warning-text",
             "icon": "!",
             "title": "Warning",
             "tone": "warning"
@@ -41,7 +44,8 @@
           {
             "bg": "$color.danger-soft",
             "body": "Could not save changes. The server returned a 500 error.",
-            "fg": "$color.danger",
+            "border": "$color.danger",
+            "fg": "$color.alert-danger-text",
             "icon": "✕",
             "title": "Error",
             "tone": "danger"
@@ -50,7 +54,7 @@
         "avatars": [
           {
             "initials": "AB",
-            "tone": "$color.primary"
+            "tone": "$color.success"
           },
           {
             "initials": "CD",
@@ -160,7 +164,7 @@
             "active": true,
             "badge": "Current",
             "bg": "$color.primary-soft",
-            "fg": "$color.primary",
+            "fg": "$color.primary-hover",
             "label": "Overview"
           },
           {
@@ -438,13 +442,15 @@
           {
             "bg": "$color.surface",
             "current": false,
-            "enabled": false,
+            "disabled": true,
+            "enabled": true,
             "fg": "$color.text",
             "label": "← Prev"
           },
           {
             "bg": "$color.primary",
             "current": true,
+            "disabled": false,
             "enabled": true,
             "fg": "$color.on-accent",
             "label": "1"
@@ -452,6 +458,7 @@
           {
             "bg": "$color.surface",
             "current": false,
+            "disabled": false,
             "enabled": true,
             "fg": "$color.text",
             "label": "2"
@@ -459,6 +466,7 @@
           {
             "bg": "$color.surface",
             "current": false,
+            "disabled": false,
             "enabled": true,
             "fg": "$color.text",
             "label": "3"
@@ -466,13 +474,15 @@
           {
             "bg": "$color.surface",
             "current": false,
-            "enabled": false,
+            "disabled": false,
+            "enabled": true,
             "fg": "$color.text",
             "label": "…"
           },
           {
             "bg": "$color.surface",
             "current": false,
+            "disabled": false,
             "enabled": true,
             "fg": "$color.text",
             "label": "12"
@@ -480,6 +490,7 @@
           {
             "bg": "$color.surface",
             "current": false,
+            "disabled": false,
             "enabled": true,
             "fg": "$color.text",
             "label": "Next →"
@@ -702,12 +713,12 @@
       },
       "alert-icon": {
         "style": {
-          "typography": "$type.heading-4"
+          "typography": "$type.15px-w700-lh1-55"
         }
       },
       "alert-title": {
         "style": {
-          "typography": "$type.label"
+          "typography": "$type.15px-w650-lh1-55"
         }
       },
       "app": {
@@ -739,7 +750,6 @@
       },
       "badge-dot": {
         "style": {
-          "background": "$color.text",
           "radius": "$radius.full"
         }
       },
@@ -754,7 +764,7 @@
         "style": {
           "background": "$color.primary-soft",
           "border": "$border.primary",
-          "color": "$color.primary"
+          "color": "$color.primary-hover"
         }
       },
       "badge-success": {
@@ -775,7 +785,7 @@
         "style": {
           "background": "$color.primary-soft",
           "border": "$border.primary",
-          "color": "$color.primary",
+          "color": "$color.primary-hover",
           "radius": "$radius.sm"
         }
       },
@@ -816,7 +826,7 @@
       "brand": {
         "style": {
           "color": "$color.sidebar-brand",
-          "typography": "$type.heading-4"
+          "typography": "$type.15-75px-w700-lh1-55"
         }
       },
       "btn-danger": {
@@ -828,7 +838,7 @@
       },
       "btn-lg": {
         "style": {
-          "typography": "$type.body-lg"
+          "typography": "$type.15px-w600-lh1-4"
         }
       },
       "btn-row": {
@@ -890,7 +900,7 @@
       "crumbs": {
         "style": {
           "color": "$color.primary",
-          "typography": "$type.body-sm"
+          "typography": "$type.13-2px-w400-lh1-55"
         }
       },
       "demo": {
@@ -907,7 +917,7 @@
         "style": {
           "background": "$color.surface-alt",
           "color": "$color.muted",
-          "typography": "$type.caption"
+          "typography": "$type.11-7px-w650-lh1-55"
         }
       },
       "error-text": {
@@ -922,7 +932,7 @@
       "field-label": {
         "style": {
           "color": "$color.on-surface",
-          "typography": "$type.label"
+          "typography": "$type.13-2px-w600-lh1-55"
         }
       },
       "fieldset": {
@@ -941,7 +951,7 @@
       "help": {
         "style": {
           "color": "$color.muted",
-          "typography": "$type.caption"
+          "typography": "$type.12px-w400-lh1-55"
         }
       },
       "lay": {
@@ -953,7 +963,7 @@
       "lead": {
         "style": {
           "color": "$color.muted",
-          "typography": "$type.lead"
+          "typography": "$type.16-5px-w400-lh1-55"
         }
       },
       "list-group": {
@@ -970,8 +980,7 @@
         "style": {
           "background": "$color.surface",
           "border": "$border.strong",
-          "radius": "$radius.lg",
-          "shadow": "$shadow.modal"
+          "radius": "$radius.md"
         }
       },
       "mono": {
@@ -993,7 +1002,7 @@
       "nav-section": {
         "style": {
           "color": "$color.sidebar-section",
-          "typography": "$type.caption"
+          "typography": "$type.10-8px-w400-lh1-55"
         }
       },
       "progress": {
@@ -1028,8 +1037,8 @@
       },
       "section-title": {
         "style": {
-          "border": "$border.strong",
-          "typography": "$type.heading-2"
+          "border": "$border.subtle-2px",
+          "typography": "$type.23-25px-w650-lh1-25"
         }
       },
       "sidebar": {
@@ -1040,18 +1049,18 @@
       },
       "small": {
         "style": {
-          "typography": "$type.caption"
+          "typography": "$type.12-75px-w400-lh1-55"
         }
       },
       "stat-label": {
         "style": {
           "color": "$color.muted",
-          "typography": "$type.caption"
+          "typography": "$type.12px-w400-lh1-55"
         }
       },
       "stat-value": {
         "style": {
-          "typography": "$type.display"
+          "typography": "$type.25-5px-w700-lh1-55"
         }
       },
       "tab-panel": {
@@ -1061,7 +1070,7 @@
         "style": {
           "background": "$color.surface-alt",
           "color": "$color.muted",
-          "typography": "$type.caption"
+          "typography": "$type.11-7px-w700-lh1-55"
         }
       },
       "table-row": {
@@ -1089,7 +1098,7 @@
       },
       "topbar-title": {
         "style": {
-          "typography": "$type.heading-4"
+          "typography": "$type.15-75px-w650-lh1-55"
         }
       }
     },
