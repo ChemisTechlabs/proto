@@ -892,12 +892,12 @@
       "card-footer": {
         "style": {
           "background": "$color.surface-alt",
-          "border": "$border.subtle"
+          "border": "$border.subtle-top"
         }
       },
       "card-header": {
         "style": {
-          "border": "$border.subtle"
+          "border": "$border.subtle-bottom"
         }
       },
       "card-media": {
@@ -966,7 +966,7 @@
       "footer": {
         "style": {
           "background": "$color.surface",
-          "border": "$border.subtle",
+          "border": "$border.subtle-top",
           "color": "$color.muted"
         }
       },
@@ -1018,6 +1018,7 @@
       "nav-link": {
         "style": {
           "color": "$color.sidebar-text",
+          "justify": "start",
           "radius": "$radius.sm"
         }
       },
@@ -1097,7 +1098,7 @@
       },
       "table-row": {
         "style": {
-          "border": "$border.subtle"
+          "border": "$border.subtle-bottom"
         }
       },
       "table-wrap": {
@@ -1109,13 +1110,13 @@
       },
       "tooltip": {
         "style": {
-          "border": "$border.dotted"
+          "border": "$border.dotted-bottom"
         }
       },
       "topbar": {
         "style": {
           "background": "$color.surface",
-          "border": "$border.subtle"
+          "border": "$border.subtle-bottom"
         }
       },
       "topbar-title": {
@@ -1310,7 +1311,7 @@
           "props": {
             "container": {
               "layout": "column",
-              "margin": "$space.18px",
+              "margin": ["$space.0px", "$space.0px", "$space.18px", "$space.0px"],
               "width": {
                 "mode": "fill"
               }
@@ -1359,7 +1360,7 @@
           "props": {
             "container": {
               "layout": "column",
-              "margin": "$space.4"
+              "margin": ["$space.0px", "$space.0px", "$space.4", "$space.0px"]
             }
           },
           "class": ["field"],
@@ -1399,7 +1400,7 @@
           "props": {
             "container": {
               "layout": "column",
-              "margin": "$space.44px"
+              "margin": ["$space.0px", "$space.0px", "$space.44px", "$space.0px"]
             }
           },
           "children": [
@@ -1456,14 +1457,13 @@
         }
       },
       "table": {
-        "props_schema": {
-          "columns": "list<{ label: string }>"
-        },
+        "props_schema": {},
         "root": {
           "id": "self",
           "type": "container",
           "props": {
             "container": {
+              "align": "start",
               "layout": "column",
               "scroll": "horizontal",
               "width": {
@@ -1471,41 +1471,7 @@
               }
             }
           },
-          "class": ["table-wrap"],
-          "children": [
-            {
-              "id": "head",
-              "type": "container",
-              "props": {
-                "container": {
-                  "gap": "$space.4",
-                  "layout": "row",
-                  "padding": ["$space.10px", "$space.14px"]
-                }
-              },
-              "class": ["table-head"],
-              "children": [
-                {
-                  "id": "col",
-                  "type": "text",
-                  "props": {
-                    "text": {
-                      "content": "@c.label"
-                    }
-                  },
-                  "style": {
-                    "color": "$color.muted",
-                    "typography": "$type.11-7px-w700-lh1-55"
-                  },
-                  "repeat": {
-                    "over": "@props.columns",
-                    "as": "c",
-                    "key": "label"
-                  }
-                }
-              ]
-            }
-          ]
+          "class": ["table-wrap"]
         }
       }
     },
@@ -1587,7 +1553,7 @@
                   "type": "container",
                   "props": {
                     "container": {
-                      "gap": "$space.1",
+                      "gap": "$space.0px",
                       "layout": "column"
                     }
                   },
@@ -1649,6 +1615,9 @@
           "props": {
             "container": {
               "align": "stretch",
+              "height": {
+                "mode": "fill"
+              },
               "layout": "column",
               "width": {
                 "mode": "fill"
@@ -1701,6 +1670,9 @@
               "type": "container",
               "props": {
                 "container": {
+                  "height": {
+                    "mode": "fill"
+                  },
                   "layout": "column",
                   "padding": ["$space.28px", "$space.32px", "$space.48px"],
                   "scroll": "vertical",
@@ -3358,7 +3330,7 @@
                               "props": {
                                 "button": {
                                   "label": "Full width",
-                                  "margin": "$space.4",
+                                  "margin": ["$space.4", "$space.0px", "$space.0px", "$space.0px"],
                                   "variant": "primary",
                                   "width": {
                                     "mode": "fill"
@@ -4312,7 +4284,7 @@
                                 "container": {
                                   "gap": "$space.1",
                                   "layout": "column",
-                                  "margin": "$space.3"
+                                  "margin": ["$space.0px", "$space.0px", "$space.4", "$space.0px"]
                                 }
                               },
                               "children": [
@@ -4363,7 +4335,7 @@
                                 "container": {
                                   "gap": "$space.1",
                                   "layout": "column",
-                                  "margin": "$space.3"
+                                  "margin": ["$space.0px", "$space.0px", "$space.4", "$space.0px"]
                                 }
                               },
                               "children": [
@@ -5203,26 +5175,106 @@
                             {
                               "id": "t",
                               "type": "table",
-                              "props": {
-                                "columns": [
-                                  {
-                                    "label": "Name"
-                                  },
-                                  {
-                                    "label": "Role"
-                                  },
-                                  {
-                                    "label": "Email"
-                                  },
-                                  {
-                                    "label": "Status"
-                                  },
-                                  {
-                                    "label": "Projects"
-                                  }
-                                ]
-                              },
                               "children": [
+                                {
+                                  "id": "d-members-head",
+                                  "type": "container",
+                                  "props": {
+                                    "container": {
+                                      "gap": "$space.4",
+                                      "layout": "row",
+                                      "padding": ["$space.10px", "$space.14px"]
+                                    }
+                                  },
+                                  "class": ["table-head"],
+                                  "children": [
+                                    {
+                                      "id": "d-members-h1",
+                                      "type": "text",
+                                      "props": {
+                                        "text": {
+                                          "content": "Name",
+                                          "width": {
+                                            "mode": "fixed",
+                                            "value": 200
+                                          }
+                                        }
+                                      },
+                                      "style": {
+                                        "color": "$color.muted",
+                                        "typography": "$type.11-7px-w700-lh1-55"
+                                      }
+                                    },
+                                    {
+                                      "id": "d-members-h2",
+                                      "type": "text",
+                                      "props": {
+                                        "text": {
+                                          "content": "Role",
+                                          "width": {
+                                            "mode": "fixed",
+                                            "value": 220
+                                          }
+                                        }
+                                      },
+                                      "style": {
+                                        "color": "$color.muted",
+                                        "typography": "$type.11-7px-w700-lh1-55"
+                                      }
+                                    },
+                                    {
+                                      "id": "d-members-h3",
+                                      "type": "text",
+                                      "props": {
+                                        "text": {
+                                          "content": "Email",
+                                          "width": {
+                                            "mode": "fixed",
+                                            "value": 300
+                                          }
+                                        }
+                                      },
+                                      "style": {
+                                        "color": "$color.muted",
+                                        "typography": "$type.11-7px-w700-lh1-55"
+                                      }
+                                    },
+                                    {
+                                      "id": "d-members-h4",
+                                      "type": "text",
+                                      "props": {
+                                        "text": {
+                                          "content": "Status",
+                                          "width": {
+                                            "mode": "fixed",
+                                            "value": 160
+                                          }
+                                        }
+                                      },
+                                      "style": {
+                                        "color": "$color.muted",
+                                        "typography": "$type.11-7px-w700-lh1-55"
+                                      }
+                                    },
+                                    {
+                                      "id": "d-members-h5",
+                                      "type": "text",
+                                      "props": {
+                                        "text": {
+                                          "content": "Projects",
+                                          "width": {
+                                            "mode": "fixed",
+                                            "value": 120
+                                          }
+                                        }
+                                      },
+                                      "style": {
+                                        "color": "$color.muted",
+                                        "typography": "$type.11-7px-w700-lh1-55"
+                                      }
+                                    }
+                                  ]
+                                },
                                 {
                                   "id": "d-members-row",
                                   "type": "container",
@@ -5245,7 +5297,11 @@
                                       "type": "text",
                                       "props": {
                                         "text": {
-                                          "content": "@m.name"
+                                          "content": "@m.name",
+                                          "width": {
+                                            "mode": "fixed",
+                                            "value": 200
+                                          }
                                         }
                                       },
                                       "style": {
@@ -5257,7 +5313,11 @@
                                       "type": "text",
                                       "props": {
                                         "text": {
-                                          "content": "@m.role"
+                                          "content": "@m.role",
+                                          "width": {
+                                            "mode": "fixed",
+                                            "value": 220
+                                          }
                                         }
                                       },
                                       "style": {
@@ -5269,30 +5329,54 @@
                                       "type": "text",
                                       "props": {
                                         "text": {
-                                          "content": "@m.email"
+                                          "content": "@m.email",
+                                          "width": {
+                                            "mode": "fixed",
+                                            "value": 300
+                                          }
                                         }
                                       },
                                       "class": ["mono"]
                                     },
                                     {
-                                      "id": "c4",
-                                      "type": "badge",
+                                      "id": "c4-box",
+                                      "type": "container",
                                       "props": {
-                                        "dot": true,
-                                        "fg": "@m.fg",
-                                        "label": "@m.status"
+                                        "container": {
+                                          "align": "start",
+                                          "justify": "center",
+                                          "width": {
+                                            "mode": "fixed",
+                                            "value": 160
+                                          }
+                                        }
                                       },
-                                      "bindings": {
-                                        "style.background": "@m.bg",
-                                        "style.border-color": "@m.fg"
-                                      }
+                                      "children": [
+                                        {
+                                          "id": "c4",
+                                          "type": "badge",
+                                          "props": {
+                                            "dot": true,
+                                            "fg": "@m.fg",
+                                            "label": "@m.status"
+                                          },
+                                          "bindings": {
+                                            "style.background": "@m.bg",
+                                            "style.border-color": "@m.fg"
+                                          }
+                                        }
+                                      ]
                                     },
                                     {
                                       "id": "c5",
                                       "type": "text",
                                       "props": {
                                         "text": {
-                                          "content": "@m.projects"
+                                          "content": "@m.projects",
+                                          "width": {
+                                            "mode": "fixed",
+                                            "value": 120
+                                          }
                                         }
                                       },
                                       "style": {
@@ -5328,26 +5412,106 @@
                             {
                               "id": "d-orders-t",
                               "type": "table",
-                              "props": {
-                                "columns": [
-                                  {
-                                    "label": "Order"
-                                  },
-                                  {
-                                    "label": "Customer"
-                                  },
-                                  {
-                                    "label": "Date"
-                                  },
-                                  {
-                                    "label": "Total"
-                                  },
-                                  {
-                                    "label": "Status"
-                                  }
-                                ]
-                              },
                               "children": [
+                                {
+                                  "id": "d-orders-head",
+                                  "type": "container",
+                                  "props": {
+                                    "container": {
+                                      "gap": "$space.4",
+                                      "layout": "row",
+                                      "padding": ["$space.10px", "$space.14px"]
+                                    }
+                                  },
+                                  "class": ["table-head"],
+                                  "children": [
+                                    {
+                                      "id": "d-orders-h1",
+                                      "type": "text",
+                                      "props": {
+                                        "text": {
+                                          "content": "Order",
+                                          "width": {
+                                            "mode": "fixed",
+                                            "value": 180
+                                          }
+                                        }
+                                      },
+                                      "style": {
+                                        "color": "$color.muted",
+                                        "typography": "$type.11-7px-w700-lh1-55"
+                                      }
+                                    },
+                                    {
+                                      "id": "d-orders-h2",
+                                      "type": "text",
+                                      "props": {
+                                        "text": {
+                                          "content": "Customer",
+                                          "width": {
+                                            "mode": "fixed",
+                                            "value": 260
+                                          }
+                                        }
+                                      },
+                                      "style": {
+                                        "color": "$color.muted",
+                                        "typography": "$type.11-7px-w700-lh1-55"
+                                      }
+                                    },
+                                    {
+                                      "id": "d-orders-h3",
+                                      "type": "text",
+                                      "props": {
+                                        "text": {
+                                          "content": "Date",
+                                          "width": {
+                                            "mode": "fixed",
+                                            "value": 220
+                                          }
+                                        }
+                                      },
+                                      "style": {
+                                        "color": "$color.muted",
+                                        "typography": "$type.11-7px-w700-lh1-55"
+                                      }
+                                    },
+                                    {
+                                      "id": "d-orders-h4",
+                                      "type": "text",
+                                      "props": {
+                                        "text": {
+                                          "content": "Total",
+                                          "width": {
+                                            "mode": "fixed",
+                                            "value": 220
+                                          }
+                                        }
+                                      },
+                                      "style": {
+                                        "color": "$color.muted",
+                                        "typography": "$type.11-7px-w700-lh1-55"
+                                      }
+                                    },
+                                    {
+                                      "id": "d-orders-h5",
+                                      "type": "text",
+                                      "props": {
+                                        "text": {
+                                          "content": "Status",
+                                          "width": {
+                                            "mode": "fixed",
+                                            "value": 200
+                                          }
+                                        }
+                                      },
+                                      "style": {
+                                        "color": "$color.muted",
+                                        "typography": "$type.11-7px-w700-lh1-55"
+                                      }
+                                    }
+                                  ]
+                                },
                                 {
                                   "id": "d-orders-row",
                                   "type": "container",
@@ -5370,7 +5534,11 @@
                                       "type": "text",
                                       "props": {
                                         "text": {
-                                          "content": "@o.id"
+                                          "content": "@o.id",
+                                          "width": {
+                                            "mode": "fixed",
+                                            "value": 180
+                                          }
                                         }
                                       },
                                       "class": ["mono"]
@@ -5380,7 +5548,11 @@
                                       "type": "text",
                                       "props": {
                                         "text": {
-                                          "content": "@o.customer"
+                                          "content": "@o.customer",
+                                          "width": {
+                                            "mode": "fixed",
+                                            "value": 260
+                                          }
                                         }
                                       },
                                       "style": {
@@ -5392,7 +5564,11 @@
                                       "type": "text",
                                       "props": {
                                         "text": {
-                                          "content": "@o.date"
+                                          "content": "@o.date",
+                                          "width": {
+                                            "mode": "fixed",
+                                            "value": 220
+                                          }
                                         }
                                       },
                                       "style": {
@@ -5404,7 +5580,11 @@
                                       "type": "text",
                                       "props": {
                                         "text": {
-                                          "content": "@o.total"
+                                          "content": "@o.total",
+                                          "width": {
+                                            "mode": "fixed",
+                                            "value": 220
+                                          }
                                         }
                                       },
                                       "style": {
@@ -5412,17 +5592,33 @@
                                       }
                                     },
                                     {
-                                      "id": "d-orders-c5",
-                                      "type": "badge",
+                                      "id": "d-orders-c5-box",
+                                      "type": "container",
                                       "props": {
-                                        "dot": false,
-                                        "fg": "@o.fg",
-                                        "label": "@o.status"
+                                        "container": {
+                                          "align": "start",
+                                          "justify": "center",
+                                          "width": {
+                                            "mode": "fixed",
+                                            "value": 200
+                                          }
+                                        }
                                       },
-                                      "bindings": {
-                                        "style.background": "@o.bg",
-                                        "style.border-color": "@o.fg"
-                                      }
+                                      "children": [
+                                        {
+                                          "id": "d-orders-c5",
+                                          "type": "badge",
+                                          "props": {
+                                            "dot": false,
+                                            "fg": "@o.fg",
+                                            "label": "@o.status"
+                                          },
+                                          "bindings": {
+                                            "style.background": "@o.bg",
+                                            "style.border-color": "@o.fg"
+                                          }
+                                        }
+                                      ]
                                     }
                                   ]
                                 }
@@ -5453,29 +5649,123 @@
                             {
                               "id": "d-invoices-t",
                               "type": "table",
-                              "props": {
-                                "columns": [
-                                  {
-                                    "label": "Invoice"
-                                  },
-                                  {
-                                    "label": "Client"
-                                  },
-                                  {
-                                    "label": "Issued"
-                                  },
-                                  {
-                                    "label": "Due"
-                                  },
-                                  {
-                                    "label": "Amount"
-                                  },
-                                  {
-                                    "label": "State"
-                                  }
-                                ]
-                              },
                               "children": [
+                                {
+                                  "id": "d-invoices-head",
+                                  "type": "container",
+                                  "props": {
+                                    "container": {
+                                      "gap": "$space.4",
+                                      "layout": "row",
+                                      "padding": ["$space.10px", "$space.14px"]
+                                    }
+                                  },
+                                  "class": ["table-head"],
+                                  "children": [
+                                    {
+                                      "id": "d-invoices-h1",
+                                      "type": "text",
+                                      "props": {
+                                        "text": {
+                                          "content": "Invoice",
+                                          "width": {
+                                            "mode": "fixed",
+                                            "value": 180
+                                          }
+                                        }
+                                      },
+                                      "style": {
+                                        "color": "$color.muted",
+                                        "typography": "$type.11-7px-w700-lh1-55"
+                                      }
+                                    },
+                                    {
+                                      "id": "d-invoices-h2",
+                                      "type": "text",
+                                      "props": {
+                                        "text": {
+                                          "content": "Client",
+                                          "width": {
+                                            "mode": "fixed",
+                                            "value": 220
+                                          }
+                                        }
+                                      },
+                                      "style": {
+                                        "color": "$color.muted",
+                                        "typography": "$type.11-7px-w700-lh1-55"
+                                      }
+                                    },
+                                    {
+                                      "id": "d-invoices-h3",
+                                      "type": "text",
+                                      "props": {
+                                        "text": {
+                                          "content": "Issued",
+                                          "width": {
+                                            "mode": "fixed",
+                                            "value": 160
+                                          }
+                                        }
+                                      },
+                                      "style": {
+                                        "color": "$color.muted",
+                                        "typography": "$type.11-7px-w700-lh1-55"
+                                      }
+                                    },
+                                    {
+                                      "id": "d-invoices-h4",
+                                      "type": "text",
+                                      "props": {
+                                        "text": {
+                                          "content": "Due",
+                                          "width": {
+                                            "mode": "fixed",
+                                            "value": 160
+                                          }
+                                        }
+                                      },
+                                      "style": {
+                                        "color": "$color.muted",
+                                        "typography": "$type.11-7px-w700-lh1-55"
+                                      }
+                                    },
+                                    {
+                                      "id": "d-invoices-h5",
+                                      "type": "text",
+                                      "props": {
+                                        "text": {
+                                          "content": "Amount",
+                                          "width": {
+                                            "mode": "fixed",
+                                            "value": 160
+                                          }
+                                        }
+                                      },
+                                      "style": {
+                                        "color": "$color.muted",
+                                        "typography": "$type.11-7px-w700-lh1-55"
+                                      }
+                                    },
+                                    {
+                                      "id": "d-invoices-h6",
+                                      "type": "text",
+                                      "props": {
+                                        "text": {
+                                          "content": "State",
+                                          "width": {
+                                            "mode": "fixed",
+                                            "value": 160
+                                          }
+                                        }
+                                      },
+                                      "style": {
+                                        "color": "$color.muted",
+                                        "typography": "$type.11-7px-w700-lh1-55"
+                                      }
+                                    }
+                                  ]
+                                },
                                 {
                                   "id": "d-invoices-row",
                                   "type": "container",
@@ -5498,7 +5788,11 @@
                                       "type": "text",
                                       "props": {
                                         "text": {
-                                          "content": "@v.id"
+                                          "content": "@v.id",
+                                          "width": {
+                                            "mode": "fixed",
+                                            "value": 180
+                                          }
                                         }
                                       },
                                       "class": ["mono"]
@@ -5508,7 +5802,11 @@
                                       "type": "text",
                                       "props": {
                                         "text": {
-                                          "content": "@v.client"
+                                          "content": "@v.client",
+                                          "width": {
+                                            "mode": "fixed",
+                                            "value": 220
+                                          }
                                         }
                                       },
                                       "style": {
@@ -5520,7 +5818,11 @@
                                       "type": "text",
                                       "props": {
                                         "text": {
-                                          "content": "@v.issued"
+                                          "content": "@v.issued",
+                                          "width": {
+                                            "mode": "fixed",
+                                            "value": 160
+                                          }
                                         }
                                       },
                                       "style": {
@@ -5532,7 +5834,11 @@
                                       "type": "text",
                                       "props": {
                                         "text": {
-                                          "content": "@v.due"
+                                          "content": "@v.due",
+                                          "width": {
+                                            "mode": "fixed",
+                                            "value": 160
+                                          }
                                         }
                                       },
                                       "style": {
@@ -5544,7 +5850,11 @@
                                       "type": "text",
                                       "props": {
                                         "text": {
-                                          "content": "@v.amount"
+                                          "content": "@v.amount",
+                                          "width": {
+                                            "mode": "fixed",
+                                            "value": 160
+                                          }
                                         }
                                       },
                                       "style": {
@@ -5552,17 +5862,33 @@
                                       }
                                     },
                                     {
-                                      "id": "c6",
-                                      "type": "badge",
+                                      "id": "c6-box",
+                                      "type": "container",
                                       "props": {
-                                        "dot": false,
-                                        "fg": "@v.fg",
-                                        "label": "@v.state"
+                                        "container": {
+                                          "align": "start",
+                                          "justify": "center",
+                                          "width": {
+                                            "mode": "fixed",
+                                            "value": 160
+                                          }
+                                        }
                                       },
-                                      "bindings": {
-                                        "style.background": "@v.bg",
-                                        "style.border-color": "@v.fg"
-                                      }
+                                      "children": [
+                                        {
+                                          "id": "c6",
+                                          "type": "badge",
+                                          "props": {
+                                            "dot": false,
+                                            "fg": "@v.fg",
+                                            "label": "@v.state"
+                                          },
+                                          "bindings": {
+                                            "style.background": "@v.bg",
+                                            "style.border-color": "@v.fg"
+                                          }
+                                        }
+                                      ]
                                     }
                                   ]
                                 }
@@ -5593,41 +5919,191 @@
                             {
                               "id": "d-products-t",
                               "type": "table",
-                              "props": {
-                                "columns": [
-                                  {
-                                    "label": "SKU"
-                                  },
-                                  {
-                                    "label": "Product"
-                                  },
-                                  {
-                                    "label": "Category"
-                                  },
-                                  {
-                                    "label": "Price"
-                                  },
-                                  {
-                                    "label": "Stock"
-                                  },
-                                  {
-                                    "label": "Rating"
-                                  },
-                                  {
-                                    "label": "Warehouse"
-                                  },
-                                  {
-                                    "label": "Supplier"
-                                  },
-                                  {
-                                    "label": "Status"
-                                  },
-                                  {
-                                    "label": "Actions"
-                                  }
-                                ]
-                              },
                               "children": [
+                                {
+                                  "id": "d-products-head",
+                                  "type": "container",
+                                  "props": {
+                                    "container": {
+                                      "gap": "$space.4",
+                                      "layout": "row",
+                                      "padding": ["$space.10px", "$space.14px"]
+                                    }
+                                  },
+                                  "class": ["table-head"],
+                                  "children": [
+                                    {
+                                      "id": "d-products-h1",
+                                      "type": "text",
+                                      "props": {
+                                        "text": {
+                                          "content": "SKU",
+                                          "width": {
+                                            "mode": "fixed",
+                                            "value": 140
+                                          }
+                                        }
+                                      },
+                                      "style": {
+                                        "color": "$color.muted",
+                                        "typography": "$type.11-7px-w700-lh1-55"
+                                      }
+                                    },
+                                    {
+                                      "id": "d-products-h2",
+                                      "type": "text",
+                                      "props": {
+                                        "text": {
+                                          "content": "Product",
+                                          "width": {
+                                            "mode": "fixed",
+                                            "value": 260
+                                          }
+                                        }
+                                      },
+                                      "style": {
+                                        "color": "$color.muted",
+                                        "typography": "$type.11-7px-w700-lh1-55"
+                                      }
+                                    },
+                                    {
+                                      "id": "d-products-h3",
+                                      "type": "text",
+                                      "props": {
+                                        "text": {
+                                          "content": "Category",
+                                          "width": {
+                                            "mode": "fixed",
+                                            "value": 160
+                                          }
+                                        }
+                                      },
+                                      "style": {
+                                        "color": "$color.muted",
+                                        "typography": "$type.11-7px-w700-lh1-55"
+                                      }
+                                    },
+                                    {
+                                      "id": "d-products-h4",
+                                      "type": "text",
+                                      "props": {
+                                        "text": {
+                                          "content": "Price",
+                                          "width": {
+                                            "mode": "fixed",
+                                            "value": 140
+                                          }
+                                        }
+                                      },
+                                      "style": {
+                                        "color": "$color.muted",
+                                        "typography": "$type.11-7px-w700-lh1-55"
+                                      }
+                                    },
+                                    {
+                                      "id": "d-products-h5",
+                                      "type": "text",
+                                      "props": {
+                                        "text": {
+                                          "content": "Stock",
+                                          "width": {
+                                            "mode": "fixed",
+                                            "value": 100
+                                          }
+                                        }
+                                      },
+                                      "style": {
+                                        "color": "$color.muted",
+                                        "typography": "$type.11-7px-w700-lh1-55"
+                                      }
+                                    },
+                                    {
+                                      "id": "d-products-h6",
+                                      "type": "text",
+                                      "props": {
+                                        "text": {
+                                          "content": "Rating",
+                                          "width": {
+                                            "mode": "fixed",
+                                            "value": 100
+                                          }
+                                        }
+                                      },
+                                      "style": {
+                                        "color": "$color.muted",
+                                        "typography": "$type.11-7px-w700-lh1-55"
+                                      }
+                                    },
+                                    {
+                                      "id": "d-products-h7",
+                                      "type": "text",
+                                      "props": {
+                                        "text": {
+                                          "content": "Warehouse",
+                                          "width": {
+                                            "mode": "fixed",
+                                            "value": 160
+                                          }
+                                        }
+                                      },
+                                      "style": {
+                                        "color": "$color.muted",
+                                        "typography": "$type.11-7px-w700-lh1-55"
+                                      }
+                                    },
+                                    {
+                                      "id": "d-products-h8",
+                                      "type": "text",
+                                      "props": {
+                                        "text": {
+                                          "content": "Supplier",
+                                          "width": {
+                                            "mode": "fixed",
+                                            "value": 160
+                                          }
+                                        }
+                                      },
+                                      "style": {
+                                        "color": "$color.muted",
+                                        "typography": "$type.11-7px-w700-lh1-55"
+                                      }
+                                    },
+                                    {
+                                      "id": "d-products-h9",
+                                      "type": "text",
+                                      "props": {
+                                        "text": {
+                                          "content": "Status",
+                                          "width": {
+                                            "mode": "fixed",
+                                            "value": 160
+                                          }
+                                        }
+                                      },
+                                      "style": {
+                                        "color": "$color.muted",
+                                        "typography": "$type.11-7px-w700-lh1-55"
+                                      }
+                                    },
+                                    {
+                                      "id": "d-products-h10",
+                                      "type": "text",
+                                      "props": {
+                                        "text": {
+                                          "content": "Actions",
+                                          "width": {
+                                            "mode": "fixed",
+                                            "value": 200
+                                          }
+                                        }
+                                      },
+                                      "style": {
+                                        "color": "$color.muted",
+                                        "typography": "$type.11-7px-w700-lh1-55"
+                                      }
+                                    }
+                                  ]
+                                },
                                 {
                                   "id": "d-products-row",
                                   "type": "container",
@@ -5650,7 +6126,11 @@
                                       "type": "text",
                                       "props": {
                                         "text": {
-                                          "content": "@p.sku"
+                                          "content": "@p.sku",
+                                          "width": {
+                                            "mode": "fixed",
+                                            "value": 140
+                                          }
                                         }
                                       },
                                       "class": ["mono"]
@@ -5660,7 +6140,11 @@
                                       "type": "text",
                                       "props": {
                                         "text": {
-                                          "content": "@p.product"
+                                          "content": "@p.product",
+                                          "width": {
+                                            "mode": "fixed",
+                                            "value": 260
+                                          }
                                         }
                                       },
                                       "style": {
@@ -5672,7 +6156,11 @@
                                       "type": "text",
                                       "props": {
                                         "text": {
-                                          "content": "@p.category"
+                                          "content": "@p.category",
+                                          "width": {
+                                            "mode": "fixed",
+                                            "value": 160
+                                          }
                                         }
                                       },
                                       "style": {
@@ -5684,7 +6172,11 @@
                                       "type": "text",
                                       "props": {
                                         "text": {
-                                          "content": "@p.price"
+                                          "content": "@p.price",
+                                          "width": {
+                                            "mode": "fixed",
+                                            "value": 140
+                                          }
                                         }
                                       },
                                       "style": {
@@ -5696,7 +6188,11 @@
                                       "type": "text",
                                       "props": {
                                         "text": {
-                                          "content": "@p.stock"
+                                          "content": "@p.stock",
+                                          "width": {
+                                            "mode": "fixed",
+                                            "value": 100
+                                          }
                                         }
                                       },
                                       "style": {
@@ -5708,7 +6204,11 @@
                                       "type": "text",
                                       "props": {
                                         "text": {
-                                          "content": "@p.rating"
+                                          "content": "@p.rating",
+                                          "width": {
+                                            "mode": "fixed",
+                                            "value": 100
+                                          }
                                         }
                                       },
                                       "style": {
@@ -5720,7 +6220,11 @@
                                       "type": "text",
                                       "props": {
                                         "text": {
-                                          "content": "@p.warehouse"
+                                          "content": "@p.warehouse",
+                                          "width": {
+                                            "mode": "fixed",
+                                            "value": 160
+                                          }
                                         }
                                       },
                                       "style": {
@@ -5732,7 +6236,11 @@
                                       "type": "text",
                                       "props": {
                                         "text": {
-                                          "content": "@p.supplier"
+                                          "content": "@p.supplier",
+                                          "width": {
+                                            "mode": "fixed",
+                                            "value": 160
+                                          }
                                         }
                                       },
                                       "style": {
@@ -5740,17 +6248,33 @@
                                       }
                                     },
                                     {
-                                      "id": "c9",
-                                      "type": "badge",
+                                      "id": "c9-box",
+                                      "type": "container",
                                       "props": {
-                                        "dot": false,
-                                        "fg": "@p.fg",
-                                        "label": "@p.status"
+                                        "container": {
+                                          "align": "start",
+                                          "justify": "center",
+                                          "width": {
+                                            "mode": "fixed",
+                                            "value": 160
+                                          }
+                                        }
                                       },
-                                      "bindings": {
-                                        "style.background": "@p.bg",
-                                        "style.border-color": "@p.fg"
-                                      }
+                                      "children": [
+                                        {
+                                          "id": "c9",
+                                          "type": "badge",
+                                          "props": {
+                                            "dot": false,
+                                            "fg": "@p.fg",
+                                            "label": "@p.status"
+                                          },
+                                          "bindings": {
+                                            "style.background": "@p.bg",
+                                            "style.border-color": "@p.fg"
+                                          }
+                                        }
+                                      ]
                                     },
                                     {
                                       "id": "c10",
@@ -5758,7 +6282,11 @@
                                       "props": {
                                         "container": {
                                           "gap": "$space.2",
-                                          "layout": "row"
+                                          "layout": "row",
+                                          "width": {
+                                            "mode": "fixed",
+                                            "value": 200
+                                          }
                                         }
                                       },
                                       "children": [
@@ -7206,6 +7734,7 @@
                                       "type": "button",
                                       "props": {
                                         "button": {
+                                          "justify": "start",
                                           "label": "What is this catalog?",
                                           "padding": ["$space.3", "$space.4"],
                                           "variant": "ghost",
@@ -7264,6 +7793,7 @@
                                       "type": "button",
                                       "props": {
                                         "button": {
+                                          "justify": "start",
                                           "label": "Can I use it in my project?",
                                           "padding": ["$space.3", "$space.4"],
                                           "variant": "ghost",
@@ -7322,6 +7852,7 @@
                                       "type": "button",
                                       "props": {
                                         "button": {
+                                          "justify": "start",
                                           "label": "Why no JavaScript?",
                                           "padding": ["$space.3", "$space.4"],
                                           "variant": "ghost",

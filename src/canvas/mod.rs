@@ -1765,9 +1765,13 @@ impl CanvasView {
     /// event position AND whose overflow axis can handle the gesture's
     /// primary axis wins (single-axis scrollers are skipped when the
     /// primary axis is orthogonal — vertical-only scrollers do not capture
-    /// horizontal board pans); otherwise the board owns the gesture (board
-    /// background and non-scrolling frame content); where nothing visible
-    /// is under the pointer (app chrome) there is no owner.
+    /// horizontal board pans); a scroller whose EFFECTIVE MAX OFFSET is
+    /// zero on the gesture's primary axis cannot move, so it is skipped
+    /// too — the gesture falls through to the next candidate (an outer
+    /// scrollable ancestor) or to the board pan, instead of being swallowed
+    /// by a scroller that cannot scroll; otherwise the board owns the
+    /// gesture (board background and non-scrolling frame content); where
+    /// nothing visible is under the pointer (app chrome) there is no owner.
     ///
     /// Gesture-start latch: the owner is selected at the FIRST event of a
     /// non-zoom scroll gesture (non-zero delta, no zoom modifier) and kept
@@ -1861,7 +1865,7 @@ impl CanvasView {
                 .hitbox
                 .as_ref()
                 .is_some_and(|hitbox| hitbox.is_hovered_at(event.position, window));
-            let mut hovered_inners: Vec<(String, u64, frame_plan::OverflowMode)> = Vec::new();
+            let mut hovered_inners: Vec<scroll_router::InnerCandidate> = Vec::new();
             {
                 let registry = state.frame_scroll_handles.borrow();
                 for (key, entry) in registry.iter() {
@@ -1872,7 +1876,17 @@ impl CanvasView {
                     if let Some(hitbox) = &entry_state.hitbox
                         && hitbox.is_hovered_at(event.position, window)
                     {
-                        hovered_inners.push((key.clone(), entry_state.sequence, entry.mode));
+                        // The effective max offset (the published custom
+                        // metrics when present) feeds the router's
+                        // zero-range rule: an owner that cannot move on
+                        // the gesture axis must not consume the event.
+                        let max = entry.effective_max_offset();
+                        hovered_inners.push((
+                            key.clone(),
+                            entry_state.sequence,
+                            entry.mode,
+                            (max.x.as_f32(), max.y.as_f32()),
+                        ));
                     }
                 }
             }
@@ -5766,6 +5780,144 @@ mod tests {
             );
         }
 
+        /// The zero-range router fixture: same file names and placement id
+        /// as [`write_router_project`] (so the `router_*` helpers apply),
+        /// but the frame mixes ZERO-RANGE scrollers (content fits the
+        /// viewport — effective max offset 0 on the scroll axis) with
+        /// ranged ones:
+        ///
+        /// - `root/outer` (scroll vertical, 200 tall): children `flat`
+        ///   (scroll vertical, 100 tall, ONE 60px row — zero range) and
+        ///   `filler` (150px) — outer content 250 > 200, so outer has a
+        ///   50px range and `flat` is a zero-range scroller INSIDE a
+        ///   scrollable ancestor;
+        /// - `root/tall` (scroll vertical, 100 tall, two 80px rows — 60px
+        ///   range), a plain ranged scroller;
+        /// - `root/plain` (60px, no scroll), non-scrolling content;
+        /// - `root/flat-standalone` (scroll vertical, 100 tall, one 60px
+        ///   row — zero range) with NO scrollable ancestor.
+        fn write_zero_range_project(dir: &Path) {
+            write(
+                dir,
+                "project.json",
+                r##"{
+  "Project": {
+    "schema_version": "1.0.0",
+    "meta": {
+      "id": "router-project",
+      "name": "Router",
+      "author": "test",
+      "created": "2026-12-19",
+      "updated": "2026-12-19"
+    },
+    "defaults": { "theme": "brand", "mode": "light" },
+    "boards": ["router.board.json"],
+    "frames": ["router.frame.json"],
+    "themes": ["brand.theme.json"]
+  }
+}"##,
+            );
+            write(
+                dir,
+                "brand.theme.json",
+                r##"{ "Theme": { "name": "brand", "mode": "light",
+  "groups": { "color": { "$type": "color", "tokens": {
+    "surface": { "$value": "#ffffff" },
+    "canvas": { "$value": "#f0f0f2" },
+    "on-surface": { "$value": "#1a1a1a" }
+  } } } } }"##,
+            );
+            write(
+                dir,
+                "router.board.json",
+                r##"{
+  "Board": {
+    "meta": { "id": "router", "title": "Router" },
+    "parent": { "project": "router-project" },
+    "layout": "absolute",
+    "frames": [
+      { "id": "main", "frame": "router.frame.json", "position": { "x": 0, "y": 0 } }
+    ]
+  }
+}"##,
+            );
+            write(
+                dir,
+                "router.frame.json",
+                r##"{
+  "Frame": {
+    "id": "router",
+    "title": "Router",
+    "theme": { "name": "brand", "mode": "light" },
+    "viewport": { "width": 600, "height": 2000 },
+    "root": {
+      "id": "root",
+      "type": "page",
+      "props": { "page": { "layout": "column" } },
+      "children": [
+        {
+          "id": "outer",
+          "type": "container",
+          "props": { "container": {
+            "scroll": "vertical",
+            "width": { "mode": "fill" },
+            "height": { "mode": "fixed", "value": 200 }
+          } },
+          "children": [
+            {
+              "id": "flat",
+              "type": "container",
+              "props": { "container": {
+                "scroll": "vertical",
+                "width": { "mode": "fill" },
+                "height": { "mode": "fixed", "value": 100 }
+              } },
+              "children": [
+                { "id": "flat-row", "type": "container",
+                  "props": { "container": { "width": { "mode": "fill" }, "height": { "mode": "fixed", "value": 60 } } } }
+              ]
+            },
+            { "id": "filler", "type": "container",
+              "props": { "container": { "width": { "mode": "fill" }, "height": { "mode": "fixed", "value": 150 } } } }
+          ]
+        },
+        {
+          "id": "tall",
+          "type": "container",
+          "props": { "container": {
+            "scroll": "vertical",
+            "width": { "mode": "fill" },
+            "height": { "mode": "fixed", "value": 100 }
+          } },
+          "children": [
+            { "id": "tall-row-1", "type": "container",
+              "props": { "container": { "width": { "mode": "fill" }, "height": { "mode": "fixed", "value": 80 } } } },
+            { "id": "tall-row-2", "type": "container",
+              "props": { "container": { "width": { "mode": "fill" }, "height": { "mode": "fixed", "value": 80 } } } }
+          ]
+        },
+        { "id": "plain", "type": "container",
+          "props": { "container": { "width": { "mode": "fill" }, "height": { "mode": "fixed", "value": 60 } } } },
+        {
+          "id": "flat-standalone",
+          "type": "container",
+          "props": { "container": {
+            "scroll": "vertical",
+            "width": { "mode": "fill" },
+            "height": { "mode": "fixed", "value": 100 }
+          } },
+          "children": [
+            { "id": "flat-standalone-row", "type": "container",
+              "props": { "container": { "width": { "mode": "fill" }, "height": { "mode": "fixed", "value": 60 } } } }
+          ]
+        }
+      ]
+    }
+  }
+}"##,
+            );
+        }
+
         /// Registry key of one router-fixture inner scroller node.
         fn router_scroll_key(generation: u64, node_path: &str) -> String {
             let prefix = frame_plan::placement_id_prefix(generation, "router.board.json", "main");
@@ -5944,6 +6096,275 @@ mod tests {
                     board_start,
                     "the board must not move"
                 );
+            })
+            .unwrap();
+        }
+
+        /// Zero-range rule: a wheel over a ZERO-RANGE inner scroller (its
+        /// content fits its viewport, so its effective max offset is 0)
+        /// must NOT be consumed by it — the gesture falls through to the
+        /// next candidate, the outer scrollable ancestor, which scrolls.
+        #[gpui_kit::test]
+        async fn zero_range_inner_falls_through_to_outer_scroller_production(
+            cx: &mut TestAppContext,
+        ) {
+            let dir = super::temp_dir("router-zero-range-outer");
+            write_zero_range_project(&dir);
+            let (window_handle, view) = open_project_dir(cx, dir).await;
+
+            cx.update_window(window_handle, |_any_view, window, cx| {
+                let board_start = settle_board(window, cx, &view, "router.board.json");
+                let generation = view.read(cx).active_project_state().unwrap().generation;
+                let flat = router_handle(&view, cx, generation, "root/outer/flat");
+                let outer = router_handle(&view, cx, generation, "root/outer");
+                // Precondition: `flat` really has zero range on y, and
+                // `outer` has a real one.
+                let flat_entry = frame_scroll_entry(
+                    &view,
+                    cx,
+                    &router_scroll_key(generation, "root/outer/flat"),
+                );
+                assert_eq!(
+                    flat_entry.effective_max_offset().y,
+                    px(0.0),
+                    "precondition: flat is a zero-range scroller"
+                );
+                let outer_entry =
+                    frame_scroll_entry(&view, cx, &router_scroll_key(generation, "root/outer"));
+                assert!(
+                    outer_entry.effective_max_offset().y > px(0.0),
+                    "precondition: outer has a real range"
+                );
+                let flat_bounds = router_bounds(&view, cx, generation, "root/outer/flat");
+                let at = point(
+                    px(flat_bounds.origin.x.as_f32() + flat_bounds.size.width.as_f32() / 2.0),
+                    px(flat_bounds.origin.y.as_f32() + flat_bounds.size.height.as_f32() / 2.0),
+                );
+
+                let result = dispatch_scroll(
+                    window,
+                    at,
+                    gpui_kit::Modifiers::none(),
+                    gpui_kit::ScrollDelta::Pixels(point(px(0.0), px(-30.0))),
+                    cx,
+                );
+                window.render_frame(cx);
+
+                assert!(!result.propagate, "routed scroll is consumed");
+                assert_eq!(
+                    flat.offset(),
+                    point(px(0.0), px(0.0)),
+                    "the zero-range scroller must not move (it cannot)"
+                );
+                assert_eq!(
+                    outer.offset(),
+                    point(px(0.0), px(-30.0)),
+                    "the gesture falls through to the outer scrollable ancestor"
+                );
+                assert_eq!(
+                    view.read(cx)
+                        .scroll_handle_read("router.board.json")
+                        .expect("board handle")
+                        .offset(),
+                    board_start,
+                    "the board must not move"
+                );
+            })
+            .unwrap();
+        }
+
+        /// Zero-range rule: a wheel over a zero-range scroller with NO
+        /// scrollable ancestor pans the BOARD — the zero-range owner must
+        /// not swallow the gesture.
+        #[gpui_kit::test]
+        async fn zero_range_scroller_without_ancestor_pans_board_production(
+            cx: &mut TestAppContext,
+        ) {
+            let dir = super::temp_dir("router-zero-range-board");
+            write_zero_range_project(&dir);
+            let (window_handle, view) = open_project_dir(cx, dir).await;
+
+            cx.update_window(window_handle, |_any_view, window, cx| {
+                let board_start = settle_board(window, cx, &view, "router.board.json");
+                let generation = view.read(cx).active_project_state().unwrap().generation;
+                let flat = router_handle(&view, cx, generation, "root/flat-standalone");
+                let flat_entry = frame_scroll_entry(
+                    &view,
+                    cx,
+                    &router_scroll_key(generation, "root/flat-standalone"),
+                );
+                assert_eq!(
+                    flat_entry.effective_max_offset().y,
+                    px(0.0),
+                    "precondition: flat-standalone is a zero-range scroller"
+                );
+                let flat_bounds = router_bounds(&view, cx, generation, "root/flat-standalone");
+                let at = point(
+                    px(flat_bounds.origin.x.as_f32() + flat_bounds.size.width.as_f32() / 2.0),
+                    px(flat_bounds.origin.y.as_f32() + flat_bounds.size.height.as_f32() / 2.0),
+                );
+
+                let result = dispatch_scroll(
+                    window,
+                    at,
+                    gpui_kit::Modifiers::none(),
+                    gpui_kit::ScrollDelta::Pixels(point(px(0.0), px(-30.0))),
+                    cx,
+                );
+                window.render_frame(cx);
+
+                assert!(!result.propagate, "the board-owned scroll is consumed");
+                assert_eq!(
+                    flat.offset(),
+                    point(px(0.0), px(0.0)),
+                    "the zero-range scroller must not move"
+                );
+                assert_eq!(
+                    view.read(cx)
+                        .scroll_handle_read("router.board.json")
+                        .expect("board handle")
+                        .offset(),
+                    point(board_start.x, board_start.y + px(-30.0)),
+                    "the board pans where a zero-range scroller sits"
+                );
+            })
+            .unwrap();
+        }
+
+        /// Zero-range rule, positive side: a wheel over a scroller with a
+        /// REAL range still scrolls that scroller (topmost-wins and the
+        /// latch are unchanged for ranged owners).
+        #[gpui_kit::test]
+        async fn ranged_scroller_still_owns_wheel_production(cx: &mut TestAppContext) {
+            let dir = super::temp_dir("router-ranged-still-owns");
+            write_zero_range_project(&dir);
+            let (window_handle, view) = open_project_dir(cx, dir).await;
+
+            cx.update_window(window_handle, |_any_view, window, cx| {
+                let board_start = settle_board(window, cx, &view, "router.board.json");
+                let generation = view.read(cx).active_project_state().unwrap().generation;
+                let tall = router_handle(&view, cx, generation, "root/tall");
+                let outer = router_handle(&view, cx, generation, "root/outer");
+                let tall_entry =
+                    frame_scroll_entry(&view, cx, &router_scroll_key(generation, "root/tall"));
+                assert!(
+                    tall_entry.effective_max_offset().y > px(0.0),
+                    "precondition: tall has a real range"
+                );
+                let tall_bounds = router_bounds(&view, cx, generation, "root/tall");
+                let at = point(
+                    px(tall_bounds.origin.x.as_f32() + tall_bounds.size.width.as_f32() / 2.0),
+                    px(tall_bounds.origin.y.as_f32() + tall_bounds.size.height.as_f32() / 2.0),
+                );
+
+                let result = dispatch_scroll(
+                    window,
+                    at,
+                    gpui_kit::Modifiers::none(),
+                    gpui_kit::ScrollDelta::Pixels(point(px(0.0), px(-30.0))),
+                    cx,
+                );
+                window.render_frame(cx);
+
+                assert!(!result.propagate, "routed scroll is consumed");
+                assert_eq!(
+                    tall.offset(),
+                    point(px(0.0), px(-30.0)),
+                    "the ranged scroller owns the gesture"
+                );
+                assert_eq!(
+                    outer.offset(),
+                    point(px(0.0), px(0.0)),
+                    "no double scroll on the outer scroller"
+                );
+                assert_eq!(
+                    view.read(cx)
+                        .scroll_handle_read("router.board.json")
+                        .expect("board handle")
+                        .offset(),
+                    board_start,
+                    "the board must not move"
+                );
+            })
+            .unwrap();
+        }
+
+        /// Catalog content scroll proof: the `.content` node (scroll
+        /// vertical, fixed 1080 width) must have a CONSTRAINED viewport —
+        /// the fixture gives `main` and `content` height fill (CSS
+        /// `.content { flex: 1 }` inside the `.main` flex column), so the
+        /// effective max offset on y is positive. Without the fixture fix
+        /// the node declares no height, hugs its (tall) content, and the
+        /// scroll range is zero — this test fails there and passes with
+        /// the fix.
+        #[gpui_kit::test]
+        async fn catalog_content_scroller_has_positive_vertical_range_production(
+            cx: &mut TestAppContext,
+        ) {
+            let dir =
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/component_catalog_proto");
+            let (window_handle, view) = open_project_dir(cx, dir).await;
+
+            cx.update_window(window_handle, |_any_view, window, cx| {
+                settle_board(window, cx, &view, "catalog.board.json");
+                let generation = view.read(cx).active_project_state().unwrap().generation;
+                let prefix = frame_plan::placement_id_prefix(
+                    generation,
+                    "catalog.board.json",
+                    "catalog-desktop",
+                );
+                let element_id = frame_plan::namespaced_element_id(&prefix, "root/main/content");
+                let key = frame_plan::scroll_registry_key(&element_id);
+                let entry = frame_scroll_entry(&view, cx, &key);
+                let max = entry.effective_max_offset();
+                assert!(
+                    max.y.as_f32() > 0.0,
+                    "the catalog content scroller must have a positive vertical \
+                     range (height fill constrains the viewport), got max offset {max:?}"
+                );
+            })
+            .unwrap();
+        }
+
+        /// Catalog table horizontal scroll proof: each of the four table
+        /// wraps (scroll horizontal) must have a POSITIVE effective max
+        /// offset on x — the fixture gives the head and row cells explicit
+        /// per-column widths and the wrap `align: start`, so the rows hug a
+        /// content width wider than the viewport and the horizontal
+        /// scrollbar engages. Before the fix the rows were cross-axis
+        /// stretched to the viewport and the range was zero.
+        #[gpui_kit::test]
+        async fn catalog_table_scrollers_have_positive_horizontal_range_production(
+            cx: &mut TestAppContext,
+        ) {
+            let dir =
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/component_catalog_proto");
+            let (window_handle, view) = open_project_dir(cx, dir).await;
+
+            cx.update_window(window_handle, |_any_view, window, cx| {
+                settle_board(window, cx, &view, "catalog.board.json");
+                let generation = view.read(cx).active_project_state().unwrap().generation;
+                let prefix = frame_plan::placement_id_prefix(
+                    generation,
+                    "catalog.board.json",
+                    "catalog-desktop",
+                );
+                for node_path in [
+                    "root/main/content/sec-tables/d-members/d-members-body/t",
+                    "root/main/content/sec-tables/d-orders/d-orders-body/d-orders-t",
+                    "root/main/content/sec-tables/d-invoices/d-invoices-body/d-invoices-t",
+                    "root/main/content/sec-tables/d-products/d-products-body/d-products-t",
+                ] {
+                    let element_id = frame_plan::namespaced_element_id(&prefix, node_path);
+                    let key = frame_plan::scroll_registry_key(&element_id);
+                    let entry = frame_scroll_entry(&view, cx, &key);
+                    let max = entry.effective_max_offset();
+                    assert!(
+                        max.x.as_f32() > 0.0,
+                        "table scroller {node_path} must have a positive horizontal \
+                         range (explicit column widths exceed the viewport), got {max:?}"
+                    );
+                }
             })
             .unwrap();
         }

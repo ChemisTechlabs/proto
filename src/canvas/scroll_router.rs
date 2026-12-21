@@ -29,6 +29,14 @@
 //!   scrollers do not capture vertical board pans. The board owns the
 //!   gesture in that case. Clipped-away content and lower z-order
 //!   owners cannot capture the gesture.
+//! - Zero-range rule: an owner whose effective max offset is ZERO on the
+//!   gesture's primary axis cannot move at all, so it must NOT consume
+//!   the event — selection falls through to the next candidate (an outer
+//!   scrollable ancestor) or to the board pan. Without this rule a
+//!   zero-range scroller (a hug-height scroller whose viewport equals its
+//!   content height) would swallow every wheel gesture over it and block
+//!   board panning. Owners with a real range keep the latch and
+//!   topmost-wins semantics unchanged.
 //! - Otherwise, when the board's visible region is under the pointer, the
 //!   board owns the gesture — this covers board background and
 //!   non-scrolling frame content.
@@ -67,16 +75,22 @@ pub enum ScrollOwner {
     Inner(String),
 }
 
+/// One hovered inner scroller candidate: `(registry key, prepaint
+/// sequence, overflow mode, effective max offset)`. The sequence records
+/// paint order (higher = later painted = topmost); the max offset is
+/// `(x, y)` in px (>= 0 per axis), read from the registry entry's
+/// effective max offset ([`super::frame_plan::FrameScrollEntry`]) at
+/// event time.
+pub type InnerCandidate = (String, u64, OverflowMode, (f32, f32));
+
 /// Select the single owner of a scroll gesture.
 ///
 /// `board_hovered` is whether the board scroll area's visible region
 /// contains the event position (GPUI hit test). `hovered_inners` lists
-/// the inner frame scrollers whose visible regions contain the position,
-/// as `(registry key, prepaint sequence, overflow mode)` tuples; the
-/// sequence records paint order (higher = later painted = topmost).
-/// `delta_x`/`delta_y` are the pixel deltas of the gesture.
-/// Clipping and z-order are already resolved by GPUI's hit test before
-/// this function runs, so this policy is pure:
+/// the inner frame scrollers whose visible regions contain the position
+/// (see [`InnerCandidate`]). `delta_x`/`delta_y` are the pixel deltas of
+/// the gesture. Clipping and z-order are already resolved by GPUI's hit
+/// test before this function runs, so this policy is pure:
 ///
 /// - with `zoom_modifier` (Ctrl/Cmd + wheel) the board owns the gesture,
 ///   but only while its visible region is under the pointer;
@@ -86,13 +100,18 @@ pub enum ScrollOwner {
 ///   vertical-only scrollers ignore horizontal pans and horizontal-only
 ///   scrollers ignore vertical pans. Such incompatible scrollers are
 ///   skipped, and the board owns the gesture instead;
+/// - zero-range rule: a candidate whose effective max offset is zero on
+///   the gesture's primary axis cannot move, so it is skipped like an
+///   incompatible one — selection falls through to the next candidate
+///   (an outer scrollable ancestor) or to the board. A scroller with a
+///   real range on the primary axis keeps topmost-wins;
 /// - otherwise the board owns the gesture while its visible region is
 ///   under the pointer;
 /// - otherwise there is no owner (`None`) and the event propagates.
 pub fn select_owner(
     zoom_modifier: bool,
     board_hovered: bool,
-    hovered_inners: &[(String, u64, OverflowMode)],
+    hovered_inners: &[InnerCandidate],
     delta_x: f32,
     delta_y: f32,
 ) -> Option<ScrollOwner> {
@@ -105,20 +124,36 @@ pub fn select_owner(
     let primary_horizontal = delta_x.abs() > delta_y.abs();
     // Walk hovered inners from topmost (highest sequence) to bottommost,
     // picking the first one whose overflow axis can handle the primary
-    // axis of the delta. Single-axis scrollers are skipped when the
-    // primary axis is orthogonal to their scroll axis.
-    let mut sorted: Vec<&(String, u64, OverflowMode)> = hovered_inners.iter().collect();
-    sorted.sort_by_key(|(_, sequence, _)| std::cmp::Reverse(*sequence));
-    for (key, _, mode) in sorted {
+    // axis of the delta AND that has a real scroll range on that axis.
+    // Single-axis scrollers are skipped when the primary axis is
+    // orthogonal to their scroll axis; zero-range scrollers are skipped
+    // because they cannot consume the gesture (the event would be
+    // swallowed with no movement, blocking the board pan).
+    let mut sorted: Vec<&InnerCandidate> = hovered_inners.iter().collect();
+    sorted.sort_by_key(|(_, sequence, _, _)| std::cmp::Reverse(*sequence));
+    for (key, _, mode, max_offset) in sorted {
         let can_handle = match mode {
             OverflowMode::ScrollBoth => true,
             OverflowMode::ScrollY => !primary_horizontal,
             OverflowMode::ScrollX => primary_horizontal,
             OverflowMode::ClipBoth => false,
         };
-        if can_handle {
-            return Some(ScrollOwner::Inner(key.clone()));
+        if !can_handle {
+            continue;
         }
+        // The axis the owner would actually move: single-axis scrollers
+        // passed the compatibility check above, and a both-axes scroller
+        // moves only the primary axis (`native_axis_delta` zeroes the
+        // smaller component), so the primary axis is the gesture axis.
+        let range = if primary_horizontal {
+            max_offset.0
+        } else {
+            max_offset.1
+        };
+        if range <= 0.0 {
+            continue;
+        }
+        return Some(ScrollOwner::Inner(key.clone()));
     }
     board_hovered.then_some(ScrollOwner::Board)
 }
@@ -197,8 +232,18 @@ pub fn clamped_offset(offset: (f32, f32), delta: (f32, f32), max: (f32, f32)) ->
 mod tests {
     use super::*;
 
-    fn inner(key: &str, sequence: u64, mode: OverflowMode) -> (String, u64, OverflowMode) {
-        (key.to_string(), sequence, mode)
+    fn inner(key: &str, sequence: u64, mode: OverflowMode) -> InnerCandidate {
+        // A scroller with a real range on both axes (100px each).
+        (key.to_string(), sequence, mode, (100.0, 100.0))
+    }
+
+    fn inner_with_max(
+        key: &str,
+        sequence: u64,
+        mode: OverflowMode,
+        max_offset: (f32, f32),
+    ) -> InnerCandidate {
+        (key.to_string(), sequence, mode, max_offset)
     }
 
     // --- owner selection (visible hit-test results are the inputs) ---
@@ -415,6 +460,110 @@ mod tests {
             select_owner(false, true, &inners, 0.0, -30.0),
             Some(ScrollOwner::Board),
             "ClipBoth scrollers never capture gestures"
+        );
+    }
+
+    // --- zero-range rule: an owner that cannot move must not consume ---
+
+    #[test]
+    fn zero_range_inner_on_gesture_axis_falls_through_to_board() {
+        // A vertical scroller whose content fits its viewport (max y = 0)
+        // must not swallow the wheel: the board pans instead.
+        let inners = [inner_with_max("flat", 1, OverflowMode::ScrollY, (0.0, 0.0))];
+        assert_eq!(
+            select_owner(false, true, &inners, 0.0, -30.0),
+            Some(ScrollOwner::Board),
+            "zero-range scroller does not consume; the board owns the gesture"
+        );
+    }
+
+    #[test]
+    fn zero_range_inner_without_board_selects_none() {
+        let inners = [inner_with_max("flat", 1, OverflowMode::ScrollY, (0.0, 0.0))];
+        assert_eq!(
+            select_owner(false, false, &inners, 0.0, -30.0),
+            None,
+            "no ranged owner and no board under the pointer: propagates"
+        );
+    }
+
+    #[test]
+    fn zero_range_topmost_falls_through_to_ranged_lower_inner() {
+        // The topmost scroller is zero-range; the outer ancestor below it
+        // has a real range and owns the gesture (scroll chaining through
+        // owner selection, not event propagation).
+        let inners = [
+            inner_with_max("outer", 1, OverflowMode::ScrollY, (0.0, 50.0)),
+            inner_with_max("flat-top", 2, OverflowMode::ScrollY, (0.0, 0.0)),
+        ];
+        assert_eq!(
+            select_owner(false, true, &inners, 0.0, -30.0),
+            Some(ScrollOwner::Inner("outer".to_string())),
+            "skip the zero-range topmost, pick the ranged ancestor below"
+        );
+    }
+
+    #[test]
+    fn zero_range_on_orthogonal_axis_still_owns() {
+        // A both-axes scroller with range only on y still owns a vertical
+        // gesture; the same scroller cannot own a horizontal one.
+        let inners = [inner_with_max(
+            "y-only-range",
+            1,
+            OverflowMode::ScrollBoth,
+            (0.0, 50.0),
+        )];
+        assert_eq!(
+            select_owner(false, true, &inners, 0.0, -30.0),
+            Some(ScrollOwner::Inner("y-only-range".to_string())),
+            "vertical gesture over a scroller with vertical range"
+        );
+        assert_eq!(
+            select_owner(false, true, &inners, 30.0, 0.0),
+            Some(ScrollOwner::Board),
+            "horizontal gesture: the x range is zero, the board owns"
+        );
+        let inners = [inner_with_max(
+            "x-only-range",
+            1,
+            OverflowMode::ScrollBoth,
+            (50.0, 0.0),
+        )];
+        assert_eq!(
+            select_owner(false, true, &inners, 0.0, -30.0),
+            Some(ScrollOwner::Board),
+            "vertical gesture: the y range is zero, the board owns"
+        );
+        assert_eq!(
+            select_owner(false, true, &inners, 30.0, 0.0),
+            Some(ScrollOwner::Inner("x-only-range".to_string())),
+            "horizontal gesture over a scroller with horizontal range"
+        );
+    }
+
+    #[test]
+    fn zero_range_horizontal_scroller_skips_horizontal_gesture() {
+        let inners = [inner_with_max(
+            "flat-x",
+            1,
+            OverflowMode::ScrollX,
+            (0.0, 0.0),
+        )];
+        assert_eq!(
+            select_owner(false, true, &inners, 30.0, 0.0),
+            Some(ScrollOwner::Board),
+            "zero x range: a horizontal wheel pan goes to the board"
+        );
+    }
+
+    #[test]
+    fn zoom_modifier_ignores_inner_range() {
+        // The zoom path never consults inner candidates, ranged or not.
+        let inners = [inner_with_max("flat", 1, OverflowMode::ScrollY, (0.0, 0.0))];
+        assert_eq!(
+            select_owner(true, true, &inners, 0.0, -30.0),
+            Some(ScrollOwner::Board),
+            "Ctrl/Cmd + wheel keeps board zoom precedence"
         );
     }
 

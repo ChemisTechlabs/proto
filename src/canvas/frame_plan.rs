@@ -4679,13 +4679,15 @@ mod tests {
             "No JavaScript · No animations · Follows system dark mode"
         );
 
-        // table instance: the head repeat resolves `@props.columns` (five
-        // literal columns); the instance's appended row repeat expands over
-        // `@data.members` (five rows).
+        // table instance: the static head row (five literal columns with
+        // explicit widths — per-column geometry is inexpressible inside a
+        // repeat, so the head lives on the instance, not the component);
+        // the instance's appended row repeat expands over `@data.members`
+        // (five rows).
         let table_path = "root/main/content/sec-tables/d-members/d-members-body/t";
         let table = find_render(&plan, table_path).expect("table expansion");
         assert_eq!(table.children.len(), 6, "head + five repeated rows");
-        let head = find_render(&plan, &format!("{table_path}/head")).expect("table head");
+        let head = find_render(&plan, &format!("{table_path}/d-members-head")).expect("table head");
         assert_eq!(head.children.len(), 5);
         let col_contents: Vec<&str> = head
             .children
@@ -4703,10 +4705,12 @@ mod tests {
         );
 
         // The first row's nested badge instance (prop `label: "@m.status"`)
-        // expands with the repeat alias resolved in the instance scope.
+        // expands with the repeat alias resolved in the instance scope; the
+        // badge cell sits in its fixed-width wrapper (the cell geometry
+        // keeps the columns aligned across head and rows).
         let row_badge = find_render(
             &plan,
-            &format!("{table_path}/d-members-row[str:ana.ribeiro@fictional.io]/c4"),
+            &format!("{table_path}/d-members-row[str:ana.ribeiro@fictional.io]/c4-box/c4"),
         )
         .expect("row badge expansion");
         assert_eq!(row_badge.children.len(), 2, "dot visible + label");
@@ -5155,7 +5159,7 @@ mod tests {
         // table component's head carries `$border.strong-2px-bottom`.
         let head = find_render(
             &plan,
-            "root/main/content/sec-tables/d-members/d-members-body/t/head",
+            "root/main/content/sec-tables/d-members/d-members-body/t/d-members-head",
         )
         .expect("table head");
         let border = head.paint.border.as_ref().expect("border");
@@ -5183,6 +5187,216 @@ mod tests {
             let border = row.paint.border.as_ref().expect("border");
             assert_eq!(border.color, rgb(0xd8dee6), "{key}"); // $border.subtle-bottom
             assert_eq!(border.widths, [0.0, 0.0, 1.0, 0.0], "{key}");
+        }
+
+        // `.topbar` border-bottom 1px var(--border): bottom-only
+        // (`$border.subtle-bottom`).
+        let topbar = find_render(&plan, "root/main/topbar").expect("topbar");
+        let border = topbar.paint.border.as_ref().expect("border");
+        assert_eq!(border.color, rgb(0xd8dee6)); // $border.subtle-bottom
+        assert_eq!(border.widths, [0.0, 0.0, 1.0, 0.0], "topbar");
+
+        // `.footer` border-top 1px var(--border): top-only (the new
+        // `$border.subtle-top`).
+        let footer = find_render(&plan, "root/main/footer").expect("footer");
+        let border = footer.paint.border.as_ref().expect("border");
+        assert_eq!(border.color, rgb(0xd8dee6)); // $border.subtle-top
+        assert_eq!(border.widths, [1.0, 0.0, 0.0, 0.0], "footer");
+
+        // `.card-header` border-bottom 1px / `.card-footer` border-top 1px
+        // var(--border) — the modal head/foot reuse the same classes (CSS
+        // `.modal .modal-head`/`.modal-foot` paint the same sides).
+        let cards = "root/main/content/sec-cards/d-cards/d-cards-body";
+        let card_head =
+            find_render(&plan, &format!("{cards}/card2/card2-head")).expect("card header");
+        let border = card_head.paint.border.as_ref().expect("border");
+        assert_eq!(border.color, rgb(0xd8dee6)); // $border.subtle-bottom
+        assert_eq!(border.widths, [0.0, 0.0, 1.0, 0.0], "card-header");
+        let card_foot =
+            find_render(&plan, &format!("{cards}/card1/card1-foot")).expect("card footer");
+        let border = card_foot.paint.border.as_ref().expect("border");
+        assert_eq!(border.color, rgb(0xd8dee6)); // $border.subtle-top
+        assert_eq!(border.widths, [1.0, 0.0, 0.0, 0.0], "card-footer");
+
+        // `.table th, .table td` border-bottom 1px var(--border): every
+        // repeated row carries `$border.subtle-bottom` (the CSS
+        // `:last-child` removal is inexpressible — documented).
+        let table_row = find_render(
+            &plan,
+            "root/main/content/sec-tables/d-members/d-members-body/t/d-members-row[str:ana.ribeiro@fictional.io]",
+        )
+        .expect("table row");
+        let border = table_row.paint.border.as_ref().expect("border");
+        assert_eq!(border.color, rgb(0xd8dee6)); // $border.subtle-bottom
+        assert_eq!(border.widths, [0.0, 0.0, 1.0, 0.0], "table-row");
+
+        // `.tooltip` border-bottom 1px dotted var(--muted): bottom-only
+        // dotted (the new `$border.dotted-bottom`), never a full-perimeter
+        // dotted outline.
+        let tooltip = find_render(
+            &plan,
+            "root/main/content/sec-misc/d-tooltip/d-tooltip-body/d-tooltip-p",
+        )
+        .expect("tooltip text");
+        let border = tooltip.paint.border.as_ref().expect("border");
+        assert_eq!(border.color, rgb(0x5d6a78)); // $border.dotted-bottom
+        assert_eq!(border.widths, [0.0, 0.0, 1.0, 0.0], "tooltip");
+    }
+
+    #[test]
+    fn catalog_fixture_nav_and_spacing_fidelity() {
+        // Proof over the real fixture: the sidebar nav links plan
+        // left-aligned (CSS `.nav a` is a left-aligned block; the engine
+        // button default is justify center, so the `nav-link` class
+        // declares `style.justify: start`, which sits above the props and
+        // the primitive defaults in the cascade), the nav group carries no
+        // gap (CSS has none between links), and the CSS bottom-only margins
+        // plan as explicit edge arrays — never `Spacing::All` expansion.
+        let (workspace, themes) = example_project("component_catalog_proto");
+        let frame = frame_of(&workspace, "catalog.frame.json");
+        let ctx = EvalContext::new(&workspace, &themes, "catalog.frame.json", frame, None);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "catalog", &mut diags);
+
+        // Nav link button: justify start from the class cascade.
+        let nav_link = find_render(
+            &plan,
+            "root/sidebar/nav/nav-group[str:Layouts]/nav-link[str:layouts]",
+        )
+        .expect("nav link");
+        let layout = nav_link.layout.as_ref().expect("box layout");
+        assert_eq!(layout.justify, Justify::Start, "nav-link justify");
+
+        // Nav group: zero gap between the section label and the links.
+        let nav_group =
+            find_render(&plan, "root/sidebar/nav/nav-group[str:Layouts]").expect("nav group");
+        let layout = nav_group.layout.as_ref().expect("box layout");
+        assert_eq!(layout.gap, Some(0.0), "nav-group gap");
+
+        // Accordion summaries: fill-width ghost buttons whose CSS rule is
+        // `justify-content: space-between` — the label paints at start.
+        let acc = "root/main/content/sec-navigation/d-accordion/d-accordion-body/acc";
+        for path in ["item1/item1-q1", "item2/item2-q2", "item3/q3"] {
+            let button = find_render(&plan, &format!("{acc}/{path}"))
+                .unwrap_or_else(|| panic!("{path} plans"));
+            let layout = button.layout.as_ref().expect("box layout");
+            assert_eq!(layout.justify, Justify::Start, "{path} justify");
+        }
+
+        // `.demo` margin-bottom 18px: the demo component root plans
+        // bottom-only edges.
+        let demo =
+            find_render(&plan, "root/main/content/sec-typography/d-quote").expect("demo instance");
+        let layout = demo.layout.as_ref().expect("box layout");
+        assert_eq!(layout.margin, [0.0, 0.0, 18.0, 0.0], "demo margin");
+
+        // `.section` margin-bottom 44px.
+        let section =
+            find_render(&plan, "root/main/content/sec-typography").expect("section instance");
+        let layout = section.layout.as_ref().expect("box layout");
+        assert_eq!(layout.margin, [0.0, 0.0, 44.0, 0.0], "section margin");
+
+        // `.field` margin-bottom 16px.
+        let field = find_render(
+            &plan,
+            "root/main/content/sec-forms/d-form/d-form-body/f-name",
+        )
+        .expect("field instance");
+        let layout = field.layout.as_ref().expect("box layout");
+        assert_eq!(layout.margin, [0.0, 0.0, 16.0, 0.0], "field margin");
+
+        // The `.mt` full-width button: margin-top 16px only.
+        let full_width = find_render(
+            &plan,
+            "root/main/content/sec-buttons/d-states/d-states-body/d-states-b3",
+        )
+        .expect("full-width button");
+        let layout = full_width.layout.as_ref().expect("box layout");
+        assert_eq!(layout.margin, [16.0, 0.0, 0.0, 0.0], "mt margin");
+
+        // `.content` flex:1: main and content plan height fill, so the
+        // content scroller's viewport is constrained (the driver test
+        // `catalog_content_scroller_has_positive_vertical_range_production`
+        // proves the positive range on the real window).
+        let main = find_render(&plan, "root/main").expect("main");
+        assert_eq!(main.height, SizeSpec::Fill, "main height");
+        let content = find_render(&plan, "root/main/content").expect("content");
+        assert_eq!(content.height, SizeSpec::Fill, "content height");
+    }
+
+    #[test]
+    fn catalog_fixture_tables_plan_aligned_fixed_width_columns() {
+        // Proof over the real fixture: every table's head row and data rows
+        // carry the SAME explicit per-column widths (columns align across
+        // head and rows), the badge cells sit in fixed-width wrappers, and
+        // the wrap plans `align: start` + `scroll: horizontal` so the rows
+        // hug their (wider-than-viewport) content width and the horizontal
+        // scrollbar engages — the driver test
+        // `catalog_table_scrollers_have_positive_horizontal_range_production`
+        // proves the positive range on the real window.
+        let (workspace, themes) = example_project("component_catalog_proto");
+        let frame = frame_of(&workspace, "catalog.frame.json");
+        let ctx = EvalContext::new(&workspace, &themes, "catalog.frame.json", frame, None);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "catalog", &mut diags);
+
+        // (table path, head id, first row path, expected column widths)
+        let cases: [(&str, &str, &str, &[f32]); 4] = [
+            (
+                "root/main/content/sec-tables/d-members/d-members-body/t",
+                "d-members-head",
+                "d-members-row[str:ana.ribeiro@fictional.io]",
+                &[200.0, 220.0, 300.0, 160.0, 120.0],
+            ),
+            (
+                "root/main/content/sec-tables/d-orders/d-orders-body/d-orders-t",
+                "d-orders-head",
+                "d-orders-row[str:#1042]",
+                &[180.0, 260.0, 220.0, 220.0, 200.0],
+            ),
+            (
+                "root/main/content/sec-tables/d-invoices/d-invoices-body/d-invoices-t",
+                "d-invoices-head",
+                "d-invoices-row[str:INV-2025-011]",
+                &[180.0, 220.0, 160.0, 160.0, 160.0, 160.0],
+            ),
+            (
+                "root/main/content/sec-tables/d-products/d-products-body/d-products-t",
+                "d-products-head",
+                "d-products-row[str:SKU-8801]",
+                &[
+                    140.0, 260.0, 160.0, 140.0, 100.0, 100.0, 160.0, 160.0, 160.0, 200.0,
+                ],
+            ),
+        ];
+        for (table_path, head_id, row_path, widths) in cases {
+            // The wrap: horizontal scroll + align start (children hug their
+            // content width instead of cross-axis stretching).
+            let table = find_render(&plan, table_path).expect("table wrap");
+            let layout = table.layout.as_ref().expect("box layout");
+            assert_eq!(layout.scroll, Scroll::Horizontal, "{table_path} scroll");
+            assert_eq!(layout.align, Align::Start, "{table_path} align");
+
+            // Head columns carry the explicit widths.
+            let head = find_render(&plan, &format!("{table_path}/{head_id}")).expect("table head");
+            assert_eq!(head.children.len(), widths.len(), "{head_id} columns");
+            for (child, expected) in head.children.iter().zip(widths.iter()) {
+                let NodePlan::Node(col) = child else {
+                    panic!("expected a column text, got {child:?}")
+                };
+                assert_eq!(col.width, SizeSpec::Fixed(*expected), "{head_id} col");
+            }
+
+            // Row cells carry the same widths (badge cells through their
+            // fixed-width wrapper), so columns align across head and rows.
+            let row = find_render(&plan, &format!("{table_path}/{row_path}")).expect("table row");
+            assert_eq!(row.children.len(), widths.len(), "{row_path} cells");
+            for (child, expected) in row.children.iter().zip(widths.iter()) {
+                let NodePlan::Node(cell) = child else {
+                    panic!("expected a cell, got {child:?}")
+                };
+                assert_eq!(cell.width, SizeSpec::Fixed(*expected), "{row_path} cell");
+            }
         }
     }
 

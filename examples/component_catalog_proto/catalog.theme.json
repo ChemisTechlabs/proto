@@ -160,6 +160,18 @@
               "style": "dotted"
             }
           },
+          "dotted-bottom": {
+            "$value": {
+              "color": "#5d6a78",
+              "width": "0px",
+              "style": "dotted",
+              "sides": {
+                "bottom": {
+                  "width": "1px"
+                }
+              }
+            }
+          },
           "info": {
             "$value": {
               "color": "#2f8fc4",
@@ -212,6 +224,18 @@
               "style": "solid"
             }
           },
+          "subtle-2px": {
+            "$value": {
+              "color": "#d8dee6",
+              "width": "0px",
+              "style": "solid",
+              "sides": {
+                "bottom": {
+                  "width": "2px"
+                }
+              }
+            }
+          },
           "subtle-bottom": {
             "$value": {
               "color": "#d8dee6",
@@ -224,14 +248,14 @@
               }
             }
           },
-          "subtle-2px": {
+          "subtle-top": {
             "$value": {
               "color": "#d8dee6",
               "width": "0px",
               "style": "solid",
               "sides": {
-                "bottom": {
-                  "width": "2px"
+                "top": {
+                  "width": "1px"
                 }
               }
             }
