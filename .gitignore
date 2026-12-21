@@ -49,6 +49,9 @@ nbproject/private/
 # VCS metadata (colocated Jujutsu)
 .jj/
 
+# JJ workspaces created inside the repo (jj workspace add .workspaces/<name>)
+.workspaces/
+
 # OS junk
 .DS_Store
 Thumbs.db
