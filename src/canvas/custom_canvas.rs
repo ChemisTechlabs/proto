@@ -77,16 +77,20 @@
 //! opacity, per-box border-inset overflow clipping and — since item 5 —
 //! INNER SCROLLING with native gpui-base scrollbars routed through the
 //! Wave A2 scroll router; text leaves support multiline
-//! content and font weight/family. No images or SVG; the interactive
-//! primitives other than `button`, `text_input` and `select` (checkbox,
-//! radio, switch, slider) and overlays render as identified placeholders.
+//! content and font weight/family. No images or SVG; `image` and
+//! `overlay` (Wave 13) render as identified placeholders.
 //! Component instances expand in the shared planner (Wave 11) BEFORE
 //! conversion, and `button` plans as a box render plus its label text
 //! child or free children while `text_input`/`select` plan as a chrome
 //! box render plus a synthetic content text child (the bound initial
 //! value or the placeholder) — all of them convert through the existing
 //! box/text arms below, so no new [`ProtoNode`] shapes or walker arms
-//! exist for them. `NodePlan::Placeholder` converts to
+//! exist for them. `checkbox`/`radio`/`switch`/`slider` (the
+//! composite-controls step) plan as a row box plus synthetic indicator
+//! shape children (box + glyph, circle + dot, track + offset knob via
+//! the existing stack wrapper, fill + thumb + remainder tiling via the
+//! `SizeSpec::FillProportion` grow factor) — likewise converted through
+//! the existing arms. `NodePlan::Placeholder` converts to
 //! identified content (never a silent skip), and a hidden root renders
 //! an empty placement. Conversion is TOTAL: the only `None` conversion
 //! result is `NodePlan::Hidden`, which the planner filters out of child
@@ -1626,7 +1630,12 @@ fn proto_gradient_background(
 /// the cross axis becomes `align_self: stretch`, in a grid cell leaves
 /// the width to the cell track (a fill height stretches across the row),
 /// in a stack becomes `size_full()` (100% on both axes), and under a
-/// leaf parent applies nothing.
+/// leaf parent applies nothing. `FillProportion(factor)` is the slider's
+/// fill/remainder tiling (`frame_plan::plan_slider`): on a flex parent's
+/// main axis a grow factor with zero basis, so the layout engine
+/// resolves `factor × free space` at layout time — the planner never
+/// needs the resolved width; anywhere else it has no meaning and the
+/// child hugs, like `Hug`.
 fn apply_size(style: &mut Style, spec: &SizeSpec, horizontal: bool, parent: &ParentCtx) {
     match spec {
         SizeSpec::Fixed(v) => {
@@ -1634,6 +1643,15 @@ fn apply_size(style: &mut Style, spec: &SizeSpec, horizontal: bool, parent: &Par
                 style.size.width = Length::from(px(*v));
             } else {
                 style.size.height = Length::from(px(*v));
+            }
+        }
+        SizeSpec::FillProportion(factor) => {
+            if let ParentCtx::Flex { main_horizontal } = parent {
+                let is_main = horizontal == *main_horizontal;
+                if is_main {
+                    style.flex_grow = *factor;
+                    style.flex_basis = Length::Definite(DefiniteLength::Fraction(0.0));
+                }
             }
         }
         SizeSpec::Fill => match parent {
@@ -4267,6 +4285,51 @@ mod tests {
             "the row main-axis context must pass through the layout-less parent"
         );
         assert_eq!(fill.style.align_self, None);
+    }
+
+    #[test]
+    fn fill_proportion_converts_to_a_flex_grow_factor_on_the_main_axis() {
+        // The slider's fill/remainder tiling (frame_plan::plan_slider):
+        // a grow factor with zero basis on a flex main axis, so the
+        // layout engine resolves `factor × free space` at layout time;
+        // anywhere else the proportion has no meaning and the child
+        // hugs, like `Hug`.
+        let mut fill = box_plan("root/row/fill", 0.0, 4.0, Layout::Row, None, vec![]);
+        fill.width = SizeSpec::FillProportion(0.25);
+        fill.height = SizeSpec::Hug;
+        let row = box_plan(
+            "root/row",
+            200.0,
+            14.0,
+            Layout::Row,
+            None,
+            vec![NodePlan::Node(fill)],
+        );
+        let Some(ProtoNode::Box(row)) = plan_to_proto_in(&NodePlan::Node(row), &col_parent(), 1.0)
+        else {
+            panic!("row must convert");
+        };
+        let ProtoNode::Box(fill) = &row.children[0] else {
+            panic!("fill must convert to a box");
+        };
+        assert_eq!(fill.style.flex_grow, 0.25);
+        assert_eq!(
+            fill.style.flex_basis,
+            Length::Definite(DefiniteLength::Fraction(0.0))
+        );
+        // Cross axis: no meaning — the height stays auto (hug).
+        assert_eq!(fill.style.size.height, Length::Auto);
+
+        // Outside a flex parent the proportion hugs like `Hug`.
+        let mut alone = box_plan("root/alone", 0.0, 4.0, Layout::Row, None, vec![]);
+        alone.width = SizeSpec::FillProportion(0.5);
+        let Some(ProtoNode::Box(alone)) =
+            plan_to_proto_in(&NodePlan::Node(alone), &ParentCtx::Viewport, 1.0)
+        else {
+            panic!("alone must convert");
+        };
+        assert_eq!(alone.style.flex_grow, 0.0);
+        assert_eq!(alone.style.size.width, Length::Auto);
     }
 
     #[test]

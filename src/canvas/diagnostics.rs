@@ -77,9 +77,8 @@ pub enum DiagnosticKind {
     TypeMismatch,
     /// A style value of the wrong shape for its key (bad enum literal).
     InvalidEnumValue,
-    /// A node type with no renderer (the interactive primitives other
-    /// than button/text_input/select, image, overlay — Waves 12-13 — or
-    /// an unknown component name).
+    /// A node type with no renderer (`image`, overlay — Wave 13 — or an
+    /// unknown component name).
     UnsupportedNodeType,
     /// A stack child `position.anchor` naming anything other than the
     /// stack node itself: identified and the default center anchor applies
@@ -100,10 +99,12 @@ pub enum DiagnosticKind {
     /// `justify` on a `grid` container): identified instead of silently
     /// ignored; the normative grid documentation is unchanged.
     UnsupportedLayoutProp,
-    /// An interactive primitive declares neither children nor its
-    /// convenience `label` prop: it paints an empty box (the label-vs-
+    /// An interactive primitive misses its required content: it declares
+    /// neither children nor its convenience `label` prop (it paints the
+    /// indicator/chrome only), or a required prop is absent entirely
+    /// (radio `group`/`value` — it paints unchecked). The label-vs-
     /// children semantics are recorded at the planner, e.g.
-    /// `frame_plan::plan_button`).
+    /// `frame_plan::plan_button`.
     MissingPrimitiveContent,
     /// DEFENSIVE totality guard of the custom canvas engine (the sole
     /// canvas content engine since the legacy Div emitter was removed):

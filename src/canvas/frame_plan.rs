@@ -46,15 +46,17 @@
 //! Unsupported or unresolved input never panics and never silently turns
 //! supported structural content into a rect-only label:
 //!
-//! - unsupported node types (the interactive primitives other than
-//!   `button`, `text_input` and `select` — `checkbox`, `radio`, `switch`,
-//!   `slider` — plus `image` and `overlay`, Waves 12-13) render an
+//! - unsupported node types (`image` and `overlay`, Wave 13) render an
 //!   identified placeholder and record
 //!   [`DiagnosticKind::UnsupportedNodeType`]; `button` plans as a real
 //!   box plus its label text or free children (see [`plan_button`]);
 //!   `text_input` and `select` plan as a chrome box plus a synthetic
 //!   content text child — the bound initial value or the placeholder
-//!   (see [`plan_text_input`], [`plan_select`]);
+//!   (see [`plan_text_input`], [`plan_select`]); `checkbox`, `radio`,
+//!   `switch` and `slider` plan as a row box plus synthetic indicator
+//!   shape children — box + glyph, circle + dot, track + offset knob,
+//!   track tiling + thumb (see [`plan_checkbox`], [`plan_radio`],
+//!   [`plan_switch`], [`plan_slider`]);
 //! - component instances (Wave 11) expand into their component subtree
 //!   ([`super::eval_components`]); an UNKNOWN component name keeps the
 //!   identified placeholder with [`DiagnosticKind::UnsupportedNodeType`],
@@ -78,11 +80,9 @@
 //!   declared positions are never clamped.
 //!
 //! Wave A2 (single-owner scroll routing) landed; Wave 11 frame
-//! states/breakpoints, the remaining interactive primitives
-//! (`checkbox`, `radio`, `switch`, `slider` — Wave 12) and Wave 13
-//! (images/overlay/assets) are out of scope; the fallbacks above
-//! identify exactly that. `button` paints since the primitive-defaults
-//! step: its built-in base measures live in
+//! states/breakpoints and Wave 13 (images/overlay/assets) are out of
+//! scope; the fallbacks above identify exactly that. `button` paints
+//! since the primitive-defaults step: its built-in base measures live in
 //! [`super::primitive_defaults`] and wire in as the bottom cascade layer
 //! ([`super::presentation`]) plus the planner layout defaulting
 //! ([`plan_button`]). `text_input` and `select` paint since the
@@ -90,22 +90,31 @@
 //! INITIAL values ([`super::eval_nodes::InitialControlState`]), no
 //! events and no hover/focus states; their built-in chrome is the shared
 //! `.input` rule of [`super::primitive_defaults`], planned through
-//! [`plan_leaf_control`].
+//! [`plan_leaf_control`]. `checkbox`, `radio`, `switch` and `slider`
+//! paint since the composite-controls step — static initial paint only,
+//! same binding policy: each plans as a row box (built-in layout
+//! defaults of [`super::primitive_defaults`]) whose indicator shapes are
+//! synthetic child boxes planned here ([`plan_checkbox`], [`plan_radio`],
+//! [`plan_switch`], [`plan_slider`]); the slider look is an engine
+//! approximation (the IR carried no measures for it — documented at
+//! [`plan_slider`]).
 
 use super::OwnerHitState;
 use super::diagnostics::{DiagnosticKind, RenderDiagnostic, RenderDiagnostics, join_node_path};
 use super::eval::{EvalContext, EvalScope, child_path, repeat_item_path};
 use super::eval_nodes::{InitialControlState, Visibility};
 use super::presentation::{
-    Background, BorderLineStyle, ResolvedGradient, ResolvedStyle, ScrollbarVisibility,
+    Background, BorderLineStyle, ResolvedBorder, ResolvedGradient, ResolvedStyle,
+    ScrollbarVisibility,
 };
 use super::primitive_defaults::{self, PrimitiveLayoutDefaults};
 use crate::primitives::{
-    Align, ButtonProps, ContainerProps, GridTrack, InputType, Justify, Layout, Measure, Number,
-    Scroll, SelectProps, Size, Sizing, Spacing, StackPosition, TextInputProps, Token,
+    Align, ButtonProps, CheckboxProps, ContainerProps, GridTrack, InputType, Justify, Layout,
+    Measure, Number, RadioProps, Scroll, SelectProps, Size, Sizing, SliderProps, Spacing,
+    StackPosition, SwitchProps, TextInputProps, Token,
 };
 use crate::primitives::{PrimitiveProps, Props};
-use crate::{IrValue, Node, NodeType, Prop, SelectItem, SelectOptions};
+use crate::{IrValue, Node, NodeType, Prop, SelectItem, SelectOptions, TokenError};
 use gpui_kit::base::ScrollbarMode;
 use gpui_kit::{BorderStyle, Rgba, ScrollHandle, rgb};
 
@@ -139,6 +148,15 @@ pub fn spacing_edges(values: &[f32]) -> [f32; 4] {
 pub enum SizeSpec {
     Fixed(f32),
     Fill,
+    /// A proportion of the flex parent's free main-axis space: a flex
+    /// grow factor with zero basis, so the layout engine resolves
+    /// `factor × free space` at layout time. Only meaningful on a flex
+    /// main axis (elsewhere the child hugs, like [`SizeSpec::Hug`]).
+    /// Introduced for the slider's fill/remainder tiling
+    /// ([`plan_slider`]): the fill proportion is known at plan time but
+    /// the pixel width is not, so the plan expresses the relationship
+    /// and the layout resolves it.
+    FillProportion(f32),
     Hug,
 }
 
@@ -392,8 +410,13 @@ pub struct NodeRender {
 /// border / radius / opacity) plus its convenience label text child or
 /// its free children; `TextInput` and `Select` plan as a chrome box plus
 /// a synthetic content text child (the bound initial value or the
-/// placeholder) — the conversion in `custom_canvas` maps all of them
-/// through the existing box/text arms, so no new paint-tree shapes exist.
+/// placeholder); `Checkbox`, `Radio`, `Switch` and `Slider` plan as a row
+/// box plus synthetic indicator shape children (box + glyph, circle +
+/// dot, track + offset knob, fill + thumb + remainder) — the conversion
+/// in `custom_canvas` maps all of them through the existing box/text/
+/// stack arms, so no new paint-tree shapes exist. The synthetic shape
+/// children themselves plan as [`RenderKind::Container`] boxes (or
+/// [`RenderKind::Text`] leaves for glyphs/labels).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RenderKind {
     Page,
@@ -402,6 +425,10 @@ pub enum RenderKind {
     Button,
     TextInput,
     Select,
+    Checkbox,
+    Radio,
+    Switch,
+    Slider,
 }
 
 /// The plan of one node position: either a renderable node, an identified
@@ -697,14 +724,69 @@ fn plan_node_once(
             id_prefix,
             diags,
         ),
+        NodeType::Checkbox => plan_checkbox(
+            ctx,
+            node,
+            scope,
+            path,
+            &element_id,
+            parent,
+            scale,
+            &style,
+            paint,
+            presentation.control(),
+            id_prefix,
+            diags,
+        ),
+        NodeType::Radio => plan_radio(
+            ctx,
+            node,
+            scope,
+            path,
+            &element_id,
+            parent,
+            scale,
+            &style,
+            paint,
+            presentation.control(),
+            id_prefix,
+            diags,
+        ),
+        NodeType::Switch => plan_switch(
+            ctx,
+            node,
+            scope,
+            path,
+            &element_id,
+            parent,
+            scale,
+            &style,
+            paint,
+            presentation.control(),
+            id_prefix,
+            diags,
+        ),
+        NodeType::Slider => plan_slider(
+            ctx,
+            node,
+            scope,
+            path,
+            &element_id,
+            parent,
+            scale,
+            &style,
+            paint,
+            presentation.control(),
+            id_prefix,
+            diags,
+        ),
         _ => {
             diags.push(RenderDiagnostic::new(
                 path,
                 Some(node.kind.clone()),
                 DiagnosticKind::UnsupportedNodeType,
                 format!(
-                    "`{}` has no renderer yet (the interactive primitives other than button, \
-                     text_input and select, image and overlay are Waves 12-13)",
+                    "`{}` has no renderer yet (image and overlay are Wave 13)",
                     node.kind
                 ),
             ));
@@ -1102,6 +1184,75 @@ impl<'a> BoxPropRefs<'a> {
             max_height: &props.max_height,
         }
     }
+
+    fn of_checkbox(props: &'a CheckboxProps) -> Self {
+        Self {
+            layout: &props.layout,
+            scroll: &props.scroll,
+            gap: &props.gap,
+            padding: &props.padding,
+            margin: &props.margin,
+            align: &props.align,
+            justify: &props.justify,
+            position: &props.position,
+            columns: &props.columns,
+            row_gap: &props.row_gap,
+            col_gap: &props.col_gap,
+            wrap: &props.wrap,
+            width: &props.width,
+            height: &props.height,
+            min_width: &props.min_width,
+            max_width: &props.max_width,
+            min_height: &props.min_height,
+            max_height: &props.max_height,
+        }
+    }
+
+    fn of_radio(props: &'a RadioProps) -> Self {
+        Self {
+            layout: &props.layout,
+            scroll: &props.scroll,
+            gap: &props.gap,
+            padding: &props.padding,
+            margin: &props.margin,
+            align: &props.align,
+            justify: &props.justify,
+            position: &props.position,
+            columns: &props.columns,
+            row_gap: &props.row_gap,
+            col_gap: &props.col_gap,
+            wrap: &props.wrap,
+            width: &props.width,
+            height: &props.height,
+            min_width: &props.min_width,
+            max_width: &props.max_width,
+            min_height: &props.min_height,
+            max_height: &props.max_height,
+        }
+    }
+
+    fn of_switch(props: &'a SwitchProps) -> Self {
+        Self {
+            layout: &props.layout,
+            scroll: &props.scroll,
+            gap: &props.gap,
+            padding: &props.padding,
+            margin: &props.margin,
+            align: &props.align,
+            justify: &props.justify,
+            position: &props.position,
+            columns: &props.columns,
+            row_gap: &props.row_gap,
+            col_gap: &props.col_gap,
+            wrap: &props.wrap,
+            width: &props.width,
+            height: &props.height,
+            min_width: &props.min_width,
+            max_width: &props.max_width,
+            min_height: &props.min_height,
+            max_height: &props.max_height,
+        }
+    }
 }
 
 /// The documented `page`/`container` box defaults
@@ -1113,6 +1264,7 @@ const CONTAINER_LAYOUT_DEFAULTS: PrimitiveLayoutDefaults = PrimitiveLayoutDefaul
     align: Align::Stretch,
     justify: Justify::Start,
     padding: [0.0; 4],
+    gap: None,
 };
 
 /// Plan a `page`/`container` box node.
@@ -1252,7 +1404,14 @@ fn plan_box_like(
         }
     };
 
-    let gap = plan_token_dimension(ctx, props.gap, scope, path, scale, diags);
+    // The built-in default gap applies only when the node declares NO
+    // gap prop; a declared-but-unresolvable ref keeps its diagnostic and
+    // no default, like every box default (the padding policy below).
+    let gap = if props.gap.is_some() {
+        plan_token_dimension(ctx, props.gap, scope, path, scale, diags)
+    } else {
+        defaults.gap.map(|v| scaled(v, scale))
+    };
     // The built-in default padding applies only when the node declares
     // NO padding prop; a declared-but-unresolvable ref keeps its
     // diagnostic and zero edges, like every box.
@@ -1714,6 +1873,17 @@ impl<'a> SizingPropRefs<'a> {
             max_height: &props.max_height,
         }
     }
+
+    fn of_slider(props: &'a SliderProps) -> Self {
+        Self {
+            width: &props.width,
+            height: &props.height,
+            min_width: &props.min_width,
+            max_width: &props.max_width,
+            min_height: &props.min_height,
+            max_height: &props.max_height,
+        }
+    }
 }
 
 /// A text_input props struct with every field absent (the empty-map
@@ -1726,6 +1896,24 @@ fn empty_text_input_props() -> TextInputProps {
 /// sentinel case): a select node with no `props` key is all-defaults.
 fn empty_select_props() -> SelectProps {
     serde_json::from_str("{}").expect("all select props fields are optional")
+}
+
+/// A checkbox props struct with every field absent (the empty-map
+/// sentinel case): a checkbox node with no `props` key is all-defaults.
+fn empty_checkbox_props() -> CheckboxProps {
+    serde_json::from_str("{}").expect("all checkbox props fields are optional")
+}
+
+/// A switch props struct with every field absent (the empty-map
+/// sentinel case): a switch node with no `props` key is all-defaults.
+fn empty_switch_props() -> SwitchProps {
+    serde_json::from_str("{}").expect("all switch props fields are optional")
+}
+
+/// A slider props struct with every field absent (the empty-map
+/// sentinel case): a slider node with no `props` key is all-defaults.
+fn empty_slider_props() -> SliderProps {
+    serde_json::from_str("{}").expect("all slider props fields are optional")
 }
 
 /// The painted string of a bound control value: a string paints raw;
@@ -1838,22 +2026,25 @@ fn plan_placeholder_content(
 
 /// The shared leaf-control planner: a chrome box (the post-cascade
 /// paint, whose base layer is the built-in defaults of
-/// [`super::primitive_defaults`]) plus the synthetic content child.
+/// [`super::primitive_defaults`]) plus its synthetic content children.
 ///
-/// `text_input`/`select` carry no box prop block, so the box render is
-/// built here from the per-primitive layout defaults: `style.align` /
-/// `style.justify` sit above the defaults (the same cascade position
-/// [`plan_box_like`] gives them), the padding default applies (leaves
-/// declare no padding prop), and the sizing props resolve through the
-/// shared helpers. **Width defaults to FILL when unspecified** (recorded
-/// decision: the design reference's `.input` rule is `display: block;
-/// width: 100%` — inputs are block-level fill controls, not hug-content
-/// widgets, and the fixture inputs carry no width prop inside column
-/// field parents where fill stretches to the field width); height hugs.
-/// A declared sizing prop always wins. `min_height_default` (the
-/// multiline 96px) applies only when the node declares NO `min_height`
-/// prop — a declared-but-unresolvable ref keeps its diagnostic and no
-/// default, like every box default.
+/// `text_input`/`select`/`slider` carry no box prop block, so the box
+/// render is built here from the per-primitive layout defaults:
+/// `style.align` / `style.justify` sit above the defaults (the same
+/// cascade position [`plan_box_like`] gives them), the padding and gap
+/// defaults apply (leaves declare no padding/gap props), and the sizing
+/// props resolve through the shared helpers. **Width defaults to FILL
+/// when unspecified** (recorded decision: the design reference's
+/// `.input` rule is `display: block; width: 100%` — inputs are
+/// block-level fill controls, not hug-content widgets, and the fixture
+/// inputs carry no width prop inside column field parents where fill
+/// stretches to the field width); height hugs. A declared sizing prop
+/// always wins. `min_height_default` (the multiline 96px) applies only
+/// when the node declares NO `min_height` prop — a declared-but-
+/// unresolvable ref keeps its diagnostic and no default, like every box
+/// default. `content_children` are the control's synthetic children
+/// (the content text of `text_input`/`select`; the fill/thumb/remainder
+/// tiling of `slider`), planned before any declared children.
 #[allow(clippy::too_many_arguments)]
 fn plan_leaf_control(
     ctx: &EvalContext,
@@ -1869,7 +2060,7 @@ fn plan_leaf_control(
     sizing: SizingPropRefs,
     defaults: PrimitiveLayoutDefaults,
     min_height_default: Option<f32>,
-    content_child: Option<NodePlan>,
+    content_children: Vec<NodePlan>,
     id_prefix: &str,
     diags: &mut RenderDiagnostics,
 ) -> NodePlan {
@@ -1898,10 +2089,7 @@ fn plan_leaf_control(
     // rejects them); the renderer stays total and plans them under a
     // leaf parent context, below the control's own content. Hidden plans
     // are filtered like on every box.
-    let mut children: Vec<NodePlan> = Vec::new();
-    if let Some(content) = content_child {
-        children.push(content);
-    }
+    let mut children: Vec<NodePlan> = content_children;
     children.extend(
         node.children
             .iter()
@@ -1936,7 +2124,7 @@ fn plan_leaf_control(
         layout: Some(BoxRender {
             layout: defaults.layout,
             scroll: Scroll::None,
-            gap: None,
+            gap: defaults.gap.map(|v| scaled(v, scale)),
             padding: defaults.padding.map(|v| scaled(v, scale)),
             margin: [0.0; 4],
             align,
@@ -2078,7 +2266,7 @@ fn plan_text_input(
         SizingPropRefs::of_text_input(input),
         defaults,
         min_height_default,
-        content_child,
+        content_child.into_iter().collect(),
         id_prefix,
         diags,
     )
@@ -2337,7 +2525,870 @@ fn plan_select(
         SizingPropRefs::of_select(select),
         primitive_defaults::SELECT_LAYOUT_DEFAULTS,
         None,
-        content_child,
+        content_child.into_iter().collect(),
+        id_prefix,
+        diags,
+    )
+}
+
+// ------------------------------------------------------------------
+// Composite controls: checkbox + radio + switch + slider (static paint)
+// ------------------------------------------------------------------
+
+/// The frame-theme token resolver of one planning pass, bound to the
+/// effective theme ref — the same closure `presentation` wires for the
+/// cascade base. The composite controls' built-in shape defaults resolve
+/// through it with literal fallbacks (absent optional tokens silent,
+/// genuinely broken refs diagnosed — the [`super::primitive_defaults`]
+/// policy).
+fn frame_resolver<'c>(
+    ctx: &'c EvalContext<'_>,
+) -> impl Fn(&str) -> Result<IrValue, TokenError> + 'c {
+    move |token: &str| ctx.themes().resolve_token(ctx.theme_ref(), token)
+}
+
+/// Scale a resolved built-in border into a [`BorderPaint`].
+fn shape_border(border: &ResolvedBorder, scale: f32) -> BorderPaint {
+    BorderPaint {
+        color: border.color,
+        width: scaled(border.width, scale),
+        style: border.style,
+    }
+}
+
+/// A minimal box layout for a synthetic shape child: no scroll, gap,
+/// columns or wrap; the given layout/align/justify with logical-px
+/// padding and margin (scaled here, like every planned metric).
+fn shape_layout(
+    layout: Layout,
+    align: Align,
+    justify: Justify,
+    padding: [f32; 4],
+    margin: [f32; 4],
+    scale: f32,
+) -> BoxRender {
+    BoxRender {
+        layout,
+        scroll: Scroll::None,
+        gap: None,
+        padding: padding.map(|v| scaled(v, scale)),
+        margin: margin.map(|v| scaled(v, scale)),
+        align,
+        justify,
+        wrap: false,
+        columns: Vec::new(),
+        row_gap: None,
+        col_gap: None,
+    }
+}
+
+/// Build one synthetic shape child of a composite control (the indicator
+/// box, circle, dot, track, knob, fill, thumb, remainder): a painted box
+/// leaf at `<control path>/<shape>` with no text of its own.
+///
+/// Synthetic children carry no cascade of their own — their paint is the
+/// built-in defaults the planner resolved directly (the same policy as
+/// the leaf-control placeholder color), so classes/local style never
+/// repaint the indicator shapes; the control node's own cascade carries
+/// the label color and the disabled group opacity, which the paint
+/// engine accumulates down to every child at conversion. They convert
+/// through the existing box/text/stack arms — no new `ProtoNode` shapes
+/// or walker arms.
+#[allow(clippy::too_many_arguments)]
+fn plan_shape_child(
+    shape_path: &str,
+    id_prefix: &str,
+    width: SizeSpec,
+    height: SizeSpec,
+    paint: PaintPlan,
+    layout: Option<BoxRender>,
+    stack: Option<StackPlacement>,
+    children: Vec<NodePlan>,
+) -> NodePlan {
+    NodePlan::Node(NodeRender {
+        node_path: shape_path.to_string(),
+        element_id: namespaced_element_id(id_prefix, shape_path),
+        kind: RenderKind::Container,
+        paint,
+        width,
+        height,
+        min_width: None,
+        max_width: None,
+        min_height: None,
+        max_height: None,
+        text: None,
+        layout,
+        stack,
+        children,
+    })
+}
+
+/// Build the synthetic convenience-label child of a toggle control
+/// (`checkbox`/`switch`): a text leaf at `<control path>/label` carrying
+/// the control's resolved (post-cascade, scaled) color — the cascade
+/// base sets `$color.text`, so a class/local style repaints the label
+/// per key, like on a button — with the built-in control label font size
+/// ([`primitive_defaults::CONTROL_LABEL_FONT_SIZE`], the `.choice`
+/// rule's 0.92rem) as the per-key fallback. No weight/line-height is
+/// defaulted (the `.choice` rule sets neither). The label hugs its
+/// content; the control's row/center layout positions it beside the
+/// indicator with the built-in 8px gap.
+fn plan_toggle_label(
+    ctx: &EvalContext,
+    content: String,
+    control_path: &str,
+    scale: f32,
+    control_paint: &PaintPlan,
+    id_prefix: &str,
+) -> NodePlan {
+    let label_path = join_node_path(control_path, "label");
+    let typo = control_paint.typography.clone().unwrap_or_default();
+    // The toggle cascade always resolves a label color (the built-in
+    // base sets `$color.text`); the neutral text fallback is defense in
+    // depth only.
+    let color = control_paint
+        .color
+        .unwrap_or_else(|| ctx.default_text_color());
+    NodePlan::Node(NodeRender {
+        node_path: label_path.clone(),
+        element_id: namespaced_element_id(id_prefix, &label_path),
+        kind: RenderKind::Text,
+        paint: PaintPlan {
+            color: Some(color),
+            ..Default::default()
+        },
+        width: SizeSpec::Hug,
+        height: SizeSpec::Hug,
+        min_width: None,
+        max_width: None,
+        min_height: None,
+        max_height: None,
+        text: Some(TextRender {
+            content,
+            font_size: typo.font_size.or(Some(scaled(
+                primitive_defaults::CONTROL_LABEL_FONT_SIZE,
+                scale,
+            ))),
+            font_weight: typo.font_weight,
+            line_height: control_paint.line_height.or(typo.line_height),
+            font_family: typo.font_family,
+        }),
+        layout: None,
+        stack: None,
+        children: Vec::new(),
+    })
+}
+
+/// Build the check glyph child of a checked checkbox: the text leaf
+/// U+2713 CHECK MARK ([`primitive_defaults::CHECKBOX_GLYPH`]) at the
+/// built-in glyph size with the line height equal to the font size (so
+/// the leaf hugs inside the box's inner edge), in the resolved
+/// `$color.on-accent` color. The indicator box's center/center column
+/// layout centers it. Recorded decision: the design reference relies on
+/// the native control's checkmark, which the IR carried no measure for —
+/// the glyph choice and size are engine approximations, documented here
+/// and in CHANGELOG.md.
+fn plan_check_glyph(box_path: &str, id_prefix: &str, scale: f32, color: Rgba) -> NodePlan {
+    let glyph_path = join_node_path(box_path, "glyph");
+    NodePlan::Node(NodeRender {
+        node_path: glyph_path.clone(),
+        element_id: namespaced_element_id(id_prefix, &glyph_path),
+        kind: RenderKind::Text,
+        paint: PaintPlan {
+            color: Some(color),
+            ..Default::default()
+        },
+        width: SizeSpec::Hug,
+        height: SizeSpec::Hug,
+        min_width: None,
+        max_width: None,
+        min_height: None,
+        max_height: None,
+        text: Some(TextRender {
+            content: primitive_defaults::CHECKBOX_GLYPH.to_string(),
+            font_size: Some(scaled(primitive_defaults::CHECKBOX_GLYPH_FONT_SIZE, scale)),
+            font_weight: None,
+            line_height: Some(scaled(primitive_defaults::CHECKBOX_GLYPH_FONT_SIZE, scale)),
+            font_family: None,
+        }),
+        layout: None,
+        stack: None,
+        children: Vec::new(),
+    })
+}
+
+/// The mismatched-props placeholder of a control node (defensive
+/// totality: the type-directed props parser rejects a mismatched tag at
+/// load, so real input never reaches this arm).
+fn mismatched_props_placeholder(
+    node: &Node,
+    path: &str,
+    element_id: &str,
+    diags: &mut RenderDiagnostics,
+) -> NodePlan {
+    diags.push(RenderDiagnostic::new(
+        path,
+        Some(node.kind.clone()),
+        DiagnosticKind::UnsupportedNodeType,
+        format!("`{}` carries mismatched props", node.kind),
+    ));
+    NodePlan::Placeholder {
+        element_id: element_id.to_string(),
+        label: format!("unsupported: {}", node.kind),
+    }
+}
+
+/// Plan a `checkbox` node (static initial paint): a row box — layout
+/// defaulting from [`primitive_defaults::TOGGLE_LAYOUT_DEFAULTS`] below
+/// the node props — painting the indicator box as a synthetic first
+/// child and the convenience label beside it.
+///
+/// **Indicator (recorded decisions):** a 15x15px box
+/// ([`primitive_defaults::CHECKBOX_BOX_SIZE`]), 1px `$border.strong`
+/// border, `$color.surface` background, literal 3px corner radius (no
+/// `$radius.*` token is designated for it). When the resolved initial
+/// `checked` state ([`InitialControlState`]) is true, the box paints
+/// `$color.primary` background and border plus the check glyph — a text
+/// child U+2713 CHECK MARK at a built-in 11px in `$color.on-accent`,
+/// centered by the box's own center/center column layout. The shape
+/// colors resolve through the frame theme with literal fallbacks.
+///
+/// **Label-vs-children semantics (consistent with [`plan_button`]):**
+/// the indicator always paints — it is the control's chrome, like the
+/// button's own box; when the node declares children they paint beside
+/// it and the `label` prop is ignored — not even evaluated, so a broken
+/// ref in an ignored label stays silent; with no children, `label`
+/// paints as a synthetic text child at `<path>/label`; with neither, a
+/// [`DiagnosticKind::MissingPrimitiveContent`] diagnostic records the
+/// empty content. Disabled paints the whole control at
+/// [`primitive_defaults::CONTROL_DISABLED_OPACITY`] through the cascade
+/// base (the group opacity accumulates down to every child at
+/// conversion).
+#[allow(clippy::too_many_arguments)]
+fn plan_checkbox(
+    ctx: &EvalContext,
+    node: &Node,
+    scope: &EvalScope,
+    path: &str,
+    element_id: &str,
+    parent: &ParentCtx,
+    scale: f32,
+    style: &ResolvedStyle,
+    paint: PaintPlan,
+    control: &InitialControlState,
+    id_prefix: &str,
+    diags: &mut RenderDiagnostics,
+) -> NodePlan {
+    // Absent props parse as the empty-map sentinel (`Props::Component({})`,
+    // docs/ir.md §3); a checkbox with no props is all-defaults.
+    let default_checkbox: CheckboxProps;
+    let checkbox: &CheckboxProps = match &node.props {
+        Props::Primitive(PrimitiveProps::Checkbox(p)) => p,
+        Props::Component(map) if map.is_empty() => {
+            default_checkbox = empty_checkbox_props();
+            &default_checkbox
+        }
+        _ => return mismatched_props_placeholder(node, path, element_id, diags),
+    };
+
+    let checked = control.checked().unwrap_or(false);
+    let resolver = frame_resolver(ctx);
+    let shapes =
+        primitive_defaults::resolve_checkbox_shape_defaults(checked, &resolver, path, diags);
+
+    // The indicator box child: fixed 15x15 with a center/center column
+    // layout so the check glyph centers inside it when checked.
+    let box_path = join_node_path(path, "box");
+    let glyph = shapes
+        .glyph_color
+        .map(|color| plan_check_glyph(&box_path, id_prefix, scale, color));
+    let indicator = plan_shape_child(
+        &box_path,
+        id_prefix,
+        SizeSpec::Fixed(scaled(primitive_defaults::CHECKBOX_BOX_SIZE, scale)),
+        SizeSpec::Fixed(scaled(primitive_defaults::CHECKBOX_BOX_SIZE, scale)),
+        PaintPlan {
+            background: Some(Background::Color(shapes.box_background)),
+            border: Some(shape_border(&shapes.box_border, scale)),
+            radius: Some(scaled(primitive_defaults::CHECKBOX_BOX_RADIUS, scale)),
+            ..Default::default()
+        },
+        Some(shape_layout(
+            Layout::Column,
+            Align::Center,
+            Justify::Center,
+            [0.0; 4],
+            [0.0; 4],
+            scale,
+        )),
+        None,
+        glyph.into_iter().collect(),
+    );
+
+    // The convenience label is decided up front (label-vs-children
+    // semantics above). The synthetic child reads the control's planned
+    // paint (post-cascade, scaled), so it is built before the paint
+    // moves into the box planner.
+    let label_child = if node.children.is_empty() {
+        match &checkbox.label {
+            Some(prop) => ctx
+                .eval_prop(scope, prop, path, diags)
+                .map(|content| plan_toggle_label(ctx, content, path, scale, &paint, id_prefix)),
+            None => {
+                diags.push(RenderDiagnostic::new(
+                    path,
+                    Some(node.kind.clone()),
+                    DiagnosticKind::MissingPrimitiveContent,
+                    "checkbox declares neither children nor a `label` prop; painting the \
+                     indicator box only",
+                ));
+                None
+            }
+        }
+    } else {
+        // Children win: the label prop is ignored (not evaluated).
+        None
+    };
+
+    let mut plan = plan_box_like(
+        ctx,
+        node,
+        scope,
+        path,
+        element_id,
+        parent,
+        scale,
+        RenderKind::Checkbox,
+        style,
+        paint,
+        BoxPropRefs::of_checkbox(checkbox),
+        primitive_defaults::TOGGLE_LAYOUT_DEFAULTS,
+        id_prefix,
+        diags,
+    );
+    if let NodePlan::Node(render) = &mut plan {
+        // The indicator paints first; the label (or the declared
+        // children) beside it in the row.
+        let mut children = vec![indicator];
+        children.extend(label_child);
+        children.append(&mut render.children);
+        render.children = children;
+    }
+    plan
+}
+
+/// Plan a `radio` node (static initial paint): a row box — layout
+/// defaulting from [`primitive_defaults::TOGGLE_LAYOUT_DEFAULTS`] below
+/// the node props — painting the indicator circle as a synthetic first
+/// child and the label children beside it.
+///
+/// **Indicator (recorded decisions):** a 15x15px circle
+/// ([`primitive_defaults::RADIO_CIRCLE_SIZE`], radius `$radius.full`),
+/// 1px `$border.strong` border, `$color.surface` background. Checked
+/// when the bound initial value ([`InitialControlState`]) EQUALS the
+/// props `value` — typed equality (`Int(1)` and `Str("1")` are distinct,
+/// like select options and repeat keys); an inner ~7px dot
+/// ([`primitive_defaults::RADIO_DOT_SIZE`], radius full) in
+/// `$color.primary` paints centered inside the circle (its center/
+/// center column layout). An absent or unresolvable value binding (or
+/// value prop) paints unchecked — the upstream binding read records any
+/// diagnostic; the planner adds none.
+///
+/// **`group` is not evaluated:** it drives runtime exclusivity (out of
+/// scope for the static paint); a broken ref in it stays silent, like an
+/// ignored label. The required `group`/`value` props missing entirely
+/// (the empty-map sentinel — a radio node with no `props` key) record a
+/// [`DiagnosticKind::MissingPrimitiveContent`] diagnostic and paint an
+/// unchecked circle (never a panic).
+///
+/// **Label children (recorded decision):** a radio has no `label` prop —
+/// its declared children ARE the label channel, painting beside the
+/// circle in the row with the built-in 8px gap. A declared text child
+/// whose own cascade resolved no font size takes the built-in control
+/// label size ([`primitive_defaults::CONTROL_LABEL_FONT_SIZE`], the
+/// `.choice` rule's 0.92rem); a child with its own typography keeps it.
+/// Disabled paints the whole control at
+/// [`primitive_defaults::CONTROL_DISABLED_OPACITY`] through the cascade
+/// base.
+#[allow(clippy::too_many_arguments)]
+fn plan_radio(
+    ctx: &EvalContext,
+    node: &Node,
+    scope: &EvalScope,
+    path: &str,
+    element_id: &str,
+    parent: &ParentCtx,
+    scale: f32,
+    style: &ResolvedStyle,
+    paint: PaintPlan,
+    control: &InitialControlState,
+    id_prefix: &str,
+    diags: &mut RenderDiagnostics,
+) -> NodePlan {
+    // The required `value` prop decides the checked state. The
+    // empty-map sentinel misses the required props: diagnose and paint
+    // an unchecked circle (value `None` never matches).
+    let default_radio: RadioProps;
+    let (radio, value): (&RadioProps, Option<String>) = match &node.props {
+        Props::Primitive(PrimitiveProps::Radio(p)) => {
+            (p, ctx.eval_prop(scope, &p.value, path, diags))
+        }
+        Props::Component(map) if map.is_empty() => {
+            diags.push(RenderDiagnostic::new(
+                path,
+                Some(node.kind.clone()),
+                DiagnosticKind::MissingPrimitiveContent,
+                "radio declares no props: the required `group`/`value` props are absent; \
+                 painting an unchecked circle",
+            ));
+            default_radio = serde_json::from_str(r#"{ "group": "", "value": "" }"#)
+                .expect("group/value are the only required radio props");
+            (&default_radio, None)
+        }
+        _ => return mismatched_props_placeholder(node, path, element_id, diags),
+    };
+
+    let checked = match (control.value(), &value) {
+        (Some(bound), Some(own)) => *bound == IrValue::Str(own.clone()),
+        _ => false,
+    };
+    let resolver = frame_resolver(ctx);
+    let shapes = primitive_defaults::resolve_radio_shape_defaults(checked, &resolver, path, diags);
+    let full_radius = primitive_defaults::resolve_full_radius(&resolver, path, diags);
+
+    // The indicator circle: fixed 15x15, radius full, with a center/
+    // center column layout so the inner dot centers inside it.
+    let circle_path = join_node_path(path, "circle");
+    let dot = shapes.dot_background.map(|color| {
+        plan_shape_child(
+            &join_node_path(&circle_path, "dot"),
+            id_prefix,
+            SizeSpec::Fixed(scaled(primitive_defaults::RADIO_DOT_SIZE, scale)),
+            SizeSpec::Fixed(scaled(primitive_defaults::RADIO_DOT_SIZE, scale)),
+            PaintPlan {
+                background: Some(Background::Color(color)),
+                radius: Some(scaled(full_radius, scale)),
+                ..Default::default()
+            },
+            None,
+            None,
+            Vec::new(),
+        )
+    });
+    let circle = plan_shape_child(
+        &circle_path,
+        id_prefix,
+        SizeSpec::Fixed(scaled(primitive_defaults::RADIO_CIRCLE_SIZE, scale)),
+        SizeSpec::Fixed(scaled(primitive_defaults::RADIO_CIRCLE_SIZE, scale)),
+        PaintPlan {
+            background: Some(Background::Color(shapes.circle_background)),
+            border: Some(shape_border(&shapes.circle_border, scale)),
+            radius: Some(scaled(full_radius, scale)),
+            ..Default::default()
+        },
+        Some(shape_layout(
+            Layout::Column,
+            Align::Center,
+            Justify::Center,
+            [0.0; 4],
+            [0.0; 4],
+            scale,
+        )),
+        None,
+        dot.into_iter().collect(),
+    );
+
+    let mut plan = plan_box_like(
+        ctx,
+        node,
+        scope,
+        path,
+        element_id,
+        parent,
+        scale,
+        RenderKind::Radio,
+        style,
+        paint,
+        BoxPropRefs::of_radio(radio),
+        primitive_defaults::TOGGLE_LAYOUT_DEFAULTS,
+        id_prefix,
+        diags,
+    );
+    if let NodePlan::Node(render) = &mut plan {
+        // The label-role font-size default for declared text children
+        // (recorded decision, see the fn doc): only direct text children
+        // whose own cascade resolved no font size.
+        for child in &mut render.children {
+            if let NodePlan::Node(child_render) = child
+                && child_render.kind == RenderKind::Text
+                && let Some(text) = &mut child_render.text
+                && text.font_size.is_none()
+            {
+                text.font_size = Some(scaled(primitive_defaults::CONTROL_LABEL_FONT_SIZE, scale));
+            }
+        }
+        // The indicator circle paints first; the label children beside it.
+        render.children.insert(0, circle);
+    }
+    plan
+}
+
+/// Plan a `switch` node (static initial paint): a row box — layout
+/// defaulting from [`primitive_defaults::TOGGLE_LAYOUT_DEFAULTS`] below
+/// the node props — painting the track as a synthetic first child and
+/// the convenience label beside it.
+///
+/// **Track + knob (recorded decisions):** a 40x22px pill track
+/// ([`primitive_defaults::SWITCH_TRACK_WIDTH`]/[`primitive_defaults::SWITCH_TRACK_HEIGHT`],
+/// radius `$radius.full`), background `$border.strong`'s color off and
+/// `$color.primary` on (the resolved initial `checked` state,
+/// [`InitialControlState`]); a 16x16px knob
+/// ([`primitive_defaults::SWITCH_KNOB_SIZE`], radius full) in
+/// `$color.on-accent` at the 3px inset
+/// ([`primitive_defaults::SWITCH_KNOB_INSET`]), shifted +18px
+/// horizontally when on ([`primitive_defaults::SWITCH_KNOB_ON_SHIFT`] —
+/// 3 + 18 = 21 = 40 − 3 − 16, the mirrored right inset). The knob
+/// positions through the existing stack machinery: the track is a stack
+/// box and the knob's placement anchors at the track's top-left corner
+/// ([`StackPlacement::Parent`]) — the offset is explicit in the plan and
+/// converts through the existing stack-child wrapper.
+///
+/// **Label-vs-children semantics:** consistent with [`plan_button`] and
+/// [`plan_checkbox`] — the track always paints; declared children paint
+/// beside it and the `label` prop is ignored (not even evaluated); with
+/// no children, `label` paints as a synthetic text child at
+/// `<path>/label`; with neither, a
+/// [`DiagnosticKind::MissingPrimitiveContent`] diagnostic. Disabled
+/// paints the whole control at
+/// [`primitive_defaults::CONTROL_DISABLED_OPACITY`] through the cascade
+/// base.
+#[allow(clippy::too_many_arguments)]
+fn plan_switch(
+    ctx: &EvalContext,
+    node: &Node,
+    scope: &EvalScope,
+    path: &str,
+    element_id: &str,
+    parent: &ParentCtx,
+    scale: f32,
+    style: &ResolvedStyle,
+    paint: PaintPlan,
+    control: &InitialControlState,
+    id_prefix: &str,
+    diags: &mut RenderDiagnostics,
+) -> NodePlan {
+    // Absent props parse as the empty-map sentinel (`Props::Component({})`,
+    // docs/ir.md §3); a switch with no props is all-defaults.
+    let default_switch: SwitchProps;
+    let switch: &SwitchProps = match &node.props {
+        Props::Primitive(PrimitiveProps::Switch(p)) => p,
+        Props::Component(map) if map.is_empty() => {
+            default_switch = empty_switch_props();
+            &default_switch
+        }
+        _ => return mismatched_props_placeholder(node, path, element_id, diags),
+    };
+
+    let on = control.checked().unwrap_or(false);
+    let resolver = frame_resolver(ctx);
+    let shapes = primitive_defaults::resolve_switch_shape_defaults(on, &resolver, path, diags);
+    let full_radius = primitive_defaults::resolve_full_radius(&resolver, path, diags);
+
+    // The knob: fixed 16x16 circle at the 3px inset, shifted +18px when
+    // on — positioned through the stack anchor/offset machinery (the
+    // track below is the stack box).
+    let track_path = join_node_path(path, "track");
+    let knob_offset_x = primitive_defaults::SWITCH_KNOB_INSET
+        + if on {
+            primitive_defaults::SWITCH_KNOB_ON_SHIFT
+        } else {
+            0.0
+        };
+    let knob = plan_shape_child(
+        &join_node_path(&track_path, "knob"),
+        id_prefix,
+        SizeSpec::Fixed(scaled(primitive_defaults::SWITCH_KNOB_SIZE, scale)),
+        SizeSpec::Fixed(scaled(primitive_defaults::SWITCH_KNOB_SIZE, scale)),
+        PaintPlan {
+            background: Some(Background::Color(shapes.knob_background)),
+            radius: Some(scaled(full_radius, scale)),
+            ..Default::default()
+        },
+        None,
+        Some(StackPlacement::Parent {
+            offset: (
+                scaled(knob_offset_x, scale),
+                scaled(primitive_defaults::SWITCH_KNOB_INSET, scale),
+            ),
+        }),
+        Vec::new(),
+    );
+    // The track: fixed 40x22 pill, a stack box positioning the knob.
+    let track = plan_shape_child(
+        &track_path,
+        id_prefix,
+        SizeSpec::Fixed(scaled(primitive_defaults::SWITCH_TRACK_WIDTH, scale)),
+        SizeSpec::Fixed(scaled(primitive_defaults::SWITCH_TRACK_HEIGHT, scale)),
+        PaintPlan {
+            background: Some(Background::Color(shapes.track_background)),
+            radius: Some(scaled(full_radius, scale)),
+            ..Default::default()
+        },
+        Some(shape_layout(
+            Layout::Stack,
+            Align::Start,
+            Justify::Start,
+            [0.0; 4],
+            [0.0; 4],
+            scale,
+        )),
+        None,
+        vec![knob],
+    );
+
+    // The convenience label (children-win semantics, see the fn doc),
+    // built before the paint moves into the box planner.
+    let label_child = if node.children.is_empty() {
+        match &switch.label {
+            Some(prop) => ctx
+                .eval_prop(scope, prop, path, diags)
+                .map(|content| plan_toggle_label(ctx, content, path, scale, &paint, id_prefix)),
+            None => {
+                diags.push(RenderDiagnostic::new(
+                    path,
+                    Some(node.kind.clone()),
+                    DiagnosticKind::MissingPrimitiveContent,
+                    "switch declares neither children nor a `label` prop; painting the track \
+                     only",
+                ));
+                None
+            }
+        }
+    } else {
+        // Children win: the label prop is ignored (not evaluated).
+        None
+    };
+
+    let mut plan = plan_box_like(
+        ctx,
+        node,
+        scope,
+        path,
+        element_id,
+        parent,
+        scale,
+        RenderKind::Switch,
+        style,
+        paint,
+        BoxPropRefs::of_switch(switch),
+        primitive_defaults::TOGGLE_LAYOUT_DEFAULTS,
+        id_prefix,
+        diags,
+    );
+    if let NodePlan::Node(render) = &mut plan {
+        let mut children = vec![track];
+        children.extend(label_child);
+        children.append(&mut render.children);
+        render.children = children;
+    }
+    plan
+}
+
+/// The slider fill proportion of one value: `(value - min) / (max - min)`
+/// clamped to `[0,1]`. A degenerate range (`max <= min`) paints 0 — never
+/// a panic, never a NaN.
+fn slider_proportion(value: f32, min: f32, max: f32) -> f32 {
+    if max > min {
+        ((value - min) / (max - min)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// An [`IrValue`] as an f32 for the slider position: ints and finite
+/// floats; anything else (strings, bools, composites, non-finite
+/// floats) is not a number.
+fn ir_number_f32(value: &IrValue) -> Option<f32> {
+    match value {
+        IrValue::Int(i) => Some(*i as f32),
+        IrValue::Float(f) if f.is_finite() => Some(*f as f32),
+        _ => None,
+    }
+}
+
+/// Plan a `slider` node (static initial paint) — an **engine
+/// approximation** of the native HTML range (recorded decision: the
+/// design reference's only slider CSS is `accent-color: var(--primary)`
+/// and `width: 100%`; the IR carried no measures for the track/fill/
+/// thumb, so the built-in measures are engine-chosen literals of
+/// [`super::primitive_defaults`] — documented here and in CHANGELOG.md):
+///
+/// - the node is a row box (layout defaulting from
+///   [`primitive_defaults::SLIDER_LAYOUT_DEFAULTS`]; width defaulting to
+///   FILL like every leaf control, height hugging to the 14px thumb)
+///   whose three synthetic children TILE the full width: the filled
+///   portion from the left in `$color.primary`, the thumb centered on
+///   the fill edge, and the remaining track in `$border.subtle`'s color
+///   — together they paint the ~4px pill track
+///   ([`primitive_defaults::SLIDER_TRACK_HEIGHT`]) with its fill, with
+///   no overlapping (stacking) machinery;
+/// - the fill proportion is `(value - min) / (max - min)` clamped to
+///   `[0,1]` ([`slider_proportion`]) from the bound initial value
+///   ([`InitialControlState`]); absent or unresolvable → 0 (the upstream
+///   binding read records any diagnostic; the planner adds none); a
+///   non-number bound value records [`DiagnosticKind::TypeMismatch`]
+///   and paints 0; `min`/`max` default to 0/100 (the documented prop
+///   defaults); `step` is NOT read (drag quantization is dynamic future
+///   work) — a broken ref in it stays silent;
+/// - the proportion is expressed as flex grow factors with zero basis
+///   ([`SizeSpec::FillProportion`]) on the fill and remainder children,
+///   so the layout engine resolves `p × width` at layout time — the
+///   planner never needs the resolved width (the one new conversion
+///   arm, `custom_canvas::apply_size`; no new walker arms);
+/// - the thumb (~14px circle, [`primitive_defaults::SLIDER_THUMB_SIZE`],
+///   `$color.surface` background, 2px `$color.primary` border,
+///   radius full) carries symmetric −7px horizontal margins (half its
+///   size), so its center lands exactly on the fill edge while it
+///   consumes no layout space; the margins ride on the thumb's own box
+///   render — the only margin channel a plan node has. **Approximation
+///   consequence:** at the extreme positions (p = 0 or 1) half of the
+///   thumb extends past the control's edge and is clipped by the
+///   control's box clip — a native range insets the thumb travel
+///   instead;
+/// - disabled paints the whole control at
+///   [`primitive_defaults::CONTROL_DISABLED_OPACITY`] through the cascade
+///   base (the group opacity accumulates down to every child).
+#[allow(clippy::too_many_arguments)]
+fn plan_slider(
+    ctx: &EvalContext,
+    node: &Node,
+    scope: &EvalScope,
+    path: &str,
+    element_id: &str,
+    parent: &ParentCtx,
+    scale: f32,
+    style: &ResolvedStyle,
+    paint: PaintPlan,
+    control: &InitialControlState,
+    id_prefix: &str,
+    diags: &mut RenderDiagnostics,
+) -> NodePlan {
+    // Absent props parse as the empty-map sentinel (`Props::Component({})`,
+    // docs/ir.md §3); a slider with no props is all-defaults.
+    let default_slider: SliderProps;
+    let slider: &SliderProps = match &node.props {
+        Props::Primitive(PrimitiveProps::Slider(p)) => p,
+        Props::Component(map) if map.is_empty() => {
+            default_slider = empty_slider_props();
+            &default_slider
+        }
+        _ => return mismatched_props_placeholder(node, path, element_id, diags),
+    };
+
+    let min = eval_opt_prop(ctx, &slider.min, scope, path, diags)
+        .map(number_f32)
+        .unwrap_or(0.0);
+    let max = eval_opt_prop(ctx, &slider.max, scope, path, diags)
+        .map(number_f32)
+        .unwrap_or(100.0);
+
+    let proportion = match control.value() {
+        Some(value) => match ir_number_f32(value) {
+            Some(v) => slider_proportion(v, min, max),
+            None => {
+                diags.push(RenderDiagnostic::new(
+                    path,
+                    node.bindings.get("value").cloned(),
+                    DiagnosticKind::TypeMismatch,
+                    "the bound `value` resolved to a non-number; a slider paints a numeric \
+                     position — painting 0",
+                ));
+                0.0
+            }
+        },
+        // Absent or unresolvable: 0 position; the upstream binding read
+        // already recorded any diagnostic.
+        None => 0.0,
+    };
+
+    let resolver = frame_resolver(ctx);
+    let shapes = primitive_defaults::resolve_slider_shape_defaults(&resolver, path, diags);
+    let full_radius = primitive_defaults::resolve_full_radius(&resolver, path, diags);
+
+    let track_height = SizeSpec::Fixed(scaled(primitive_defaults::SLIDER_TRACK_HEIGHT, scale));
+    let thumb_size = scaled(primitive_defaults::SLIDER_THUMB_SIZE, scale);
+    let half_thumb_logical = primitive_defaults::SLIDER_THUMB_SIZE / 2.0;
+
+    // The filled portion from the left: grow factor `p`, zero basis.
+    let fill = plan_shape_child(
+        &join_node_path(path, "fill"),
+        id_prefix,
+        SizeSpec::FillProportion(proportion),
+        track_height,
+        PaintPlan {
+            background: Some(Background::Color(shapes.fill_background)),
+            radius: Some(scaled(full_radius, scale)),
+            ..Default::default()
+        },
+        None,
+        None,
+        Vec::new(),
+    );
+    // The thumb: fixed circle centered on the fill edge via symmetric
+    // negative margins (see the fn doc).
+    let thumb = plan_shape_child(
+        &join_node_path(path, "thumb"),
+        id_prefix,
+        SizeSpec::Fixed(thumb_size),
+        SizeSpec::Fixed(thumb_size),
+        PaintPlan {
+            background: Some(Background::Color(shapes.thumb_background)),
+            border: Some(shape_border(&shapes.thumb_border, scale)),
+            radius: Some(scaled(full_radius, scale)),
+            ..Default::default()
+        },
+        Some(shape_layout(
+            Layout::Row,
+            Align::Center,
+            Justify::Start,
+            [0.0; 4],
+            [0.0, -half_thumb_logical, 0.0, -half_thumb_logical],
+            scale,
+        )),
+        None,
+        Vec::new(),
+    );
+    // The remaining track: grow factor `1 − p`, zero basis.
+    let remainder = plan_shape_child(
+        &join_node_path(path, "remainder"),
+        id_prefix,
+        SizeSpec::FillProportion(1.0 - proportion),
+        track_height,
+        PaintPlan {
+            background: Some(Background::Color(shapes.track_background)),
+            radius: Some(scaled(full_radius, scale)),
+            ..Default::default()
+        },
+        None,
+        None,
+        Vec::new(),
+    );
+
+    plan_leaf_control(
+        ctx,
+        node,
+        scope,
+        path,
+        element_id,
+        parent,
+        scale,
+        RenderKind::Slider,
+        style,
+        paint,
+        SizingPropRefs::of_slider(slider),
+        primitive_defaults::SLIDER_LAYOUT_DEFAULTS,
+        None,
+        vec![fill, thumb, remainder],
         id_prefix,
         diags,
     )
@@ -2699,12 +3750,13 @@ mod tests {
         let (workspace, themes) = example_project("hello_tabs_proto");
         let mut frame = constructed_frame();
         let mut root = frame.root.clone();
-        // `checkbox` is still unsupported (button paints since the
+        // `image` is still unsupported (button paints since the
         // primitive-defaults step; text_input/select since the
-        // leaf-controls step).
+        // leaf-controls step; checkbox/radio/switch/slider since the
+        // composite-controls step).
         root.children = vec![parse_node(
-            r#"{ "id": "accept", "type": "checkbox",
-                 "props": { "checkbox": { "label": "Accept" } } }"#,
+            r#"{ "id": "pic", "type": "image",
+                 "props": { "image": { "src": "logo" } } }"#,
         )];
         frame.root = root;
         let ctx = EvalContext::new(&workspace, &themes, "constructed.frame.json", &frame, None);
@@ -2716,7 +3768,7 @@ mod tests {
         let NodePlan::Placeholder { label, .. } = &root.children[0] else {
             panic!("expected a placeholder, got {:?}", root.children[0]);
         };
-        assert_eq!(label, "unsupported: checkbox");
+        assert_eq!(label, "unsupported: image");
         assert_eq!(diags.items()[0].kind(), DiagnosticKind::UnsupportedNodeType);
     }
 
@@ -4159,9 +5211,14 @@ mod tests {
         let (workspace, themes) = example_project("hello_tabs_proto");
         let frame = constructed_frame();
         let ctx = constructed_ctx(&workspace, &themes, &frame);
-        // A still-unsupported type (checkbox; button/text_input/select
-        // paint) plans an identified placeholder.
-        let node: Node = parse_node(r#"{ "id": "bad", "type": "checkbox" }"#);
+        // A still-unsupported type (image; button paints since the
+        // primitive-defaults step, text_input/select since the
+        // leaf-controls step, checkbox/radio/switch/slider since the
+        // composite-controls step) plans an identified placeholder.
+        let node: Node = parse_node(
+            r#"{ "id": "bad", "type": "image",
+                 "props": { "image": { "src": "logo" } } }"#,
+        );
         let mut diags = RenderDiagnostics::new();
         let scope = EvalScope::new();
         let prefix = placement_id_prefix(0, "hello.board.json", "hello-mobile");
@@ -5617,6 +6674,667 @@ mod tests {
         assert!(diags.is_empty(), "diags: {:?}", diags.items());
     }
 
+    // -- Composite controls: checkbox / radio / switch / slider -----------
+
+    /// Plan one control node (the root page's only child) against the
+    /// hello_tabs theme and return its render plus the diagnostics.
+    /// `state` inserts extra frame state vars (`(name, kind, default)`)
+    /// for the binding tests.
+    fn plan_single_control(
+        node_json: &str,
+        id: &str,
+        state: &[(&str, &str, IrValue)],
+    ) -> (NodeRender, RenderDiagnostics) {
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let mut frame = component_frame(&[], &[], &[parse_node(node_json)]);
+        for (name, kind, default) in state {
+            frame.state.insert(
+                name.to_string(),
+                crate::StateVar {
+                    kind: kind.to_string(),
+                    default: default.clone(),
+                },
+            );
+        }
+        let ctx = constructed_ctx(&workspace, &themes, &frame);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "p", &mut diags);
+        let render = find_render(&plan, &format!("root/{id}"))
+            .unwrap_or_else(|| panic!("control {id} plans"))
+            .clone();
+        (render, diags)
+    }
+
+    #[test]
+    fn checkbox_unchecked_plans_the_indicator_box_and_label() {
+        let (cb, diags) = plan_single_control(
+            r#"{ "id": "cb", "type": "checkbox",
+                 "props": { "checkbox": { "label": "Email" } } }"#,
+            "cb",
+            &[],
+        );
+        assert_eq!(cb.kind, RenderKind::Checkbox);
+        // Built-in layout defaults below the (absent) node props: row,
+        // vertically centered, start-justified, zero padding, 8px gap.
+        let layout = cb.layout.as_ref().expect("box layout");
+        assert_eq!(layout.layout, Layout::Row);
+        assert_eq!(layout.align, Align::Center);
+        assert_eq!(layout.justify, Justify::Start);
+        assert_eq!(layout.padding, [0.0; 4]);
+        assert_eq!(layout.gap, Some(8.0));
+        // The cascade base carries the label color: $color.text is
+        // absent from hello_tabs → the #1d2733 literal, silently.
+        assert_eq!(cb.paint.color, Some(rgb(0x1d2733)));
+        assert_eq!(cb.paint.opacity, None);
+        // Children: the indicator box, then the convenience label.
+        assert_eq!(cb.children.len(), 2);
+        let NodePlan::Node(box_child) = &cb.children[0] else {
+            panic!("expected the indicator box, got {:?}", cb.children[0]);
+        };
+        assert_eq!(box_child.node_path, "root/cb/box");
+        assert_eq!(box_child.width, SizeSpec::Fixed(15.0));
+        assert_eq!(box_child.height, SizeSpec::Fixed(15.0));
+        // $color.surface resolves through hello_tabs (#ffffff);
+        // $border.strong is absent → the #b9c2cd literal.
+        assert_eq!(
+            box_child.paint.background,
+            Some(Background::Color(rgb(0xffffff)))
+        );
+        let border = box_child.paint.border.as_ref().expect("box border");
+        assert_eq!(border.color, rgb(0xb9c2cd));
+        assert_eq!(border.width, 1.0);
+        assert_eq!(border.style, BorderLineStyle::Solid);
+        assert_eq!(box_child.paint.radius, Some(3.0));
+        // Unchecked paints no glyph; the box still centers its content.
+        assert!(box_child.children.is_empty());
+        let box_layout = box_child.layout.as_ref().expect("box layout");
+        assert_eq!(box_layout.align, Align::Center);
+        assert_eq!(box_layout.justify, Justify::Center);
+        let NodePlan::Node(label) = &cb.children[1] else {
+            panic!("expected the label child, got {:?}", cb.children[1]);
+        };
+        assert_eq!(label.node_path, "root/cb/label");
+        assert_eq!(label.kind, RenderKind::Text);
+        let text = label.text.as_ref().expect("label text");
+        assert_eq!(text.content, "Email");
+        assert_eq!(text.font_size, Some(13.8));
+        assert_eq!(label.paint.color, Some(rgb(0x1d2733)));
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+    }
+
+    #[test]
+    fn checkbox_checked_paints_the_primary_box_and_check_glyph() {
+        // Bound to @ui.open (constructed_frame: bool, default true).
+        let (cb, diags) = plan_single_control(
+            r#"{ "id": "cb", "type": "checkbox",
+                 "props": { "checkbox": { "label": "Email" } },
+                 "bindings": { "checked": "@ui.open" } }"#,
+            "cb",
+            &[],
+        );
+        let NodePlan::Node(box_child) = &cb.children[0] else {
+            panic!();
+        };
+        // $color.primary resolves through hello_tabs (#4f46e5 — NOT the
+        // #2f6fed literal); $color.on-accent is absent → #ffffff literal.
+        assert_eq!(
+            box_child.paint.background,
+            Some(Background::Color(rgb(0x4f46e5)))
+        );
+        assert_eq!(
+            box_child.paint.border.as_ref().expect("box border").color,
+            rgb(0x4f46e5)
+        );
+        assert_eq!(box_child.children.len(), 1);
+        let NodePlan::Node(glyph) = &box_child.children[0] else {
+            panic!();
+        };
+        assert_eq!(glyph.node_path, "root/cb/box/glyph");
+        assert_eq!(glyph.kind, RenderKind::Text);
+        let text = glyph.text.as_ref().expect("glyph text");
+        assert_eq!(text.content, "\u{2713}");
+        assert_eq!(text.font_size, Some(11.0));
+        assert_eq!(text.line_height, Some(11.0));
+        assert_eq!(glyph.paint.color, Some(rgb(0xffffff)));
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+    }
+
+    #[test]
+    fn checkbox_children_win_over_the_label_prop() {
+        // The label prop holds a broken ref: with children declared it is
+        // NOT evaluated, so it stays silent (the plan_button semantics).
+        let (cb, diags) = plan_single_control(
+            r#"{ "id": "cb", "type": "checkbox",
+                 "props": { "checkbox": { "label": "@data.missing" } },
+                 "children": [
+                     { "id": "custom", "type": "text",
+                       "props": { "text": { "content": "Custom" } } } ] }"#,
+            "cb",
+            &[],
+        );
+        // The indicator still paints (the control's chrome); the declared
+        // child paints beside it; no synthetic label child.
+        assert_eq!(cb.children.len(), 2);
+        let NodePlan::Node(box_child) = &cb.children[0] else {
+            panic!();
+        };
+        assert_eq!(box_child.node_path, "root/cb/box");
+        let NodePlan::Node(custom) = &cb.children[1] else {
+            panic!();
+        };
+        assert_eq!(custom.node_path, "root/cb/custom");
+        assert!(
+            diags.is_empty(),
+            "the ignored label ref stays silent: {:?}",
+            diags.items()
+        );
+    }
+
+    #[test]
+    fn checkbox_without_label_or_children_diagnoses_the_empty_content() {
+        let (cb, diags) = plan_single_control(r#"{ "id": "cb", "type": "checkbox" }"#, "cb", &[]);
+        // Only the indicator box paints.
+        assert_eq!(cb.children.len(), 1);
+        assert_eq!(
+            diags.of_kind(DiagnosticKind::MissingPrimitiveContent).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn checkbox_disabled_paints_the_group_opacity() {
+        let (cb, diags) = plan_single_control(
+            r#"{ "id": "cb", "type": "checkbox",
+                 "props": { "checkbox": { "label": "Email", "disabled": true } } }"#,
+            "cb",
+            &[],
+        );
+        assert_eq!(cb.paint.opacity, Some(0.55));
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+    }
+
+    #[test]
+    fn radio_checked_when_the_bound_value_equals_the_props_value() {
+        // constructed_frame state: form.email = "ada@example.com".
+        let (radio, diags) = plan_single_control(
+            r#"{ "id": "r", "type": "radio",
+                 "props": { "radio": { "group": "g", "value": "ada@example.com" } },
+                 "bindings": { "value": "@form.email" },
+                 "children": [
+                     { "id": "l", "type": "text",
+                       "props": { "text": { "content": "Ada" } } } ] }"#,
+            "r",
+            &[],
+        );
+        assert_eq!(radio.kind, RenderKind::Radio);
+        let layout = radio.layout.as_ref().expect("box layout");
+        assert_eq!(layout.layout, Layout::Row);
+        assert_eq!(layout.gap, Some(8.0));
+        assert_eq!(radio.children.len(), 2);
+        let NodePlan::Node(circle) = &radio.children[0] else {
+            panic!();
+        };
+        assert_eq!(circle.node_path, "root/r/circle");
+        assert_eq!(circle.width, SizeSpec::Fixed(15.0));
+        assert_eq!(circle.height, SizeSpec::Fixed(15.0));
+        assert_eq!(
+            circle.paint.background,
+            Some(Background::Color(rgb(0xffffff)))
+        );
+        assert_eq!(
+            circle.paint.border.as_ref().expect("circle border").color,
+            rgb(0xb9c2cd)
+        );
+        // $radius.full resolves through hello_tabs (9999px).
+        assert_eq!(circle.paint.radius, Some(9999.0));
+        // Checked: the inner dot paints, centered by the circle's layout.
+        assert_eq!(circle.children.len(), 1);
+        let NodePlan::Node(dot) = &circle.children[0] else {
+            panic!();
+        };
+        assert_eq!(dot.node_path, "root/r/circle/dot");
+        assert_eq!(dot.width, SizeSpec::Fixed(7.0));
+        assert_eq!(dot.height, SizeSpec::Fixed(7.0));
+        assert_eq!(dot.paint.background, Some(Background::Color(rgb(0x4f46e5))));
+        assert_eq!(dot.paint.radius, Some(9999.0));
+        // The declared label child takes the built-in control label size
+        // (a radio has no `label` prop — children are the label channel).
+        let NodePlan::Node(label) = &radio.children[1] else {
+            panic!();
+        };
+        assert_eq!(label.node_path, "root/r/l");
+        assert_eq!(
+            label.text.as_ref().expect("label text").font_size,
+            Some(13.8)
+        );
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+    }
+
+    #[test]
+    fn radio_unchecked_when_the_value_differs_is_absent_or_mistyped() {
+        // A different bound value: no dot.
+        let (radio, diags) = plan_single_control(
+            r#"{ "id": "r", "type": "radio",
+                 "props": { "radio": { "group": "g", "value": "other" } },
+                 "bindings": { "value": "@form.email" } }"#,
+            "r",
+            &[],
+        );
+        let NodePlan::Node(circle) = &radio.children[0] else {
+            panic!();
+        };
+        assert!(circle.children.is_empty(), "unchecked paints no dot");
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+
+        // Typed equality: the bound Int(3) never equals the string "3".
+        let (typed, diags) = plan_single_control(
+            r#"{ "id": "r", "type": "radio",
+                 "props": { "radio": { "group": "g", "value": "3" } },
+                 "bindings": { "value": "@ui.count" } }"#,
+            "r",
+            &[],
+        );
+        let NodePlan::Node(circle) = &typed.children[0] else {
+            panic!();
+        };
+        assert!(circle.children.is_empty());
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+
+        // No binding at all: unchecked, silently.
+        let (unbound, diags) = plan_single_control(
+            r#"{ "id": "r", "type": "radio",
+                 "props": { "radio": { "group": "g", "value": "ada@example.com" } } }"#,
+            "r",
+            &[],
+        );
+        let NodePlan::Node(circle) = &unbound.children[0] else {
+            panic!();
+        };
+        assert!(circle.children.is_empty());
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+    }
+
+    #[test]
+    fn radio_a_broken_value_binding_degrades_to_unchecked_with_a_diagnostic() {
+        let (radio, diags) = plan_single_control(
+            r#"{ "id": "r", "type": "radio",
+                 "props": { "radio": { "group": "g", "value": "x" } },
+                 "bindings": { "value": "@data.missing" } }"#,
+            "r",
+            &[],
+        );
+        let NodePlan::Node(circle) = &radio.children[0] else {
+            panic!();
+        };
+        assert!(circle.children.is_empty(), "unresolvable → unchecked");
+        assert!(
+            !diags.is_empty(),
+            "the upstream binding read records the diagnostic"
+        );
+    }
+
+    #[test]
+    fn radio_label_children_keep_their_own_font_size() {
+        // $text.md resolves through hello_tabs (15px): the child's own
+        // size wins over the built-in label default.
+        let (radio, diags) = plan_single_control(
+            r#"{ "id": "r", "type": "radio",
+                 "props": { "radio": { "group": "g", "value": "v" } },
+                 "children": [
+                     { "id": "l", "type": "text",
+                       "props": { "text": { "content": "Sized", "size": "$text.md" } } } ] }"#,
+            "r",
+            &[],
+        );
+        let NodePlan::Node(label) = &radio.children[1] else {
+            panic!();
+        };
+        assert_eq!(
+            label.text.as_ref().expect("label text").font_size,
+            Some(15.0)
+        );
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+    }
+
+    #[test]
+    fn radio_without_props_diagnoses_and_paints_an_unchecked_circle() {
+        // The empty-map sentinel misses the required group/value props.
+        let (radio, diags) = plan_single_control(r#"{ "id": "r", "type": "radio" }"#, "r", &[]);
+        assert_eq!(radio.children.len(), 1);
+        let NodePlan::Node(circle) = &radio.children[0] else {
+            panic!();
+        };
+        assert_eq!(circle.node_path, "root/r/circle");
+        assert!(circle.children.is_empty());
+        assert_eq!(
+            diags.of_kind(DiagnosticKind::MissingPrimitiveContent).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn switch_off_and_on_paint_the_track_and_the_offset_knob() {
+        // Off: no binding.
+        let (sw, diags) = plan_single_control(
+            r#"{ "id": "sw", "type": "switch",
+                 "props": { "switch": { "label": "Notifications" } } }"#,
+            "sw",
+            &[],
+        );
+        assert_eq!(sw.kind, RenderKind::Switch);
+        let layout = sw.layout.as_ref().expect("box layout");
+        assert_eq!(layout.layout, Layout::Row);
+        assert_eq!(layout.gap, Some(8.0));
+        assert_eq!(sw.children.len(), 2);
+        let NodePlan::Node(track) = &sw.children[0] else {
+            panic!();
+        };
+        assert_eq!(track.node_path, "root/sw/track");
+        assert_eq!(track.width, SizeSpec::Fixed(40.0));
+        assert_eq!(track.height, SizeSpec::Fixed(22.0));
+        // Off track: $border.strong's color — absent from hello_tabs →
+        // the #b9c2cd literal, silently.
+        assert_eq!(
+            track.paint.background,
+            Some(Background::Color(rgb(0xb9c2cd)))
+        );
+        assert_eq!(track.paint.radius, Some(9999.0));
+        assert_eq!(
+            track.layout.as_ref().expect("track layout").layout,
+            Layout::Stack
+        );
+        let NodePlan::Node(knob) = &track.children[0] else {
+            panic!();
+        };
+        assert_eq!(knob.node_path, "root/sw/track/knob");
+        assert_eq!(knob.width, SizeSpec::Fixed(16.0));
+        assert_eq!(knob.height, SizeSpec::Fixed(16.0));
+        // $color.on-accent is absent → the #ffffff literal.
+        assert_eq!(
+            knob.paint.background,
+            Some(Background::Color(rgb(0xffffff)))
+        );
+        assert_eq!(knob.paint.radius, Some(9999.0));
+        // The knob anchors at the track's top-left corner at the 3px inset.
+        assert_eq!(
+            knob.stack,
+            Some(StackPlacement::Parent { offset: (3.0, 3.0) })
+        );
+        // The label paints beside the track.
+        let NodePlan::Node(label) = &sw.children[1] else {
+            panic!();
+        };
+        assert_eq!(label.node_path, "root/sw/label");
+        let text = label.text.as_ref().expect("label text");
+        assert_eq!(text.content, "Notifications");
+        assert_eq!(text.font_size, Some(13.8));
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+
+        // On: bound to @ui.open (true) — the track turns $color.primary
+        // (hello_tabs #4f46e5) and the knob shifts +18px (3 + 18 = 21).
+        let (sw_on, diags) = plan_single_control(
+            r#"{ "id": "sw", "type": "switch",
+                 "props": { "switch": { "label": "Notifications" } },
+                 "bindings": { "checked": "@ui.open" } }"#,
+            "sw",
+            &[],
+        );
+        let NodePlan::Node(track) = &sw_on.children[0] else {
+            panic!();
+        };
+        assert_eq!(
+            track.paint.background,
+            Some(Background::Color(rgb(0x4f46e5)))
+        );
+        let NodePlan::Node(knob) = &track.children[0] else {
+            panic!();
+        };
+        assert_eq!(
+            knob.stack,
+            Some(StackPlacement::Parent {
+                offset: (21.0, 3.0)
+            }),
+            "the on knob shifts +18px: 3 + 18 = 21 = 40 − 3 − 16"
+        );
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+    }
+
+    #[test]
+    fn switch_children_win_over_the_label_prop() {
+        let (sw, diags) = plan_single_control(
+            r#"{ "id": "sw", "type": "switch",
+                 "props": { "switch": { "label": "@data.missing" } },
+                 "children": [
+                     { "id": "custom", "type": "text",
+                       "props": { "text": { "content": "Custom" } } } ] }"#,
+            "sw",
+            &[],
+        );
+        assert_eq!(sw.children.len(), 2);
+        let NodePlan::Node(track) = &sw.children[0] else {
+            panic!();
+        };
+        assert_eq!(track.node_path, "root/sw/track");
+        let NodePlan::Node(custom) = &sw.children[1] else {
+            panic!();
+        };
+        assert_eq!(custom.node_path, "root/sw/custom");
+        assert!(
+            diags.is_empty(),
+            "the ignored label ref stays silent: {:?}",
+            diags.items()
+        );
+    }
+
+    #[test]
+    fn switch_and_slider_disabled_paint_the_group_opacity() {
+        let (sw, diags) = plan_single_control(
+            r#"{ "id": "sw", "type": "switch",
+                 "props": { "switch": { "label": "N", "disabled": true } } }"#,
+            "sw",
+            &[],
+        );
+        assert_eq!(sw.paint.opacity, Some(0.55));
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+        let (sl, diags) = plan_single_control(
+            r#"{ "id": "sl", "type": "slider",
+                 "props": { "slider": { "disabled": true } } }"#,
+            "sl",
+            &[],
+        );
+        assert_eq!(sl.paint.opacity, Some(0.55));
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+    }
+
+    #[test]
+    fn slider_paints_the_fill_proportion_thumb_and_remainder() {
+        // constructed_frame state: ui.count = 3; min 0 max 6 → p = 0.5.
+        let (sl, diags) = plan_single_control(
+            r#"{ "id": "sl", "type": "slider",
+                 "props": { "slider": { "min": 0, "max": 6 } },
+                 "bindings": { "value": "@ui.count" } }"#,
+            "sl",
+            &[],
+        );
+        assert_eq!(sl.kind, RenderKind::Slider);
+        // Leaf-control sizing: width defaults to fill, height hugs.
+        assert_eq!(sl.width, SizeSpec::Fill);
+        assert_eq!(sl.height, SizeSpec::Hug);
+        let layout = sl.layout.as_ref().expect("box layout");
+        assert_eq!(layout.layout, Layout::Row);
+        assert_eq!(layout.align, Align::Center);
+        assert_eq!(sl.children.len(), 3);
+        // The fill: grow factor p = 0.5, 4px tall, $color.primary
+        // (hello_tabs #4f46e5).
+        let NodePlan::Node(fill) = &sl.children[0] else {
+            panic!();
+        };
+        assert_eq!(fill.node_path, "root/sl/fill");
+        assert_eq!(fill.width, SizeSpec::FillProportion(0.5));
+        assert_eq!(fill.height, SizeSpec::Fixed(4.0));
+        assert_eq!(
+            fill.paint.background,
+            Some(Background::Color(rgb(0x4f46e5)))
+        );
+        assert_eq!(fill.paint.radius, Some(9999.0));
+        // The thumb: 14px circle centered on the fill edge via symmetric
+        // −7px margins; $color.surface background, 2px $color.primary
+        // border.
+        let NodePlan::Node(thumb) = &sl.children[1] else {
+            panic!();
+        };
+        assert_eq!(thumb.node_path, "root/sl/thumb");
+        assert_eq!(thumb.width, SizeSpec::Fixed(14.0));
+        assert_eq!(thumb.height, SizeSpec::Fixed(14.0));
+        assert_eq!(
+            thumb.paint.background,
+            Some(Background::Color(rgb(0xffffff)))
+        );
+        let thumb_border = thumb.paint.border.as_ref().expect("thumb border");
+        assert_eq!(thumb_border.color, rgb(0x4f46e5));
+        assert_eq!(thumb_border.width, 2.0);
+        assert_eq!(thumb.paint.radius, Some(9999.0));
+        assert_eq!(
+            thumb.layout.as_ref().expect("thumb layout").margin,
+            [0.0, -7.0, 0.0, -7.0]
+        );
+        // The remainder: grow factor 1 − p, $border.subtle's color
+        // (absent from hello_tabs → the #d8dee6 literal).
+        let NodePlan::Node(remainder) = &sl.children[2] else {
+            panic!();
+        };
+        assert_eq!(remainder.node_path, "root/sl/remainder");
+        assert_eq!(remainder.width, SizeSpec::FillProportion(0.5));
+        assert_eq!(remainder.height, SizeSpec::Fixed(4.0));
+        assert_eq!(
+            remainder.paint.background,
+            Some(Background::Color(rgb(0xd8dee6)))
+        );
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+    }
+
+    #[test]
+    fn slider_proportion_clamps_to_the_range_edges() {
+        // value 0 of 0..100 → p = 0.
+        let (low, diags) = plan_single_control(
+            r#"{ "id": "sl", "type": "slider",
+                 "bindings": { "value": "@form.low" } }"#,
+            "sl",
+            &[("form.low", "number", IrValue::Int(0))],
+        );
+        let NodePlan::Node(fill) = &low.children[0] else {
+            panic!();
+        };
+        assert_eq!(fill.width, SizeSpec::FillProportion(0.0));
+        let NodePlan::Node(remainder) = &low.children[2] else {
+            panic!();
+        };
+        assert_eq!(remainder.width, SizeSpec::FillProportion(1.0));
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+
+        // value 150 of 0..100 → clamps to p = 1.
+        let (high, diags) = plan_single_control(
+            r#"{ "id": "sl", "type": "slider",
+                 "bindings": { "value": "@form.high" } }"#,
+            "sl",
+            &[("form.high", "number", IrValue::Int(150))],
+        );
+        let NodePlan::Node(fill) = &high.children[0] else {
+            panic!();
+        };
+        assert_eq!(fill.width, SizeSpec::FillProportion(1.0));
+        let NodePlan::Node(remainder) = &high.children[2] else {
+            panic!();
+        };
+        assert_eq!(remainder.width, SizeSpec::FillProportion(0.0));
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+
+        // value −20 → clamps to p = 0.
+        let (neg, _) = plan_single_control(
+            r#"{ "id": "sl", "type": "slider",
+                 "bindings": { "value": "@form.neg" } }"#,
+            "sl",
+            &[("form.neg", "number", IrValue::Int(-20))],
+        );
+        let NodePlan::Node(fill) = &neg.children[0] else {
+            panic!();
+        };
+        assert_eq!(fill.width, SizeSpec::FillProportion(0.0));
+    }
+
+    #[test]
+    fn slider_defaults_and_degenerate_ranges_paint_without_panicking() {
+        // No min/max props: the documented 0/100 defaults; bound 60 → 0.6.
+        let (sl, diags) = plan_single_control(
+            r#"{ "id": "sl", "type": "slider",
+                 "bindings": { "value": "@form.vol" } }"#,
+            "sl",
+            &[("form.vol", "number", IrValue::Int(60))],
+        );
+        let NodePlan::Node(fill) = &sl.children[0] else {
+            panic!();
+        };
+        assert_eq!(fill.width, SizeSpec::FillProportion(0.6));
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+
+        // A degenerate range (max <= min) paints 0 — never a panic/NaN.
+        let (degenerate, diags) = plan_single_control(
+            r#"{ "id": "sl", "type": "slider",
+                 "props": { "slider": { "min": 5, "max": 5 } },
+                 "bindings": { "value": "@ui.count" } }"#,
+            "sl",
+            &[],
+        );
+        let NodePlan::Node(fill) = &degenerate.children[0] else {
+            panic!();
+        };
+        assert_eq!(fill.width, SizeSpec::FillProportion(0.0));
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+
+        // No binding at all: 0 position, silently.
+        let (unbound, diags) =
+            plan_single_control(r#"{ "id": "sl", "type": "slider" }"#, "sl", &[]);
+        let NodePlan::Node(fill) = &unbound.children[0] else {
+            panic!();
+        };
+        assert_eq!(fill.width, SizeSpec::FillProportion(0.0));
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+    }
+
+    #[test]
+    fn slider_a_non_number_bound_value_diagnoses_and_paints_zero() {
+        // @form.email is a string: not a numeric position.
+        let (sl, diags) = plan_single_control(
+            r#"{ "id": "sl", "type": "slider",
+                 "bindings": { "value": "@form.email" } }"#,
+            "sl",
+            &[],
+        );
+        let NodePlan::Node(fill) = &sl.children[0] else {
+            panic!();
+        };
+        assert_eq!(fill.width, SizeSpec::FillProportion(0.0));
+        assert_eq!(diags.of_kind(DiagnosticKind::TypeMismatch).len(), 1);
+    }
+
+    #[test]
+    fn slider_a_broken_value_binding_degrades_to_zero_with_a_diagnostic() {
+        let (sl, diags) = plan_single_control(
+            r#"{ "id": "sl", "type": "slider",
+                 "bindings": { "value": "@data.missing" } }"#,
+            "sl",
+            &[],
+        );
+        let NodePlan::Node(fill) = &sl.children[0] else {
+            panic!();
+        };
+        assert_eq!(fill.width, SizeSpec::FillProportion(0.0));
+        assert!(
+            !diags.is_empty(),
+            "the upstream binding read records the diagnostic"
+        );
+    }
+
     #[test]
     fn catalog_fixture_text_inputs_and_selects_plan_with_expected_chrome() {
         // Proof over the real fixture: the sec-forms inputs/selects plan
@@ -5751,6 +7469,265 @@ mod tests {
         let search = find_render(&plan, &format!("{inline}/f-q/f-q-q")).expect("search");
         assert_eq!(search.width, SizeSpec::Fixed(200.0));
         assert_eq!(first_child_content(search), "Search the catalog…");
+    }
+
+    #[test]
+    fn catalog_fixture_toggles_and_slider_plan_with_expected_geometry() {
+        // Proof over the real fixture: the sec-forms checkboxes/radios/
+        // switch/slider and the tabs radio group plan with the expected
+        // geometry, and none of the four stays an unsupported placeholder.
+        let (workspace, themes) = example_project("component_catalog_proto");
+        let frame = frame_of(&workspace, "catalog.frame.json");
+        let ctx = EvalContext::new(&workspace, &themes, "catalog.frame.json", frame, None);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "catalog", &mut diags);
+
+        let unsupported = diags.of_kind(DiagnosticKind::UnsupportedNodeType);
+        assert!(
+            unsupported.iter().all(|d| {
+                !d.message().contains("`checkbox`")
+                    && !d.message().contains("`radio`")
+                    && !d.message().contains("`switch`")
+                    && !d.message().contains("`slider`")
+            }),
+            "the four composite controls must plan: {:?}",
+            unsupported.iter().map(|d| d.message()).collect::<Vec<_>>()
+        );
+
+        let forms = "root/main/content/sec-forms/d-form/d-form-body";
+
+        // -- Checkboxes --------------------------------------------------
+        // pref-email: bound @form.pref_email = true → checked.
+        let email =
+            find_render(&plan, &format!("{forms}/fs-prefs/pref-email")).expect("pref-email plans");
+        assert_eq!(email.kind, RenderKind::Checkbox);
+        let layout = email.layout.as_ref().expect("box layout");
+        assert_eq!(layout.layout, Layout::Row);
+        assert_eq!(layout.align, Align::Center);
+        assert_eq!(layout.gap, Some(8.0));
+        assert_eq!(email.children.len(), 2);
+        let NodePlan::Node(box_child) = &email.children[0] else {
+            panic!();
+        };
+        assert_eq!(box_child.width, SizeSpec::Fixed(15.0));
+        assert_eq!(box_child.height, SizeSpec::Fixed(15.0));
+        // The catalog theme resolves every token to the design-reference
+        // literal: $color.primary #2f6fed, $color.on-accent #ffffff.
+        assert_eq!(
+            box_child.paint.background,
+            Some(Background::Color(rgb(0x2f6fed)))
+        );
+        assert_eq!(
+            box_child.paint.border.as_ref().expect("border").color,
+            rgb(0x2f6fed)
+        );
+        assert_eq!(box_child.paint.radius, Some(3.0));
+        assert_eq!(box_child.children.len(), 1, "checked paints the glyph");
+        let NodePlan::Node(glyph) = &box_child.children[0] else {
+            panic!();
+        };
+        assert_eq!(glyph.text.as_ref().expect("glyph").content, "\u{2713}");
+        assert_eq!(glyph.paint.color, Some(rgb(0xffffff)));
+        let NodePlan::Node(label) = &email.children[1] else {
+            panic!();
+        };
+        let text = label.text.as_ref().expect("label");
+        assert_eq!(text.content, "Email");
+        assert_eq!(text.font_size, Some(13.8));
+        assert_eq!(label.paint.color, Some(rgb(0x1d2733)));
+
+        // pref-sms: bound false → unchecked (surface box, strong border,
+        // no glyph).
+        let sms =
+            find_render(&plan, &format!("{forms}/fs-prefs/pref-sms")).expect("pref-sms plans");
+        let NodePlan::Node(box_child) = &sms.children[0] else {
+            panic!();
+        };
+        assert_eq!(
+            box_child.paint.background,
+            Some(Background::Color(rgb(0xffffff)))
+        );
+        assert_eq!(
+            box_child.paint.border.as_ref().expect("border").color,
+            rgb(0xb9c2cd)
+        );
+        assert!(box_child.children.is_empty());
+
+        // terms: no binding → unchecked, silently. terms-disabled: the
+        // disabled prop paints the group opacity on the whole control.
+        let terms = find_render(&plan, &format!("{forms}/f-terms/terms")).expect("terms plans");
+        let NodePlan::Node(box_child) = &terms.children[0] else {
+            panic!();
+        };
+        assert!(box_child.children.is_empty());
+        assert_eq!(terms.paint.opacity, None);
+        let terms_disabled = find_render(&plan, &format!("{forms}/f-terms/terms-disabled"))
+            .expect("terms-disabled plans");
+        assert_eq!(terms_disabled.paint.opacity, Some(0.55));
+
+        // -- Radios ------------------------------------------------------
+        // plan-free: bound @form.plan = "free" equals the props value →
+        // checked (inner dot); plan-pro/plan-team unchecked.
+        let free =
+            find_render(&plan, &format!("{forms}/fs-plan/plan-free")).expect("plan-free plans");
+        assert_eq!(free.kind, RenderKind::Radio);
+        assert_eq!(free.children.len(), 2);
+        let NodePlan::Node(circle) = &free.children[0] else {
+            panic!();
+        };
+        assert_eq!(circle.width, SizeSpec::Fixed(15.0));
+        assert_eq!(circle.paint.radius, Some(9999.0));
+        assert_eq!(
+            circle.paint.background,
+            Some(Background::Color(rgb(0xffffff)))
+        );
+        assert_eq!(
+            circle.paint.border.as_ref().expect("border").color,
+            rgb(0xb9c2cd)
+        );
+        assert_eq!(circle.children.len(), 1, "checked paints the dot");
+        let NodePlan::Node(dot) = &circle.children[0] else {
+            panic!();
+        };
+        assert_eq!(dot.width, SizeSpec::Fixed(7.0));
+        assert_eq!(dot.paint.background, Some(Background::Color(rgb(0x2f6fed))));
+        // The label child paints beside the circle at the built-in size.
+        let NodePlan::Node(label) = &free.children[1] else {
+            panic!();
+        };
+        let text = label.text.as_ref().expect("label");
+        assert_eq!(text.content, "Free");
+        assert_eq!(text.font_size, Some(13.8));
+        for id in ["plan-pro", "plan-team"] {
+            let radio = find_render(&plan, &format!("{forms}/fs-plan/{id}")).expect("radio plans");
+            let NodePlan::Node(circle) = &radio.children[0] else {
+                panic!();
+            };
+            assert!(circle.children.is_empty(), "{id} unchecked paints no dot");
+        }
+
+        // -- Switches ----------------------------------------------------
+        // sw-notif: bound @form.notifications = true → on.
+        let notif =
+            find_render(&plan, &format!("{forms}/f-switches/sw-notif")).expect("sw-notif plans");
+        assert_eq!(notif.kind, RenderKind::Switch);
+        let NodePlan::Node(track) = &notif.children[0] else {
+            panic!();
+        };
+        assert_eq!(track.width, SizeSpec::Fixed(40.0));
+        assert_eq!(track.height, SizeSpec::Fixed(22.0));
+        assert_eq!(
+            track.paint.background,
+            Some(Background::Color(rgb(0x2f6fed)))
+        );
+        assert_eq!(track.paint.radius, Some(9999.0));
+        let NodePlan::Node(knob) = &track.children[0] else {
+            panic!();
+        };
+        assert_eq!(knob.width, SizeSpec::Fixed(16.0));
+        assert_eq!(
+            knob.paint.background,
+            Some(Background::Color(rgb(0xffffff)))
+        );
+        assert_eq!(
+            knob.stack,
+            Some(StackPlacement::Parent {
+                offset: (21.0, 3.0)
+            }),
+            "the on knob shifts +18px"
+        );
+        let NodePlan::Node(label) = &notif.children[1] else {
+            panic!();
+        };
+        let text = label.text.as_ref().expect("label");
+        assert_eq!(text.content, "Enable notifications");
+        assert_eq!(text.font_size, Some(13.8));
+
+        // sw-dark: bound false → off (the $border.strong color track,
+        // knob at the 3px inset).
+        let dark =
+            find_render(&plan, &format!("{forms}/f-switches/sw-dark")).expect("sw-dark plans");
+        let NodePlan::Node(track) = &dark.children[0] else {
+            panic!();
+        };
+        assert_eq!(
+            track.paint.background,
+            Some(Background::Color(rgb(0xb9c2cd)))
+        );
+        let NodePlan::Node(knob) = &track.children[0] else {
+            panic!();
+        };
+        assert_eq!(
+            knob.stack,
+            Some(StackPlacement::Parent { offset: (3.0, 3.0) })
+        );
+
+        // -- Slider ------------------------------------------------------
+        // volume: bound @form.volume = 60, min 0 max 100 → p = 0.6.
+        let volume = find_render(&plan, &format!("{forms}/f-volume/volume")).expect("volume plans");
+        assert_eq!(volume.kind, RenderKind::Slider);
+        assert_eq!(volume.width, SizeSpec::Fill);
+        assert_eq!(volume.height, SizeSpec::Hug);
+        assert_eq!(volume.children.len(), 3);
+        let NodePlan::Node(fill) = &volume.children[0] else {
+            panic!();
+        };
+        assert_eq!(fill.width, SizeSpec::FillProportion(0.6));
+        assert_eq!(fill.height, SizeSpec::Fixed(4.0));
+        assert_eq!(
+            fill.paint.background,
+            Some(Background::Color(rgb(0x2f6fed)))
+        );
+        let NodePlan::Node(thumb) = &volume.children[1] else {
+            panic!();
+        };
+        assert_eq!(thumb.width, SizeSpec::Fixed(14.0));
+        assert_eq!(
+            thumb.paint.background,
+            Some(Background::Color(rgb(0xffffff)))
+        );
+        let thumb_border = thumb.paint.border.as_ref().expect("thumb border");
+        assert_eq!(thumb_border.color, rgb(0x2f6fed));
+        assert_eq!(thumb_border.width, 2.0);
+        assert_eq!(
+            thumb.layout.as_ref().expect("thumb layout").margin,
+            [0.0, -7.0, 0.0, -7.0]
+        );
+        let NodePlan::Node(remainder) = &volume.children[2] else {
+            panic!();
+        };
+        assert_eq!(
+            remainder.width,
+            SizeSpec::FillProportion(1.0 - 0.6),
+            "the remainder takes the complementary grow factor"
+        );
+        assert_eq!(
+            remainder.paint.background,
+            Some(Background::Color(rgb(0xd8dee6)))
+        );
+
+        // -- The tabs radio group ----------------------------------------
+        // tab1: bound @ui.tab = "specs" equals the props value → checked.
+        let tabs = "root/main/content/sec-navigation/d-tabs/d-tabs-body/tabs/tab-bar";
+        let tab1 = find_render(&plan, &format!("{tabs}/tab1")).expect("tab1 plans");
+        assert_eq!(tab1.kind, RenderKind::Radio);
+        let NodePlan::Node(circle) = &tab1.children[0] else {
+            panic!();
+        };
+        assert_eq!(circle.children.len(), 1, "the active tab paints the dot");
+        let NodePlan::Node(label) = &tab1.children[1] else {
+            panic!();
+        };
+        let text = label.text.as_ref().expect("label");
+        assert_eq!(text.content, "Specs");
+        assert_eq!(text.font_size, Some(13.8));
+        for id in ["tab2", "tab3"] {
+            let tab = find_render(&plan, &format!("{tabs}/{id}")).expect("tab plans");
+            let NodePlan::Node(circle) = &tab.children[0] else {
+                panic!();
+            };
+            assert!(circle.children.is_empty(), "{id} unchecked paints no dot");
+        }
     }
 
     // -- Item 5: canvas scroll metrics override (Wave A2 router) --

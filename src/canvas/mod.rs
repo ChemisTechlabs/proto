@@ -135,8 +135,7 @@
 //! scroll none/vertical/horizontal/both with clipping and resolved
 //! `style.scrollbar` presentation) and `text` leaves with real content and
 //! resolved paint. All IR geometry scales with the canvas zoom; app chrome
-//! does not. Unsupported node types (the interactive primitives other
-//! than `button`, `text_input` and `select`, image, overlay — Waves 12-13)
+//! does not. Unsupported node types (`image`, overlay — Wave 13)
 //! render identified placeholders
 //! with diagnostics. Unresolved placements keep the wave-3
 //! rectangle/label/indicator behavior.
@@ -160,6 +159,16 @@
 //! option's label; the option list itself is not painted (closed
 //! control). No events, no hover/focus states.
 //!
+//! The composite-controls step paints `checkbox`, `radio`, `switch` and
+//! `slider` (static initial paint only, same binding policy): each plans
+//! as a row box whose indicator shapes are synthetic child boxes planned
+//! in [`frame_plan`] (box + check glyph, circle + inner dot, track +
+//! offset knob, fill + thumb + remainder tiling) — the cascade base
+//! carries the label color and the disabled group opacity, and the
+//! shape colors resolve through the frame theme with literal fallbacks.
+//! The slider look is an engine approximation (the IR carried no
+//! measures for it — documented at `frame_plan::plan_slider`).
+//!
 //! Wave 11 adds component instance expansion ([`eval_components`]): a node
 //! whose `type` names a registered component plans as the component's
 //! subtree — the instance id replaces the root's `self`, class/style/
@@ -167,10 +176,8 @@
 //! instance props (resolved in the instance's scope), instance children
 //! append, and nested instances expand recursively with cycle detection.
 //! Unknown component names keep the identified placeholder. Frame
-//! states/breakpoints remain Wave 11 work; the remaining interactive
-//! primitives (checkbox, radio, switch, slider) are Wave 12 (`button`
-//! paints since the primitive-defaults step, `text_input`/`select` since
-//! the leaf-controls step).
+//! states/breakpoints remain Wave 11 work; `image` and `overlay` remain
+//! unpainted (Wave 13).
 //!
 //! Canvas-engine migration (phases 1-3, final): the pure, unit-tested
 //! planner, plan types, element-id helpers and the view-owned inner scroll

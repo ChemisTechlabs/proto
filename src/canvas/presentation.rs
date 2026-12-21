@@ -69,11 +69,13 @@
 //! Runtime hover/pressed/focus layers and two-way interaction are out of
 //! scope. Component instance expansion (Wave 11) lives in
 //! [`super::eval_components`] and feeds this cascade the merged root node;
-//! frame states/breakpoints remain Wave 11 work; the remaining
-//! interactive primitives (checkbox, radio, switch, slider) are Wave 12 —
-//! `button` paints through the built-in defaults of
-//! [`super::primitive_defaults`], and `text_input`/`select` paint since
-//! the leaf-controls step (static initial values only).
+//! frame states/breakpoints remain Wave 11 work; `image` and `overlay`
+//! remain unpainted (Wave 13) — `button` paints through the built-in
+//! defaults of [`super::primitive_defaults`], `text_input`/`select` since
+//! the leaf-controls step (static initial values only), and
+//! `checkbox`/`radio`/`switch`/`slider` since the composite-controls step
+//! (their cascade bases carry the label color and the disabled group
+//! opacity; the indicator shapes resolve in the planner).
 
 use super::board_canvas::parse_hex_color;
 use super::diagnostics::{DiagnosticKind, RenderDiagnostic, RenderDiagnostics};
@@ -320,18 +322,23 @@ impl<'a> EvalContext<'a> {
     }
 
     /// The bottom cascade layer: the built-in defaults of the node's
-    /// primitive ([`super::primitive_defaults`]). `button`, `text_input`
-    /// and `select` are the interactive primitives with built-in
-    /// defaults; every other node type gets an empty base (the
-    /// pre-existing behavior). Each base reads the resolved props it
-    /// needs (the button `variant`, the text_input `readonly`) and the
-    /// initial control state (disabled → group opacity; readonly or
-    /// disabled → the alt input chrome); its token refs resolve through
-    /// the effective theme with literal fallbacks — absent optional
-    /// default tokens stay silent, genuinely broken refs record a
-    /// diagnostic (see [`primitive_defaults::resolve_button_style_defaults`]
-    /// and [`primitive_defaults::resolve_text_input_style_defaults`]).
-    /// A node whose props do not match its typed shape gets no base —
+    /// primitive ([`super::primitive_defaults`]). `button`, `text_input`,
+    /// `select`, `checkbox`, `radio`, `switch` and `slider` are the
+    /// interactive primitives with built-in defaults; every other node
+    /// type gets an empty base (the pre-existing behavior). Each base
+    /// reads the resolved props it needs (the button `variant`, the
+    /// text_input `readonly`) and the initial control state (disabled →
+    /// group opacity; readonly or disabled → the alt input chrome); its
+    /// token refs resolve through the effective theme with literal
+    /// fallbacks — absent optional default tokens stay silent, genuinely
+    /// broken refs record a diagnostic (see
+    /// [`primitive_defaults::resolve_button_style_defaults`] and
+    /// [`primitive_defaults::resolve_text_input_style_defaults`]). The
+    /// toggle controls (`checkbox`/`radio`/`switch`) carry the
+    /// convenience-label color and the disabled opacity; the slider only
+    /// the disabled opacity (their indicator shapes are synthetic
+    /// children whose built-in paint the planner resolves directly). A
+    /// node whose props do not match its typed shape gets no base —
     /// the planner identifies that node separately.
     fn primitive_defaults_base(
         &self,
@@ -394,6 +401,45 @@ impl<'a> EvalContext<'a> {
                 }
                 let disabled = control.disabled().unwrap_or(false);
                 primitive_defaults::resolve_select_style_defaults(
+                    disabled,
+                    &resolve_token,
+                    node_path,
+                    diags,
+                )
+            }
+            Ok(node_type @ (NodeType::Checkbox | NodeType::Radio | NodeType::Switch)) => {
+                // The toggle controls paint no chrome of their own (the
+                // indicator shapes are synthetic children planned in
+                // `frame_plan`); the base carries the convenience-label
+                // color and the disabled group opacity. A mismatched
+                // props shape gets no base — the planner identifies that
+                // node separately.
+                let shape_ok = match &node.props {
+                    Props::Primitive(p) => p.kind() == node_type,
+                    Props::Component(map) => map.is_empty(),
+                };
+                if !shape_ok {
+                    return ResolvedStyle::default();
+                }
+                let disabled = control.disabled().unwrap_or(false);
+                primitive_defaults::resolve_toggle_style_defaults(
+                    disabled,
+                    &resolve_token,
+                    node_path,
+                    diags,
+                )
+            }
+            Ok(NodeType::Slider) => {
+                // No prop feeds the slider base (disabled arrives via
+                // the control state), but a mismatched props shape gets
+                // no base either.
+                match &node.props {
+                    Props::Primitive(PrimitiveProps::Slider(_)) => {}
+                    Props::Component(map) if map.is_empty() => {}
+                    _ => return ResolvedStyle::default(),
+                }
+                let disabled = control.disabled().unwrap_or(false);
+                primitive_defaults::resolve_slider_style_defaults(
                     disabled,
                     &resolve_token,
                     node_path,
@@ -2220,9 +2266,11 @@ mod tests {
     }
 
     #[test]
-    fn primitive_defaults_base_covers_the_leaf_controls_only() {
+    fn primitive_defaults_base_covers_the_interactive_primitives() {
         // The cascade base of `text_input`/`select` is the shared `.input`
-        // chrome; every other node type keeps an empty base.
+        // chrome; the toggle controls carry the label color + disabled
+        // opacity, the slider only the disabled opacity; every other node
+        // type keeps an empty base.
         let themes = constructed_themes();
         let workspace = workspace();
         let frame = constructed_frame();
@@ -2259,6 +2307,53 @@ mod tests {
         let style = ctx.resolve_style(&select, &Default::default(), "root/s", &mut diags);
         assert_eq!(style.background, Some(Background::Color(rgb(0xeef1f5))));
         assert_eq!(style.color, Some(rgb(0x5d6a78)));
+        assert_eq!(style.opacity, Some(0.55));
+
+        // checkbox: the toggle base carries the convenience-label color
+        // ($color.text resolves through the test theme → #1a1a1a — NOT
+        // the #1d2733 literal) and no chrome of its own.
+        let checkbox = parse_node(r#"{ "id": "cb", "type": "checkbox" }"#);
+        let style = ctx.resolve_style(&checkbox, &Default::default(), "root/cb", &mut diags);
+        assert_eq!(style.color, Some(rgb(0x1a1a1a)));
+        assert_eq!(style.background, None);
+        assert_eq!(style.border, None);
+        assert_eq!(style.opacity, None);
+
+        // A disabled switch paints the group opacity on the whole control.
+        let switch = parse_node(
+            r#"{ "id": "sw", "type": "switch",
+                 "props": { "switch": { "disabled": true } } }"#,
+        );
+        let style = ctx.resolve_style(&switch, &Default::default(), "root/sw", &mut diags);
+        assert_eq!(style.color, Some(rgb(0x1a1a1a)));
+        assert_eq!(style.opacity, Some(0.55));
+
+        // A mismatched props shape gets no base (the planner identifies
+        // the node separately). Constructed programmatically — the
+        // type-directed props parser rejects a mismatched tag at load.
+        let mut mismatched = parse_node(r#"{ "id": "mm", "type": "checkbox" }"#);
+        mismatched.props = Props::Primitive(PrimitiveProps::Button(
+            serde_json::from_str("{}").expect("all button props are optional"),
+        ));
+        let style = ctx.resolve_style(&mismatched, &Default::default(), "root/mm", &mut diags);
+        assert_eq!(style.color, None);
+        assert_eq!(style.opacity, None);
+
+        // The slider base carries only the disabled opacity.
+        let slider = parse_node(r#"{ "id": "sl", "type": "slider" }"#);
+        let style = ctx.resolve_style(&slider, &Default::default(), "root/sl", &mut diags);
+        assert_eq!(style.color, None);
+        assert_eq!(style.opacity, None);
+        let slider_disabled = parse_node(
+            r#"{ "id": "sld", "type": "slider",
+                 "props": { "slider": { "disabled": true } } }"#,
+        );
+        let style = ctx.resolve_style(
+            &slider_disabled,
+            &Default::default(),
+            "root/sld",
+            &mut diags,
+        );
         assert_eq!(style.opacity, Some(0.55));
 
         // A container keeps an empty base (no built-in defaults leak).
