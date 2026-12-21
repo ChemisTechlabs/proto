@@ -1,8 +1,8 @@
 //! The MCP tool surface of the in-process server (Phase 4,
 //! ChemisTechlabs/proto#5).
 //!
-//! Nine tools over the existing CRUD layer (src/storage/crud.rs) — no new
-//! storage behavior. The server shares the app's one [`Store`]; every tool
+//! Ten tools over the storage layer (src/storage/crud.rs). The server shares
+//! the app's one [`Store`]; every tool
 //! body runs on the MCP server's own runtime and spawns its store work on
 //! the store's dedicated runtime through `on_store` — the pattern
 //! src/canvas/live_bridge.rs documents for store work out of the UI
@@ -35,6 +35,7 @@
 //!
 //! | tool | kind | semantics |
 //! | --- | --- | --- |
+//! | `create_project` | write | create an EMPTY project from a title (project root + default `main` board) through the shared storage creation path |
 //! | `list_projects` | read | every project, ordered by name: short id + title |
 //! | `get_frame` | read | a frame's IR content by project + frame short id |
 //! | `save_frame` | write | full-document frame upsert (with revision snapshot); raises the live event that repaints a running canvas |
@@ -64,6 +65,15 @@ use crate::storage::{StorageError, Store, mapping};
 // ---------------------------------------------------------------------------
 // Tool input schemas (explicit JSON Schema, derived from these structs)
 // ---------------------------------------------------------------------------
+
+/// Arguments of `create_project`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CreateProjectRequest {
+    /// The display title. The project short id (slug) is derived from it by
+    /// the shared storage creation path.
+    pub title: String,
+}
 
 /// Arguments of `get_frame`.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -299,6 +309,30 @@ impl ProtoMcp {
 
 #[tool_router]
 impl ProtoMcp {
+    #[tool(
+        description = "Create a new EMPTY project from a display title through the same storage creation path as the canvas. The project short id is derived from the title. The new project contains its project root and one default empty board (`main`, title `Main`); no frames or themes are created. Returns the short id, title and record id. An existing derived short id or a title with no ASCII letters or digits is a tool error."
+    )]
+    async fn create_project(
+        &self,
+        Parameters(request): Parameters<CreateProjectRequest>,
+    ) -> CallToolResult {
+        let title = request.title;
+        match on_store(&self.store, move |store| async move {
+            store.create_project(&title).await
+        })
+        .await
+        {
+            Ok(entry) => json_result(&json!({
+                "created": {
+                    "name": entry.name,
+                    "title": entry.title,
+                    "record_id": entry.id.to_sql(),
+                }
+            })),
+            Err(error) => error,
+        }
+    }
+
     #[tool(
         description = "List every project in the embedded store, ordered by name. Returns each project's short name (the `project` argument the other tools take) and its display title."
     )]
@@ -572,7 +606,8 @@ impl ServerHandler for ProtoMcp {
             .with_server_info(Implementation::new("proto", env!("CARGO_PKG_VERSION")))
             .with_instructions(
                 "Proto IR workspace tools over the app's embedded store. \
-                 Identify projects, boards, frames and placements by their short ids \
+                 create_project creates an empty project from a title; its derived short id \
+                 is returned. Identify projects, boards, frames and placements by their short ids \
                  (list_projects, list_boards, list_placements, list_themes return them). \
                  get_frame/get_board return IR document content; save_frame takes the same \
                  shape. Writes raise live events that repaint a running canvas.",
@@ -597,6 +632,7 @@ mod tests {
     use crate::loader::load_project;
     use crate::mcp::{MCP_PATH, McpServer, McpServerConfig};
     use crate::storage::live::{ChangeAction, LiveHub};
+    use crate::validate::validate_workspace;
     use crate::values::Position;
 
     /// Positive assertions wait this long for a live event; delivery crosses
@@ -675,6 +711,69 @@ mod tests {
         assert_eq!(projects.len(), 1);
         assert_eq!(projects[0]["name"], "hello-tabs");
         assert_eq!(projects[0]["title"], "Hello Tabs");
+
+        teardown(handler, store).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn create_project_builds_an_empty_valid_project_through_the_shared_path() {
+        let (_dir, store) = fixture_store().await;
+        let handler = ProtoMcp::new(store.clone());
+
+        let result = handler
+            .create_project(Parameters(CreateProjectRequest {
+                title: "  Agent Project  ".into(),
+            }))
+            .await;
+        assert_eq!(result.is_error, Some(false), "{}", result_text(&result));
+        let created = result_json(&result);
+        assert_eq!(created["created"]["name"], "agent-project");
+        assert_eq!(created["created"]["title"], "Agent Project");
+        assert!(
+            created["created"]["record_id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("project:")),
+            "the confirmation carries the record id: {created}"
+        );
+
+        // The tool landed through the one shared store path, and the result
+        // is an empty workspace that validates without findings.
+        let workspace = store
+            .load_workspace("agent-project")
+            .await
+            .expect("load created project");
+        assert!(
+            validate_workspace(&workspace).is_empty(),
+            "the MCP-created project validates cleanly"
+        );
+        assert_eq!(workspace.boards.len(), 1);
+        assert_eq!(workspace.boards[0].1.meta.id, "main");
+        assert_eq!(workspace.boards[0].1.meta.title.as_deref(), Some("Main"));
+        assert!(workspace.boards[0].1.frames.is_empty());
+        assert!(workspace.frames.is_empty());
+        assert!(workspace.themes.is_empty());
+
+        let boards = handler
+            .list_boards(Parameters(ProjectRequest {
+                project: "agent-project".into(),
+            }))
+            .await;
+        assert_eq!(result_json(&boards)["boards"], json!(["main"]));
+
+        // Creation is not an upsert, and an unusable title is a clear tool
+        // error rather than a panic or a silently empty short id.
+        let duplicate = handler
+            .create_project(Parameters(CreateProjectRequest {
+                title: "agent project".into(),
+            }))
+            .await;
+        assert_tool_error(&duplicate, "project `agent-project` already exists");
+        let invalid = handler
+            .create_project(Parameters(CreateProjectRequest {
+                title: "!!!".into(),
+            }))
+            .await;
+        assert_tool_error(&invalid, "at least one ASCII letter or digit");
 
         teardown(handler, store).await;
     }
@@ -1335,6 +1434,7 @@ mod tests {
         assert_eq!(
             names,
             vec![
+                "create_project",
                 "get_board",
                 "get_frame",
                 "list_boards",
@@ -1376,6 +1476,8 @@ mod tests {
                 .unwrap_or_else(|| panic!("tool {name}"))
                 .clone()
         };
+        let create_project = by_name("create_project");
+        assert_eq!(create_project["inputSchema"]["required"], json!(["title"]));
         let get_frame = by_name("get_frame");
         assert_eq!(
             get_frame["inputSchema"]["required"],

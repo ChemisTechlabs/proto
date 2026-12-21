@@ -75,9 +75,12 @@ use surrealdb::types::{Object, RecordId, SurrealValue, Value as Sv};
 use super::mapping::{self, Body};
 use super::{StorageError, Store};
 use crate::component::{Component, ComponentRegistry};
-use crate::document::{Board, DesignSystem, Document, Frame, Placement, Project};
+use crate::document::{
+    Board, BoardMeta, DesignSystem, Document, Frame, ParentRef, Placement, Project,
+    ProjectDefaults, ProjectMeta,
+};
 use crate::theme::Theme;
-use crate::validate::Workspace;
+use crate::validate::{CURRENT_SCHEMA_VERSION, Workspace};
 use crate::values::SchemaVersion;
 
 // ---------------------------------------------------------------------------
@@ -185,6 +188,98 @@ fn build_project_content(body: &Body, boards: &[RecordId]) -> Object {
     let links: Vec<Sv> = boards.iter().map(|r| Sv::RecordId(r.clone())).collect();
     content.insert("boards", Sv::Array(links.into()));
     content
+}
+
+// ---------------------------------------------------------------------------
+// Empty-project creation (the shared UI/MCP creation path)
+// ---------------------------------------------------------------------------
+
+/// Derive a project short id (slug) from its display title: ASCII letters
+/// and digits are kept (lowercased), every other run of characters becomes
+/// one `-`, and leading/trailing separators are removed. A title with no
+/// ASCII letters or digits has no usable short id and is rejected.
+fn project_slug(title: &str) -> Result<String, StorageError> {
+    let mut slug = String::new();
+    let mut separator_pending = false;
+    for ch in title.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            if separator_pending && !slug.is_empty() {
+                slug.push('-');
+            }
+            separator_pending = false;
+            slug.push(ch.to_ascii_lowercase());
+        } else {
+            separator_pending = true;
+        }
+    }
+    if slug.is_empty() {
+        return Err(err_data(
+            "project title must contain at least one ASCII letter or digit",
+        ));
+    }
+    Ok(slug)
+}
+
+/// The current UTC date in the IR meta `yyyy-mm-dd` form. `Datetime` is
+/// already part of the store's public surrealdb API; no date dependency is
+/// added for project creation.
+fn today_ymd() -> String {
+    surrealdb::types::Datetime::now()
+        .into_inner()
+        .format("%Y-%m-%d")
+        .to_string()
+}
+
+/// Build the in-memory workspace of a new EMPTY project: the project root
+/// plus one default empty board (`main`, display title `Main`). No frames,
+/// themes, components, design system or assets are created.
+///
+/// `ProjectDefaults` and `ProjectMeta::author` are required by the IR struct
+/// even though an empty project has no theme documents or user system yet.
+/// Their placeholder values are deliberately not references to records:
+/// validation does not resolve project defaults against loaded themes, and
+/// rendering resolves themes from frames, of which there are none. The
+/// placeholders are replaced when those features are added.
+fn empty_project_workspace(name: &str, title: &str) -> Workspace {
+    let today = today_ymd();
+    let project = Project {
+        schema_version: SchemaVersion(CURRENT_SCHEMA_VERSION.to_string()),
+        meta: ProjectMeta {
+            id: name.to_string(),
+            name: title.to_string(),
+            author: String::new(),
+            created: today.clone(),
+            updated: today,
+        },
+        defaults: ProjectDefaults {
+            theme: "default".to_string(),
+            mode: "light".to_string(),
+        },
+        boards: vec![mapping::board_file_name("main")],
+        frames: None,
+        themes: None,
+        components_dir: None,
+        design_system: None,
+        assets_root: None,
+    };
+    let board = Board {
+        schema_version: None,
+        meta: BoardMeta {
+            id: "main".to_string(),
+            title: Some("Main".to_string()),
+        },
+        parent: ParentRef {
+            project: name.to_string(),
+        },
+        layout: None,
+        grid: None,
+        frames: Vec::new(),
+    };
+    Workspace {
+        project: Some(project),
+        boards: vec![(mapping::board_file_name("main"), board)],
+        ..Workspace::default()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -810,6 +905,46 @@ async fn commit_or_cancel<T>(
 }
 
 impl Store {
+    /// Create a new EMPTY project from its display title and return its
+    /// picker entry. This is the ONE creation path shared by the canvas
+    /// "New Project" dialog and the MCP `create_project` tool.
+    ///
+    /// The short id is derived from the title by [`project_slug`]. The new
+    /// workspace ([`empty_project_workspace`]) is written through the same
+    /// transactional ingest orchestration as a loaded workspace, so the
+    /// project record, its default `main` board, the dual project↔board
+    /// links and both revision snapshots are identical in shape to an
+    /// ingested project. Creation is NOT an upsert: an existing short id is
+    /// rejected inside the same transaction rather than overwritten.
+    pub async fn create_project(&self, title: &str) -> Result<ProjectEntry, StorageError> {
+        let title = title.trim();
+        let name = project_slug(title)?;
+        let tx = self.db().clone().begin().await.map_err(err_query)?;
+        let result = async {
+            let mut vars = Object::new();
+            vars.insert("name", name.as_str());
+            let existing: Vec<Json> = take0(
+                tx.query("SELECT id FROM project WHERE name = $name")
+                    .bind(vars),
+            )
+            .await?;
+            if existing.first().is_some() {
+                return Err(err_data(format!("project `{name}` already exists")));
+            }
+
+            let workspace = empty_project_workspace(&name, title);
+            ingest_workspace_tx(&tx, &workspace).await?;
+            let id = resolve_project(&tx, &name).await?;
+            Ok(ProjectEntry {
+                id,
+                name,
+                title: title.to_string(),
+            })
+        }
+        .await;
+        commit_or_cancel(tx, result).await
+    }
+
     /// Save a project (upsert by name) with its ordered board links, in one
     /// transaction with a revision snapshot. `boards` are the board record
     /// ids in menu order.
@@ -2525,6 +2660,109 @@ mod tests {
             );
         }
         map
+    }
+
+    #[test]
+    fn project_slug_derives_short_ids_and_rejects_unusable_titles() {
+        assert_eq!(project_slug("Hello Tabs").unwrap(), "hello-tabs");
+        assert_eq!(
+            project_slug("  My   New_Project -- v2  ").unwrap(),
+            "my-new-project-v2"
+        );
+        assert_eq!(project_slug("123").unwrap(), "123");
+        assert_eq!(project_slug("Café").unwrap(), "caf");
+        assert_eq!(
+            project_slug("---").unwrap_err().to_string(),
+            "store data error: project title must contain at least one ASCII letter or digit"
+        );
+        assert!(project_slug("  ").is_err());
+        assert!(project_slug("").is_err());
+    }
+
+    #[test]
+    fn empty_project_workspace_has_the_locked_shape_and_validates() {
+        let ws = empty_project_workspace("my-project", "My Project");
+        let project = ws.project.as_ref().expect("project root");
+        assert_eq!(project.schema_version.0, CURRENT_SCHEMA_VERSION);
+        assert_eq!(project.meta.id, "my-project");
+        assert_eq!(project.meta.name, "My Project");
+        assert_eq!(project.meta.created, project.meta.updated);
+        assert_eq!(project.meta.created.len(), 10);
+        assert_eq!(project.boards, vec!["main.board.json"]);
+        assert!(project.frames.is_none());
+        assert!(project.themes.is_none());
+
+        assert_eq!(ws.boards.len(), 1);
+        let (path, board) = &ws.boards[0];
+        assert_eq!(path, "main.board.json");
+        assert_eq!(board.meta.id, "main");
+        assert_eq!(board.meta.title.as_deref(), Some("Main"));
+        assert_eq!(board.parent.project, "my-project");
+        assert!(board.frames.is_empty());
+        assert!(ws.frames.is_empty());
+        assert!(ws.themes.is_empty());
+
+        let findings = validate_workspace(&ws);
+        assert!(
+            findings.is_empty(),
+            "a new empty project validates cleanly: {findings:?}"
+        );
+    }
+
+    /// Proof of the required creation round-trip: the shared creation path
+    /// -> store read -> flatten export -> `load_project` ->
+    /// `validate_workspace`. Also pins duplicate and invalid-title errors.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn create_project_round_trip_loads_and_validates() {
+        let store_dir = tempfile::tempdir().unwrap();
+        let store = Store::open(store_dir.path()).await.expect("open store");
+
+        let entry = store
+            .create_project("  My New Project  ")
+            .await
+            .expect("create project");
+        assert_eq!(entry.name, "my-new-project");
+        assert_eq!(entry.title, "My New Project");
+        assert_eq!(entry.id.table.as_str(), "project");
+
+        let stored = store
+            .load_workspace(&entry.name)
+            .await
+            .expect("load created workspace");
+        assert!(validate_workspace(&stored).is_empty());
+        assert_eq!(count(&store, "project").await, 1);
+        assert_eq!(count(&store, "board").await, 1);
+        assert_eq!(count(&store, "revision").await, 2);
+
+        let export_dir = tempfile::tempdir().unwrap();
+        store
+            .export_project(&entry.name, export_dir.path())
+            .await
+            .expect("export created project");
+        let reloaded = load_project(export_dir.path()).expect("load exported project");
+        let errors: Vec<_> = validate_workspace(&reloaded)
+            .into_iter()
+            .filter(|finding| finding.severity == Severity::Error)
+            .collect();
+        assert!(
+            errors.is_empty(),
+            "the exported created project validates cleanly: {errors:?}"
+        );
+        assert!(export_dir.path().join("project.json").is_file());
+        assert!(export_dir.path().join("main.board.json").is_file());
+
+        let duplicate = store.create_project("My New Project").await.unwrap_err();
+        assert!(
+            duplicate
+                .to_string()
+                .contains("project `my-new-project` already exists"),
+            "unexpected duplicate error: {duplicate}"
+        );
+        assert!(store.create_project("!!!").await.is_err());
+        assert_eq!(count(&store, "project").await, 1);
+        assert_eq!(count(&store, "board").await, 1);
+
+        store.close().await.expect("close store");
     }
 
     /// Round-trip: examples/hello_tabs_proto -> load -> ingest into a fresh

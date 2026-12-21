@@ -75,15 +75,18 @@
 //! readers (the driver test) can order their writes after the bridge is
 //! listening.
 
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use futures::StreamExt as _;
 use gpui_kit::component::WindowExt as _;
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::label::Label;
 use gpui_kit::{
-    App, AsyncWindowContext, Context, ParentElement as _, Styled as _, WeakEntity, Window, div,
+    App, AppContext as _, AsyncWindowContext, Context, ParentElement as _, Styled as _, WeakEntity,
+    Window, div,
 };
 use surrealdb::types::RecordId;
 use tokio::sync::broadcast::error::RecvError;
@@ -101,8 +104,8 @@ use crate::storage::live::{Change, ChangeAction, LiveHub, OBSERVABLE_TABLES};
 pub use crate::storage::paths::default_store_path;
 
 use super::{
-    CanvasView, DbProjectState, LoadedProject, OpenProjectResult, show_open_failure,
-    validate_loaded,
+    CanvasView, DbProjectState, LoadedProject, OpenProjectResult, show_error_dialog,
+    show_open_failure, validate_loaded,
 };
 
 /// The project-tab key of a store-opened project: `db://<name>`. The open
@@ -120,6 +123,9 @@ pub enum PendingStoreOp {
     IngestAndOpen(PathBuf),
     /// Open a project already in the store by name.
     Open(String),
+    /// Create an empty project from its title through `Store::create_project`,
+    /// then open it from the DB (the New Project dialog).
+    CreateAndOpen(String),
     /// List the store's projects in the picker dialog (the Open button).
     ListProjects,
 }
@@ -218,6 +224,7 @@ impl CanvasView {
         match op {
             PendingStoreOp::IngestAndOpen(dir) => self.ingest_and_open(window, cx, dir),
             PendingStoreOp::Open(name) => self.open_project_from_store(window, cx, name),
+            PendingStoreOp::CreateAndOpen(title) => self.create_project_and_open(window, cx, title),
             PendingStoreOp::ListProjects => self.list_projects_and_pick(window, cx),
         }
     }
@@ -227,6 +234,59 @@ impl CanvasView {
     /// keeps the native file picker (filesystem flow) reachable.
     pub(crate) fn open_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.ensure_store(window, cx, PendingStoreOp::ListProjects);
+    }
+
+    /// The "New Project" button handler: ask for the display title only. The
+    /// slug derivation, empty-project shape and write all stay in the shared
+    /// [`Store::create_project`] path; this dialog only collects the title and
+    /// submits it. Escape/Cancel close without touching the store.
+    pub(crate) fn new_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Persistent entities are created before opening, never inside the
+        // dialog builder (the WindowExt::open_dialog contract). The one-time
+        // guard gives the input initial focus without stealing it back when
+        // the dialog layer rebuilds.
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Project title"));
+        let initial_focus = Cell::new(true);
+        let weak = cx.weak_entity();
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if initial_focus.replace(false) {
+                input.update(cx, |state, state_cx| state.focus(window, state_cx));
+            }
+
+            let input_for_create = input.clone();
+            let weak_for_create = weak.clone();
+            let create = Button::new("confirm-new-project")
+                .label("Create Project")
+                .primary()
+                .on_click(move |_, window, cx: &mut App| {
+                    let title = input_for_create.read(cx).value().to_string();
+                    window.close_dialog(cx);
+                    let _ = weak_for_create.update(cx, |view, vcx| {
+                        view.ensure_store(window, vcx, PendingStoreOp::CreateAndOpen(title));
+                    });
+                });
+            let cancel = Button::new("cancel-new-project").label("Cancel").on_click(
+                |_, window, cx: &mut App| {
+                    window.close_dialog(cx);
+                },
+            );
+            let content = div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(Label::new("Title"))
+                .child(Input::new(&input))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_end()
+                        .gap_2()
+                        .child(cancel)
+                        .child(create),
+                );
+            dialog.title("New Project").child(content)
+        });
     }
 
     /// Fetch `list_projects` on the store's runtime and show the picker.
@@ -305,6 +365,40 @@ impl CanvasView {
             );
             dialog.title("Open project").child(list)
         });
+    }
+
+    /// Create an empty project through the shared storage path, then open it
+    /// through the existing store-open pipeline. Creation failures get their
+    /// own dialog; once created, any load/validation failure follows the same
+    /// open-failure path as every other store project.
+    fn create_project_and_open(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        title: String,
+    ) {
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let store2 = store.clone();
+            let task = store
+                .runtime()
+                .spawn(async move { store2.create_project(&title).await });
+            let created = task.await;
+            let _ = cx.update(|window, app| {
+                let _ = this.update(app, |view, vcx| match created {
+                    Ok(Ok(entry)) => view.open_project_from_store(window, vcx, entry.name),
+                    Ok(Err(error)) => {
+                        show_error_dialog(window, vcx, "Cannot create project", &error.to_string())
+                    }
+                    Err(join) => {
+                        show_error_dialog(window, vcx, "Cannot create project", &join.to_string())
+                    }
+                });
+            });
+        })
+        .detach();
     }
 
     /// Open a project from the store by name: `load_workspace` +
@@ -1006,6 +1100,95 @@ mod tests {
             //    run the store's Drop safety net (the deterministic
             //    close() path needs sole ownership, which the running
             //    bridge task holds until the test executor teardown).
+            cx.update_window(handle, |_, _, cx| {
+                view.update(cx, |v, _| {
+                    v.live_hub.take();
+                    v.store.take();
+                });
+            })
+            .unwrap();
+        }
+
+        /// The New Project store operation creates through the shared path
+        /// and opens the resulting EMPTY project on its default Main board.
+        /// The dialog itself stays untested here, like the native picker and
+        /// the other dialogs; this drives the same PendingStoreOp its submit
+        /// button dispatches.
+        #[gpui_kit::test]
+        async fn creating_a_project_opens_its_empty_main_board(cx: &mut TestAppContext) {
+            cx.executor().allow_parking();
+            let store_dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(Store::open(store_dir.path()).await.expect("open store"));
+
+            cx.update(gpui_kit::init);
+            let hub = Arc::new(LiveHub::new(&store));
+            let (handle, view) = cx
+                .update(|cx| {
+                    let store = store.clone();
+                    let hub = hub.clone();
+                    gpui_kit::open_window(
+                        WindowOptions {
+                            window_bounds: Some(gpui_kit::WindowBounds::Windowed(
+                                gpui_kit::Bounds::new(
+                                    Default::default(),
+                                    gpui_kit::size(gpui_kit::px(1400.0), gpui_kit::px(900.0)),
+                                ),
+                            )),
+                            ..Default::default()
+                        },
+                        cx,
+                        move |window, cx| {
+                            let view = cx.new(|cx| CanvasView::new(window, cx));
+                            view.update(cx, |v, _| {
+                                v.store = Some(store.clone());
+                                v.live_hub = Some(hub.clone());
+                            });
+                            view
+                        },
+                    )
+                })
+                .await
+                .expect("open test window");
+            let handle = handle.into();
+
+            cx.update_window(handle, |_, window, cx| {
+                view.update(cx, |v, vcx| {
+                    v.ensure_store(
+                        window,
+                        vcx,
+                        PendingStoreOp::CreateAndOpen("Driver Project".to_string()),
+                    )
+                });
+            })
+            .unwrap();
+            flush_until(cx, "the created project to open", |cx| {
+                cx.update(|cx| view.read(cx).active_project_state().is_some())
+            });
+
+            cx.update(|cx| {
+                let state = view.read(cx).active_project_state().expect("project open");
+                assert_eq!(state.display_name(), "Driver Project");
+                assert_eq!(state.tabs.labels(), &["Main".to_string()]);
+                assert_eq!(state.tabs.active_path(), Some("main.board.json"));
+                assert_eq!(
+                    state.db.as_ref().expect("store project").name,
+                    "driver-project"
+                );
+                assert!(state.loaded.workspace.frames.is_empty());
+                assert!(state.loaded.workspace.themes.is_empty());
+                assert!(state.loaded.workspace.boards[0].1.frames.is_empty());
+            });
+            let workspace = store
+                .load_workspace("driver-project")
+                .await
+                .expect("load created project");
+            assert!(
+                crate::validate::validate_workspace(&workspace).is_empty(),
+                "the canvas-created project validates cleanly"
+            );
+
+            // Detach the store from the view; the Arc drops run the store's
+            // Drop safety net, as in the bridge test above.
             cx.update_window(handle, |_, _, cx| {
                 view.update(cx, |v, _| {
                     v.live_hub.take();

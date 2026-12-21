@@ -149,6 +149,32 @@ subdirectory layouts use `themes/<name>.json` + `themes/<name>.<mode>.json`.
 }
 ```
 
+### Empty-project creation (decided)
+
+The canvas **New Project** dialog and the MCP `create_project` tool both call
+`Store::create_project` (`src/storage/crud.rs`); neither surface implements its
+own creation writes. The display title is trimmed and its short id is derived by
+lowercasing ASCII letters/digits and replacing every other character run with
+one `-`. A title with no ASCII letters or digits is rejected, and creation
+rejects an existing derived short id rather than overwriting the project.
+
+The new EMPTY workspace contains only:
+
+- the project root: the current `schema_version`, `meta.id` = derived short id,
+  `meta.name` = title, empty `meta.author` (no user system yet), current UTC
+  `created`/`updated` dates (`yyyy-mm-dd`), placeholder `defaults`
+  (`theme: "default"`, `mode: "light"`; no theme documents exist yet), and
+  `boards: ["main.board.json"]`; frame/theme/component/design-system/asset
+  references are absent;
+- one empty board: `meta.id: "main"`, `meta.title: "Main"`, `parent.project` =
+  the project short id, and no placements.
+
+`Store::create_project` writes this workspace through the same transactional
+ingest orchestration as every other workspace, including the dual project↔board
+links and revision snapshots. Its flatten export therefore loads through
+`load_project` and passes `validate_workspace` without changes to the IR structs
+or schema.
+
 ## 4. Themes: one theme, N modes
 
 A project has **one theme** (by default; `defaults.theme` names it); modes are

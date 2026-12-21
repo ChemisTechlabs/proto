@@ -218,6 +218,12 @@
 //! invalidated and recomputed; `cx.notify()` fires only at the edges.
 //! Filesystem-opened projects keep the previous direct render path.
 //!
+//! Issue #43 (empty-project creation): the New Project button next to Open
+//! asks for a title only, then calls the same [`Store::create_project`] path
+//! as the MCP `create_project` tool and opens the result through the store
+//! pipeline above. The canvas remains read-only apart from this creation
+//! flow; editions stay MCP-only.
+//!
 //! Gated behind the `gui` cargo feature (see `src/lib.rs`); default builds
 //! stay free of GUI dependencies.
 
@@ -2319,6 +2325,12 @@ impl Render for CanvasView {
             project_tabs_row.child(Button::new("open-project").label("Open").on_click(
                 cx.listener(|this, _, window, cx| {
                     this.open_project(window, cx);
+                }),
+            ));
+        project_tabs_row =
+            project_tabs_row.child(Button::new("new-project").label("New Project").on_click(
+                cx.listener(|this, _, window, cx| {
+                    this.new_project(window, cx);
                 }),
             ));
 

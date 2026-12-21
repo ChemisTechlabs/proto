@@ -17,8 +17,8 @@ from the same single source of truth.
 ## Status
 
 Implemented: the versioned IR layer (typed structs, validation, combined JSON
-Schema, themes, project loading), a CLI, and a read-only canvas that renders
-board placements and structural frame content.
+Schema, themes, project loading), a CLI, and a canvas that creates empty
+projects and renders board placements and structural frame content read-only.
 
 Planned: the full IR node-tree renderer (component instances, images,
 interactive primitives), cloud collaboration, embedded scripting, and exporters.
@@ -45,9 +45,10 @@ cargo run -- schema                               # print the combined JSON Sche
 cargo run --features gui --bin proto-canvas
 ```
 
-Opens the canvas window: the **Open** button picks a `project.json`, and the
-project's boards render read-only, one tab per board. `just canvas-open <dir>`
-opens a project directory directly at startup.
+Opens the canvas window: **New Project** creates an empty project from a title
+and opens it; **Open** lists projects in the embedded store and offers directory
+import. Project boards render read-only. `just canvas-open <dir>` opens a
+project directory directly at startup.
 
 ### Development
 

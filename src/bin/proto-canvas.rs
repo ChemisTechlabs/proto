@@ -10,6 +10,9 @@
 //! - The **Open** button (or `Cmd/Ctrl+O`) lists the projects stored in the
 //!   embedded SurrealDB store and opens one from the database; "Import from
 //!   directory…" keeps the native file picker for filesystem projects.
+//! - The **New Project** button asks for a title, creates an empty project
+//!   through the shared `Store::create_project` path, and opens its default
+//!   Main board. The canvas stays read-only apart from creation.
 //! - `PROTO_CANVAS_PROJECT=<dir>` ingests the project directory into the
 //!   store at startup and opens it from the database through the same path
 //!   as the picker (the gpui-kit driver cannot operate the native picker).
