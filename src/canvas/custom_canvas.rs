@@ -248,8 +248,8 @@ use super::frame_plan::ScrollRegistry;
 use super::frame_plan::{
     BoxRender, FrameScrollEntry, NodePlan, NodeRender, OverflowMode, PaintPlan, ParentCtx,
     SizeSpec, StackPlacement, TextRender, TrackSpec, board_scroll_element_id, grid_row_chunks,
-    hoist_overlays, namespaced_element_id, overflow_mode, placement_id_prefix, plan_frame,
-    scroll_registry_key, scrollbar_mode,
+    hoist_overlays, is_single_adaptive_track, namespaced_element_id, overflow_mode,
+    placement_id_prefix, plan_frame, scroll_registry_key, scrollbar_mode,
 };
 use super::presentation::FALLBACK_TEXT_COLOR;
 use super::{CustomScrollMetrics, LoadedProject, OwnerHitState};
@@ -1152,7 +1152,14 @@ fn node_to_proto(
                 // UnsupportedLayoutProp at plan time) and `wrap` is
                 // invalid IR on a grid — production's grid arm ignores
                 // all three, so this port does too.
-                if let Some(row_gap) = l.row_gap {
+                // A SINGLE adaptive track converts to one flex-wrap row
+                // ([`grid_children_to_proto`]), which carries `row_gap` as
+                // its own cross-axis gap between the wrapped lines — so the
+                // grid box's column gap is suppressed there to avoid
+                // applying row_gap twice.
+                if let Some(row_gap) = l.row_gap
+                    && !is_single_adaptive_track(&l.columns)
+                {
                     style.gap.height = DefiniteLength::from(px(row_gap));
                 }
             }
@@ -1440,6 +1447,28 @@ fn grid_children_to_proto(
     opacity: f32,
     colors: ConvertColors,
 ) -> Vec<ProtoNode> {
+    // A SINGLE adaptive track is the auto-fit case (CSS
+    // `repeat(auto-fit, minmax(min, 1fr))`): it resolves its column count
+    // from the available width instead of the declared track count. It
+    // converts to ONE `flex-wrap: wrap` row whose cells carry
+    // `min-width: min; flex-grow: 1; flex-basis: 0`, so taffy's flex line
+    // breaking (taffy-0.16.1 `collect_flex_lines`) fits as many `min`-wide
+    // columns as the definite width allows and grows them to fill each line
+    // — fully dynamic on resize, with no width known at conversion time.
+    // This mirrors the catalog's own CSS reference for the wrap demo
+    // (`.lay.wrap { flex-wrap: wrap } .box { flex: 1 1 120px }`).
+    // Any other track list keeps the declaration-authoritative chunking
+    // below. See `frame_plan::adaptive_fit_count` for the normative fit math
+    // and `frame_plan::is_single_adaptive_track` for the case detection (the
+    // same check `node_to_proto` uses to move `row_gap` onto the wrap row).
+    if is_single_adaptive_track(&layout.columns) {
+        let TrackSpec::AdaptiveMin(min) = layout.columns[0] else {
+            unreachable!("is_single_adaptive_track guarantees one AdaptiveMin")
+        };
+        return vec![adaptive_wrap_row_to_proto(
+            render, layout, min, opacity, colors,
+        )];
+    }
     let columns = layout.columns.len().max(1);
     let mut rows = Vec::new();
     for (start, count) in grid_row_chunks(render.children.len(), columns) {
@@ -1501,6 +1530,84 @@ fn grid_children_to_proto(
         }));
     }
     rows
+}
+
+/// Convert the children of a grid box that declares a SINGLE adaptive track
+/// into ONE `flex-wrap: wrap` row of cell Groups — the auto-fit case (CSS
+/// `repeat(auto-fit, minmax(min, 1fr))`).
+///
+/// Unlike the declaration-authoritative chunking in [`grid_children_to_proto`]
+/// (which fixes the column count at conversion time from the track list
+/// length), this emits a single wrapping row and lets taffy resolve the column
+/// count from the ACTUAL laid-out width at layout time: each cell's
+/// hypothetical main size is `clamp(flex-basis, min-width, max-width) = min`
+/// (taffy-0.16.1 flexbox.rs:1255-1262), and `collect_flex_lines`
+/// (flexbox.rs:1284-1360) wraps a cell onto a new line once the accumulated
+/// hypothetical sizes plus `col_gap` exceed the row's definite width. Cells
+/// then grow (`flex_grow: 1`) to fill their line — the `1fr` half of
+/// `minmax`. The result is `floor((width + col_gap) / (min + col_gap))`
+/// columns per line, clamped to the child count (auto-fit collapses empty
+/// tracks; the children grow instead) — exactly [`adaptive_fit_count`].
+///
+/// Because the count is resolved by taffy at layout time, the grid re-wraps
+/// on every `compute_layout`: a resize or zoom re-resolves the column count
+/// with no rebuild, cache or second pass. This requires a DEFINITE row width
+/// (a fill/fixed-width grid); an indefinite (hug) width cannot wrap and
+/// degrades to a single line, matching CSS flex-wrap behavior.
+///
+/// `row_gap` moves from the grid box's column gap (which separated the
+/// pre-chunked row groups) onto the wrap row's own cross-axis gap, so it now
+/// separates the wrapped lines. `col_gap` stays the row's main-axis gap. The
+/// cell path scheme (`{path}/cell:{index}`) and the empty-cell totality guard
+/// match the chunked arm, so probes and diagnostics observe the same shape.
+///
+/// [`adaptive_fit_count`]: super::frame_plan::adaptive_fit_count
+fn adaptive_wrap_row_to_proto(
+    render: &NodeRender,
+    layout: &BoxRender,
+    min: f32,
+    opacity: f32,
+    colors: ConvertColors,
+) -> ProtoNode {
+    let mut row_style = base_style();
+    row_style.display = Display::Flex;
+    row_style.flex_direction = FlexDirection::Row;
+    row_style.flex_wrap = gpui_kit::FlexWrap::Wrap;
+    if let Some(col_gap) = layout.col_gap {
+        row_style.gap.width = DefiniteLength::from(px(col_gap));
+    }
+    if let Some(row_gap) = layout.row_gap {
+        row_style.gap.height = DefiniteLength::from(px(row_gap));
+    }
+    let mut cells = Vec::with_capacity(render.children.len());
+    for (index, child) in render.children.iter().enumerate() {
+        // The auto-fit cell: `min_w(px(min)).flex_1()` (legacy Div emitter,
+        // removed) — min-width clamps the hypothetical main size used for
+        // wrapping, flex_grow 1 + zero basis grows the cell within its line.
+        // base_style already disables shrinking.
+        let mut cell_style = base_style();
+        cell_style.display = Display::Flex;
+        cell_style.flex_direction = FlexDirection::Column;
+        cell_style.min_size.width = Length::from(px(min));
+        cell_style.flex_grow = 1.0;
+        cell_style.flex_basis = Length::Definite(DefiniteLength::Fraction(0.0));
+        // A child that fails conversion keeps its cell as an empty Group;
+        // placeholders convert and fill their cell (same totality guard as
+        // the chunked arm).
+        let children = plan_to_proto_with_colors(child, &ParentCtx::Grid, opacity, colors)
+            .into_iter()
+            .collect();
+        cells.push(ProtoNode::Group(ProtoGroup {
+            path: format!("{}/cell:{}", render.node_path, index),
+            style: cell_style,
+            children,
+        }));
+    }
+    ProtoNode::Group(ProtoGroup {
+        path: format!("{}/row:0", render.node_path),
+        style: row_style,
+        children: cells,
+    })
 }
 
 /// Convert the children of a `layout: "stack"` box into placement wrapper
@@ -1963,6 +2070,14 @@ impl CustomCanvas {
     #[cfg(all(test, feature = "driver"))]
     pub fn set_scale(&mut self, scale: f32) {
         self.scale = scale;
+    }
+
+    /// Set the unscaled logical content size (window tests only; used to
+    /// simulate a viewport resize so width-derived layout — adaptive grid
+    /// auto-fit — re-resolves against the new width).
+    #[cfg(all(test, feature = "driver"))]
+    pub fn set_logical_size(&mut self, logical_size: Size<Pixels>) {
+        self.logical_size = logical_size;
     }
 
     /// Replace the logical content tree (window tests only; used to verify
@@ -5828,6 +5943,125 @@ mod tests {
         assert_eq!(row.style.gap.width, DefiniteLength::from(px(4.0)));
         assert!(row.style.align_items.is_none());
         assert!(row.style.justify_content.is_none());
+    }
+
+    #[test]
+    fn single_adaptive_grid_converts_to_one_flex_wrap_row() {
+        // A SINGLE adaptive track is the auto-fit case (CSS
+        // `repeat(auto-fit, minmax(min, 1fr))`): instead of pre-chunking
+        // children into fixed rows at conversion time (which can only use
+        // the declared track count), it converts to ONE `flex-wrap: wrap`
+        // row so taffy resolves the column count from the actual laid-out
+        // width at layout time — dynamic on resize. Multi-track and
+        // non-adaptive grids keep the declaration-authoritative chunking
+        // (covered by the tests above).
+        let children = (0..4)
+            .map(|i| {
+                NodePlan::Node(box_plan(
+                    &format!("root/grid/c{i}"),
+                    10.0,
+                    10.0,
+                    Layout::Column,
+                    None,
+                    vec![],
+                ))
+            })
+            .collect();
+        let mut grid = box_plan("root/grid", 500.0, 200.0, Layout::Grid, None, children);
+        {
+            let l = grid.layout.as_mut().unwrap();
+            l.columns = vec![TrackSpec::AdaptiveMin(120.0)];
+            l.col_gap = Some(10.0);
+            l.row_gap = Some(8.0);
+        }
+        let Some(ProtoNode::Box(b)) = plan_to_proto_in(&NodePlan::Node(grid), &col_parent(), 1.0)
+        else {
+            panic!("grid must convert")
+        };
+        // ONE wrap row holds every child (no pre-chunked rows).
+        assert_eq!(
+            b.children.len(),
+            1,
+            "a single wrap row, not pre-chunked rows"
+        );
+        let ProtoNode::Group(row) = &b.children[0] else {
+            panic!("wrap row must be a Group")
+        };
+        assert_eq!(row.path, "root/grid/row:0");
+        assert_eq!(row.style.flex_direction, FlexDirection::Row);
+        assert_eq!(row.style.flex_wrap, gpui_kit::FlexWrap::Wrap);
+        assert_eq!(
+            row.style.gap.width,
+            DefiniteLength::from(px(10.0)),
+            "col_gap"
+        );
+        assert_eq!(
+            row.style.gap.height,
+            DefiniteLength::from(px(8.0)),
+            "row_gap"
+        );
+        assert_eq!(
+            row.children.len(),
+            4,
+            "every child is a cell in the wrap row"
+        );
+        // Cells carry the adaptive min as min-width plus main-axis grow.
+        for (i, cell) in row.children.iter().enumerate() {
+            let ProtoNode::Group(cell) = cell else {
+                panic!("cell must be a Group")
+            };
+            assert_eq!(cell.path, format!("root/grid/cell:{i}"));
+            assert_eq!(cell.style.min_size.width, Length::from(px(120.0)));
+            assert_eq!(cell.style.flex_grow, 1.0);
+            assert_eq!(
+                cell.style.flex_basis,
+                Length::Definite(DefiniteLength::Fraction(0.0))
+            );
+        }
+        // row_gap moved onto the wrap row, so the grid box no longer carries
+        // it (it would otherwise apply between the single row and nothing).
+        assert_ne!(b.style.gap.height, DefiniteLength::from(px(8.0)));
+    }
+
+    #[test]
+    fn multi_track_grid_with_an_adaptive_track_keeps_fixed_chunking() {
+        // A track list with MORE THAN ONE track (even when some are
+        // adaptive) is declaration-authoritative: it keeps the fixed
+        // `columns.len()` chunking. Only a SINGLE adaptive track auto-fits.
+        let children = (0..5)
+            .map(|i| {
+                NodePlan::Node(box_plan(
+                    &format!("root/grid/c{i}"),
+                    10.0,
+                    10.0,
+                    Layout::Column,
+                    None,
+                    vec![],
+                ))
+            })
+            .collect();
+        let mut grid = box_plan("root/grid", 500.0, 200.0, Layout::Grid, None, children);
+        grid.layout.as_mut().unwrap().columns = vec![
+            TrackSpec::AdaptiveMin(140.0),
+            TrackSpec::AdaptiveMin(140.0),
+            TrackSpec::AdaptiveMin(140.0),
+        ];
+        let Some(ProtoNode::Box(b)) = plan_to_proto_in(&NodePlan::Node(grid), &col_parent(), 1.0)
+        else {
+            panic!("grid must convert")
+        };
+        // Three declared tracks -> rows of three (the d-columns case renders
+        // 3 columns), NOT a single wrap row.
+        assert_eq!(b.children.len(), 2, "5 children over 3 tracks -> 2 rows");
+        let ProtoNode::Group(row0) = &b.children[0] else {
+            panic!("row wrapper must be a Group")
+        };
+        assert_eq!(row0.style.flex_wrap, gpui_kit::FlexWrap::NoWrap);
+        assert_eq!(row0.children.len(), 3);
+        let ProtoNode::Group(row1) = &b.children[1] else {
+            panic!("row wrapper must be a Group")
+        };
+        assert_eq!(row1.children.len(), 2);
     }
 
     #[test]
@@ -10049,6 +10283,317 @@ mod tests {
                 assert!(
                     text_hitbox.is_hovered_at(second_line, window),
                     "a point in the second line must hit the text hitbox"
+                );
+            })
+            .unwrap();
+        }
+
+        /// Count the rendered columns of a grid by grouping its cell wrapper
+        /// rects (paths containing `/cell:` under `prefix`) by x-origin:
+        /// cells in the same column share an x-origin across rows, so the
+        /// number of distinct x-origins is the resolved column count.
+        fn count_grid_columns(logical: &[(String, Bounds<Pixels>)], prefix: &str) -> usize {
+            let mut xs: Vec<f32> = Vec::new();
+            for (path, rect) in logical {
+                if path.starts_with(prefix) && path.contains("/cell:") {
+                    let x = (rect.origin.x.as_f32() * 10.0).round() / 10.0;
+                    if !xs.iter().any(|other| (other - x).abs() < 0.05) {
+                        xs.push(x);
+                    }
+                }
+            }
+            xs.len()
+        }
+
+        /// Build a fill-width root grid declaring a SINGLE adaptive track
+        /// (the auto-fit case) with `child_count` box children, converted
+        /// through the production conversion path (`plan_to_proto_in`).
+        fn adaptive_grid_tree(
+            min: f32,
+            col_gap: f32,
+            row_gap: f32,
+            child_count: usize,
+        ) -> ProtoNode {
+            let children = (0..child_count)
+                .map(|i| {
+                    NodePlan::Node(box_plan(
+                        &format!("root/grid/b{i}"),
+                        10.0,
+                        10.0,
+                        Layout::Column,
+                        None,
+                        vec![],
+                    ))
+                })
+                .collect();
+            let mut grid = box_plan("root/grid", 400.0, 300.0, Layout::Grid, None, children);
+            grid.width = SizeSpec::Fill;
+            grid.height = SizeSpec::Fill;
+            {
+                let l = grid.layout.as_mut().unwrap();
+                l.columns = vec![TrackSpec::AdaptiveMin(min)];
+                l.col_gap = Some(col_gap);
+                l.row_gap = Some(row_gap);
+            }
+            match plan_to_proto_in(&NodePlan::Node(grid), &ParentCtx::Viewport, 1.0) {
+                Some(tree) => tree,
+                None => panic!("grid must convert"),
+            }
+        }
+
+        #[gpui_kit::test]
+        async fn adaptive_grid_auto_fit_resolves_columns_from_width(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            use crate::canvas::frame_plan::adaptive_fit_count;
+            use gpui_kit::test::TestWindowExt as _;
+            // The catalog wrap demo (d-wrap-lay): 6 boxes over ONE adaptive
+            // track min 120 with 10px gaps (CSS .lay.wrap flex-wrap +
+            // .box flex 1 1 120px). A single adaptive track resolves its
+            // column count from the available width (auto-fit), so a wide
+            // viewport renders multiple columns and a narrow one fewer.
+            let tree = adaptive_grid_tree(120.0, 10.0, 10.0, 6);
+            let probe = Rc::new(Probe::default());
+            let (handle, view) = open_host_tree(cx, 1.0, probe.clone(), tree).await;
+            cx.update_window(handle, |_view, window, cx| {
+                // Wide viewport -> multiple columns.
+                view.update(cx, |v, cx| {
+                    v.canvas.set_logical_size(size(px(640.0), px(300.0)));
+                    cx.notify();
+                });
+                window.render_frame(cx);
+                let logical = probe.logical_rects.borrow().clone();
+                let wide = count_grid_columns(&logical, "root/grid");
+                assert_eq!(
+                    wide,
+                    adaptive_fit_count(640.0, 120.0, 10.0, 6),
+                    "wide viewport must match the auto-fit count"
+                );
+                assert!(
+                    wide > 2,
+                    "wide viewport renders multiple columns, got {wide}"
+                );
+
+                // Resize narrow -> fewer columns (re-resolved in one frame).
+                view.update(cx, |v, cx| {
+                    v.canvas.set_logical_size(size(px(250.0), px(300.0)));
+                    cx.notify();
+                });
+                window.render_frame(cx);
+                let logical = probe.logical_rects.borrow().clone();
+                let narrow = count_grid_columns(&logical, "root/grid");
+                assert_eq!(
+                    narrow,
+                    adaptive_fit_count(250.0, 120.0, 10.0, 6),
+                    "narrow viewport must match the auto-fit count"
+                );
+                assert!(
+                    narrow < wide,
+                    "narrow viewport renders fewer columns: {narrow} vs {wide}"
+                );
+
+                // Resize back wide -> re-resolves again.
+                view.update(cx, |v, cx| {
+                    v.canvas.set_logical_size(size(px(640.0), px(300.0)));
+                    cx.notify();
+                });
+                window.render_frame(cx);
+                let logical = probe.logical_rects.borrow().clone();
+                let back = count_grid_columns(&logical, "root/grid");
+                assert_eq!(back, wide, "resizing back re-resolves the same count");
+            })
+            .unwrap();
+        }
+
+        #[gpui_kit::test]
+        async fn adaptive_grid_card_grid_catalog_derived(cx: &mut gpui_kit::TestAppContext) {
+            use crate::canvas::frame_plan::adaptive_fit_count;
+            use gpui_kit::test::TestWindowExt as _;
+            // The catalog card grid (d-cards-body): ONE adaptive track min
+            // 240 with 16px gaps (CSS .card-grid repeat(auto-fill,
+            // minmax(240px, 1fr)), styles.css). The count tracks the width.
+            let tree = adaptive_grid_tree(240.0, 16.0, 16.0, 4);
+            let probe = Rc::new(Probe::default());
+            let (handle, view) = open_host_tree(cx, 1.0, probe.clone(), tree).await;
+            cx.update_window(handle, |_view, window, cx| {
+                for width in [520.0, 760.0, 1000.0] {
+                    view.update(cx, |v, cx| {
+                        v.canvas.set_logical_size(size(px(width), px(300.0)));
+                        cx.notify();
+                    });
+                    window.render_frame(cx);
+                    let logical = probe.logical_rects.borrow().clone();
+                    let cols = count_grid_columns(&logical, "root/grid");
+                    assert_eq!(
+                        cols,
+                        adaptive_fit_count(width, 240.0, 16.0, 4),
+                        "card grid column count at width {width}"
+                    );
+                }
+            })
+            .unwrap();
+        }
+
+        #[gpui_kit::test]
+        async fn adaptive_grid_cells_grow_on_the_main_axis_and_children_fill(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            use gpui_kit::test::TestWindowExt as _;
+            // Grow mapping (docs/ir-primitives.md grid section): the auto-fit
+            // CELL carries `flex_grow: 1` — the `1fr` half of
+            // `minmax(min, 1fr)` — so cells grow on the main axis beyond
+            // their min when a line has free space, and a child whose HTML
+            // `flex: 1` grow maps to IR width `fill` fills its cell through
+            // the cell's cross-axis stretch. This matches the fixed
+            // (chunked) grid's grow mapping; the residual deviation is that
+            // the grow lives on the cell/track, not the child itself.
+            let children = (0..3)
+                .map(|i| {
+                    let mut child = box_plan(
+                        &format!("root/grid/b{i}"),
+                        10.0,
+                        10.0,
+                        Layout::Column,
+                        None,
+                        vec![],
+                    );
+                    child.width = SizeSpec::Fill; // HTML .box grow (flex:1) -> width fill
+                    NodePlan::Node(child)
+                })
+                .collect();
+            let mut grid = box_plan("root/grid", 400.0, 300.0, Layout::Grid, None, children);
+            grid.width = SizeSpec::Fill;
+            grid.height = SizeSpec::Fill;
+            {
+                let l = grid.layout.as_mut().unwrap();
+                l.columns = vec![TrackSpec::AdaptiveMin(120.0)];
+                l.col_gap = Some(10.0);
+                l.row_gap = Some(10.0);
+            }
+            let Some(tree) = plan_to_proto_in(&NodePlan::Node(grid), &ParentCtx::Viewport, 1.0)
+            else {
+                panic!("grid must convert")
+            };
+            let probe = Rc::new(Probe::default());
+            let (handle, _view) = open_host_tree(cx, 1.0, probe.clone(), tree).await;
+            cx.update_window(handle, |_view, window, cx| {
+                // Default logical width 400, min 120, gap 10 -> 3 columns.
+                window.render_frame(cx);
+                let logical = probe.logical_rects.borrow().clone();
+                let rect = |p: &str| {
+                    logical
+                        .iter()
+                        .find(|(path, _)| path == p)
+                        .map(|(_, r)| *r)
+                        .unwrap_or_else(|| panic!("missing rect for {p}"))
+                };
+                let cell0 = rect("root/grid/cell:0");
+                let cell1 = rect("root/grid/cell:1");
+                let cell2 = rect("root/grid/cell:2");
+                // Main-axis grow: each cell exceeds its 120 min — the line's
+                // free space is distributed by flex_grow (the 1fr track).
+                assert!(
+                    cell0.size.width.as_f32() > 120.0,
+                    "cell grows beyond its min on the main axis: {:?}",
+                    cell0.size
+                );
+                // The three cells plus two gaps fill the 400px line exactly.
+                let total = cell0.size.width.as_f32()
+                    + cell1.size.width.as_f32()
+                    + cell2.size.width.as_f32()
+                    + 2.0 * 10.0;
+                assert!(
+                    (total - 400.0).abs() < 0.5,
+                    "grown cells fill the line: total {total}"
+                );
+                // A width-fill child fills its cell (grow -> fill -> stretch).
+                let child0 = rect("root/grid/b0");
+                assert!(
+                    (child0.size.width.as_f32() - cell0.size.width.as_f32()).abs() < 0.5,
+                    "fill child fills its cell: child {:?} vs cell {:?}",
+                    child0.size,
+                    cell0.size
+                );
+            })
+            .unwrap();
+        }
+
+        #[gpui_kit::test]
+        async fn adaptive_grid_nested_in_a_fill_container_resolves_from_its_own_width(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            use crate::canvas::frame_plan::adaptive_fit_count;
+            use gpui_kit::test::TestWindowExt as _;
+            // Correctness for NESTED fill containers: an inner single-adaptive
+            // grid that fills a fixed-width outer column resolves its column
+            // count from the width it actually receives (the outer width), not
+            // from the canvas width or the declared track count. Because the
+            // count is resolved by taffy from the laid-out width, nesting needs
+            // no special-casing.
+            let inner_children = (0..6)
+                .map(|i| {
+                    NodePlan::Node(box_plan(
+                        &format!("root/outer/inner/b{i}"),
+                        10.0,
+                        10.0,
+                        Layout::Column,
+                        None,
+                        vec![],
+                    ))
+                })
+                .collect();
+            let mut inner = box_plan(
+                "root/outer/inner",
+                100.0,
+                100.0,
+                Layout::Grid,
+                None,
+                inner_children,
+            );
+            inner.width = SizeSpec::Fill;
+            {
+                let l = inner.layout.as_mut().unwrap();
+                l.columns = vec![TrackSpec::AdaptiveMin(120.0)];
+                l.col_gap = Some(10.0);
+                l.row_gap = Some(10.0);
+            }
+            // Outer column box, fixed 300px wide; the inner grid fills it.
+            let outer = box_plan(
+                "root/outer",
+                300.0,
+                300.0,
+                Layout::Column,
+                None,
+                vec![NodePlan::Node(inner)],
+            );
+            let Some(tree) = plan_to_proto_in(&NodePlan::Node(outer), &ParentCtx::Viewport, 1.0)
+            else {
+                panic!("outer must convert")
+            };
+            let probe = Rc::new(Probe::default());
+            let (handle, _view) = open_host_tree(cx, 1.0, probe.clone(), tree).await;
+            cx.update_window(handle, |_view, window, cx| {
+                window.render_frame(cx);
+                let logical = probe.logical_rects.borrow().clone();
+                // The inner grid receives the outer's 300px (not the 400px
+                // canvas width): floor((300 + 10) / (120 + 10)) = 2 columns.
+                let inner_cols = count_grid_columns(&logical, "root/outer/inner");
+                assert_eq!(
+                    inner_cols,
+                    adaptive_fit_count(300.0, 120.0, 10.0, 6),
+                    "nested grid resolves from its own laid-out width"
+                );
+                assert_eq!(inner_cols, 2, "300px fits two 120px columns");
+                // Sanity: the inner grid really is 300px wide (filled the outer).
+                let inner_rect = logical
+                    .iter()
+                    .find(|(p, _)| p == "root/outer/inner")
+                    .map(|(_, r)| *r)
+                    .expect("inner grid rect");
+                assert!(
+                    (inner_rect.size.width.as_f32() - 300.0).abs() < 0.5,
+                    "inner grid fills the 300px outer: {:?}",
+                    inner_rect.size
                 );
             })
             .unwrap();

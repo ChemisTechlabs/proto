@@ -142,10 +142,32 @@ props; exporters re-inject wrappers at codegen). Details:
 | `width` / `height`     | no                                                  | `{ "mode": "fixed", "value": n }` \| `{ "mode": "fill" }` \| `{ "mode": "hug" }`, or a `$size.*` ref                                                                    | own sizing; same enum for parent and children                                                                 |
 | `min/max_width/height` | no                                                  | TokenRef or number                                                                                                                                                      | constraints                                                                                                   |
 | `position`             | no                                                  | `{ "anchor"?: id, "offset"?: { "x": n, "y": n } }`                                                                                                                      | only inside a parent `layout: "stack"` (enforced); `anchor` optional — absent means the default center anchor |
-| grid props             | `columns` required when `layout: "grid"` (enforced) | `columns: [track...]`, `row_gap`, `col_gap`; child `span: (col, row)` **planned — not yet implemented** (no src support; product decision pending: implement vs remove) | track = `fixed` value \| `fill` \| `adaptive` (SwiftUI `GridItem` styles)                                     |
+| grid props             | `columns` required when `layout: "grid"` (enforced) | `columns: [track...]`, `row_gap`, `col_gap`; child `span: (col, row)` **planned — not yet implemented** (no src support; product decision pending: implement vs remove) | track = `fixed` value \| `fill` \| `adaptive` (SwiftUI `GridItem` styles); column-count resolution below      |
 
 Stacking order is **tree order** everywhere (GPUI paints later siblings above;
 Flutter `Stack` by index; SwiftUI by order). No `z_index`.
+
+**Grid track resolution.** The declared `columns` list is the track pattern, and
+the rendered column count resolves from it as follows:
+
+- A **single adaptive track** (`columns: [{ "track": "adaptive", "min": m }]`)
+  is the auto-fit case — CSS `repeat(auto-fit, minmax(m, 1fr))`. The grid fits
+  as many columns as the available width allows, each at least `m` and growing
+  to fill its row (the `1fr` half of `minmax`):
+  `count = floor((width + col_gap) / (m + col_gap))`, clamped to
+  `[1, child_count]` (auto-fit collapses empty tracks, so capacity beyond the
+  children is not rendered as empty columns — the children grow instead). The
+  count re-resolves whenever the available width changes (for example a
+  different viewport preset or placement width); zoom alone does not change it
+  because the canvas lays out at the logical scale. This needs a definite width
+  (a `fill`/`fixed` grid); an indefinite (`hug`) width cannot wrap and degrades
+  to a single line, matching CSS flex-wrap behavior.
+- **Any other track list** — multiple tracks, or no adaptive track — is
+  declaration-authoritative: the grid renders `columns.len()` columns and the
+  track list repeats per row. An adaptive track inside a multi-track list
+  contributes its `min` as that cell's min-width, so three adaptive tracks
+  render three columns when the width allows; on a narrower width the cells
+  honor their min-widths and the box clips or overflows per its `scroll`.
 
 ### `text` — leaf
 

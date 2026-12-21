@@ -300,6 +300,63 @@ pub fn grid_row_chunks(len: usize, columns: usize) -> Vec<(usize, usize)> {
         .collect()
 }
 
+/// The column count a SINGLE adaptive track resolves to for a given available
+/// content width — the auto-fit rule (CSS `repeat(auto-fit, minmax(min, 1fr))`).
+///
+/// A line fits `n` columns when `n*min + (n-1)*gap <= width`, so
+/// `fit = floor((width + gap) / (min + gap))`. The result is clamped to at
+/// least 1 (a grid always renders at least one column) and at most
+/// `child_count` (auto-fit collapses empty tracks, so capacity beyond the
+/// children is not rendered as empty columns; the children grow to fill the
+/// row instead — the `1fr` half of `minmax`).
+///
+/// This is the normative fit math for a single adaptive track. The canvas
+/// implements it with one `flex-wrap: wrap` row whose cells carry
+/// `min-width: min; flex-grow: 1; flex-basis: 0`, so taffy's flex line
+/// breaking (taffy-0.16.1 `collect_flex_lines`) resolves the same count from
+/// the actual laid-out width at layout time — fully dynamic on resize. The
+/// function exists so the rule is stated once, unit-tested at the fit
+/// boundary, and used by the window tests to assert the observed column count.
+///
+/// Guards (never panic, never produce a nonsensical count): `child_count == 0`
+/// yields 0; a NaN or negative width, a non-finite or non-positive `min`, a
+/// negative or non-finite `gap`, or a non-positive `(min + gap)` denominator
+/// all clamp to a single column; an infinite width fits every child on one
+/// line.
+pub fn adaptive_fit_count(available_width: f32, min: f32, gap: f32, child_count: usize) -> usize {
+    if child_count == 0 {
+        return 0;
+    }
+    if available_width.is_infinite() && available_width.is_sign_positive() {
+        return child_count;
+    }
+    let denominator = min + gap;
+    if available_width.is_nan()
+        || available_width < 0.0
+        || !min.is_finite()
+        || min <= 0.0
+        || !gap.is_finite()
+        || gap < 0.0
+        || denominator <= 0.0
+    {
+        return 1;
+    }
+    let fit = ((available_width + gap) / denominator).floor();
+    if !fit.is_finite() || fit < 1.0 {
+        return 1;
+    }
+    (fit as usize).clamp(1, child_count)
+}
+
+/// Whether a resolved track list is a SINGLE adaptive track — the auto-fit
+/// case (CSS `repeat(auto-fit, minmax(min, 1fr))`) that resolves its column
+/// count from the available width. Any other track list (multiple tracks, or
+/// no adaptive track) is declaration-authoritative and keeps the fixed
+/// `columns.len()` chunking.
+pub fn is_single_adaptive_track(columns: &[TrackSpec]) -> bool {
+    matches!(columns, [TrackSpec::AdaptiveMin(_)])
+}
+
 // ------------------------------------------------------------------
 // Plan types
 // ------------------------------------------------------------------
@@ -3801,6 +3858,141 @@ mod tests {
         assert_eq!(grid_row_chunks(0, 3), vec![]);
         assert_eq!(grid_row_chunks(3, 0), vec![]);
         assert_eq!(grid_row_chunks(7, 3), vec![(0, 3), (3, 3), (6, 1)]);
+    }
+
+    #[test]
+    fn adaptive_fit_count_resolves_columns_from_width() {
+        // min 120, gap 10: n columns need n*120 + (n-1)*10 <= width.
+        // 1 column needs 120; 2 need 250; 3 need 380; 4 need 510.
+        // Six children (the catalog wrap demo), so the auto-fit cap is 6.
+        let fit = |w: f32| adaptive_fit_count(w, 120.0, 10.0, 6);
+        assert_eq!(
+            fit(0.0),
+            1,
+            "narrower than one track still renders one column"
+        );
+        assert_eq!(fit(119.0), 1);
+        assert_eq!(fit(120.0), 1, "exactly one track fits one column");
+        assert_eq!(fit(249.0), 1, "just under the two-column boundary");
+        assert_eq!(fit(250.0), 2, "exactly two tracks plus one gap fit two");
+        assert_eq!(fit(379.0), 2);
+        assert_eq!(fit(380.0), 3, "three tracks plus two gaps");
+        assert_eq!(fit(510.0), 4);
+        assert_eq!(
+            fit(2000.0),
+            6,
+            "auto-fit caps at the child count (no empty tracks)"
+        );
+    }
+
+    #[test]
+    fn adaptive_fit_count_includes_the_gap_in_the_fit() {
+        // With no gap, 2 columns need exactly 2*min; a gap pushes the boundary out.
+        assert_eq!(
+            adaptive_fit_count(240.0, 120.0, 0.0, 6),
+            2,
+            "no gap: 2*120 fits"
+        );
+        assert_eq!(
+            adaptive_fit_count(240.0, 120.0, 10.0, 6),
+            1,
+            "a 10px gap means 240 only fits one column (2*120+10 > 240)"
+        );
+        assert_eq!(adaptive_fit_count(250.0, 120.0, 10.0, 6), 2);
+        // A larger gap reduces the count at the same width.
+        assert_eq!(adaptive_fit_count(380.0, 120.0, 0.0, 6), 3);
+        assert_eq!(
+            adaptive_fit_count(380.0, 120.0, 70.0, 6),
+            2,
+            "3*120+2*70 = 500 > 380"
+        );
+    }
+
+    #[test]
+    fn adaptive_fit_count_clamps_to_one_column_below_the_min() {
+        // The min is a floor: a width under one track still renders one column
+        // (the cell honors its min-width and the box clips/overflows).
+        assert_eq!(adaptive_fit_count(50.0, 120.0, 10.0, 6), 1);
+        assert_eq!(adaptive_fit_count(0.0, 120.0, 10.0, 6), 1);
+        // A single child never renders more than one column.
+        assert_eq!(adaptive_fit_count(2000.0, 120.0, 10.0, 1), 1);
+    }
+
+    #[test]
+    fn adaptive_fit_count_guards_zero_and_non_finite_inputs() {
+        assert_eq!(
+            adaptive_fit_count(500.0, 120.0, 10.0, 0),
+            0,
+            "no children -> no columns"
+        );
+        assert_eq!(
+            adaptive_fit_count(f32::NAN, 120.0, 10.0, 6),
+            1,
+            "NaN width -> one column"
+        );
+        assert_eq!(
+            adaptive_fit_count(-50.0, 120.0, 10.0, 6),
+            1,
+            "negative width -> one column"
+        );
+        assert_eq!(
+            adaptive_fit_count(f32::INFINITY, 120.0, 10.0, 6),
+            6,
+            "infinite width fits every child on one line"
+        );
+        assert_eq!(
+            adaptive_fit_count(500.0, 0.0, 10.0, 6),
+            1,
+            "zero min -> guard to one column"
+        );
+        assert_eq!(
+            adaptive_fit_count(500.0, -5.0, 10.0, 6),
+            1,
+            "negative min -> guard to one column"
+        );
+        assert_eq!(
+            adaptive_fit_count(500.0, 120.0, -10.0, 6),
+            1,
+            "negative gap -> guard to one column"
+        );
+        assert_eq!(
+            adaptive_fit_count(500.0, f32::NAN, 10.0, 6),
+            1,
+            "NaN min -> guard to one column"
+        );
+        assert_eq!(
+            adaptive_fit_count(500.0, 120.0, f32::NAN, 6),
+            1,
+            "NaN gap -> guard to one column"
+        );
+        assert_eq!(
+            adaptive_fit_count(500.0, 0.0, 0.0, 6),
+            1,
+            "zero min+gap denominator -> guard to one column"
+        );
+    }
+
+    #[test]
+    fn single_adaptive_track_detection() {
+        assert!(is_single_adaptive_track(&[TrackSpec::AdaptiveMin(120.0)]));
+        assert!(!is_single_adaptive_track(&[]), "no tracks is not adaptive");
+        assert!(!is_single_adaptive_track(&[TrackSpec::Fill]));
+        assert!(!is_single_adaptive_track(&[TrackSpec::Fixed(100.0)]));
+        assert!(
+            !is_single_adaptive_track(&[
+                TrackSpec::AdaptiveMin(120.0),
+                TrackSpec::AdaptiveMin(140.0)
+            ]),
+            "two adaptive tracks are declaration-authoritative, not auto-fit"
+        );
+        assert!(
+            !is_single_adaptive_track(&[
+                TrackSpec::Fixed(160.0),
+                TrackSpec::Fill,
+                TrackSpec::AdaptiveMin(120.0)
+            ]),
+            "a mixed list is declaration-authoritative"
+        );
     }
 
     // -- stack placement ---------------------------------------------------
