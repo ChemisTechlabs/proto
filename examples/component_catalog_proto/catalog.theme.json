@@ -247,6 +247,9 @@
       "space": {
         "$type": "dimension",
         "tokens": {
+          "0px": {
+            "$value": "0px"
+          },
           "1": {
             "$value": "4px"
           },

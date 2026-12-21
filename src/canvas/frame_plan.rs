@@ -4558,16 +4558,21 @@ mod tests {
         };
         assert_eq!(alert_title.text.as_ref().unwrap().content, "Heads up");
 
-        // field instance: the component's label child first, then the
-        // instance's appended children (the text_input paints since the
-        // leaf-controls step: a chrome box plus its placeholder content).
+        // field instance: the component's label wrapper first (the CSS label
+        // margin-bottom lives on a wrapper container — a text leaf cannot
+        // carry margin), then the instance's appended children (the
+        // text_input paints since the leaf-controls step: a chrome box plus
+        // its placeholder content; the help text sits in its margin wrapper).
         let field = find_render(
             &plan,
             "root/main/content/sec-forms/d-form/d-form-body/f-name",
         )
         .expect("field expansion");
         assert_eq!(field.children.len(), 3);
-        let NodePlan::Node(field_label) = &field.children[0] else {
+        let NodePlan::Node(label_box) = &field.children[0] else {
+            panic!();
+        };
+        let NodePlan::Node(field_label) = &label_box.children[0] else {
             panic!();
         };
         assert_eq!(field_label.text.as_ref().unwrap().content, "Full name *");
@@ -4579,7 +4584,10 @@ mod tests {
             input.node_path,
             "root/main/content/sec-forms/d-form/d-form-body/f-name/name"
         );
-        let NodePlan::Node(help) = &field.children[2] else {
+        let NodePlan::Node(help_box) = &field.children[2] else {
+            panic!();
+        };
+        let NodePlan::Node(help) = &help_box.children[0] else {
             panic!();
         };
         assert_eq!(
@@ -7963,7 +7971,9 @@ mod tests {
         };
         let text = label.text.as_ref().expect("label");
         assert_eq!(text.content, "Specs");
-        assert_eq!(text.font_size, Some(13.8));
+        // The tab label text carries its own typography (no inheritance):
+        // $type.13-5px-w600-lh1-55 — the CSS .tabs label 0.9rem = 13.5px.
+        assert_eq!(text.font_size, Some(13.5));
         for id in ["tab2", "tab3"] {
             let tab = find_render(&plan, &format!("{tabs}/{id}")).expect("tab plans");
             let NodePlan::Node(circle) = &tab.children[0] else {
@@ -8345,11 +8355,12 @@ mod tests {
             Some(Background::Color(rgba(0x141b248c)))
         );
         // Children laid out per the overlay props: center/center,
-        // $space.4 = 16px padding in the catalog theme.
+        // $space.20px = 20px padding in the catalog theme (CSS .modal
+        // padding 20px).
         let layout = overlay.layout.as_ref().expect("overlay box layout");
         assert_eq!(layout.align, Align::Center);
         assert_eq!(layout.justify, Justify::Center);
-        assert_eq!(layout.padding, [16.0; 4]);
+        assert_eq!(layout.padding, [20.0; 4]);
         // The 460px modal-box child, centered by the overlay's layout.
         assert_eq!(overlay.children.len(), 1);
         let NodePlan::Node(modal_box) = &overlay.children[0] else {

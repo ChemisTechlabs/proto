@@ -17,7 +17,7 @@
           {
             "bg": "$color.info-soft",
             "body": "New version 0.4.2 of the catalog is available for review.",
-            "border": "$color.info",
+            "border": "$border.info",
             "fg": "$color.alert-info-text",
             "icon": "i",
             "title": "Heads up",
@@ -26,7 +26,7 @@
           {
             "bg": "$color.success-soft",
             "body": "Profile updated successfully.",
-            "border": "$color.success",
+            "border": "$border.success",
             "fg": "$color.alert-success-text",
             "icon": "✓",
             "title": "Success",
@@ -35,7 +35,7 @@
           {
             "bg": "$color.warning-soft",
             "body": "Your trial ends in 3 days. Add a payment method to keep access.",
-            "border": "$color.warning",
+            "border": "$border.warning",
             "fg": "$color.alert-warning-text",
             "icon": "!",
             "title": "Warning",
@@ -44,7 +44,7 @@
           {
             "bg": "$color.danger-soft",
             "body": "Could not save changes. The server returned a 500 error.",
-            "border": "$color.danger",
+            "border": "$border.danger",
             "fg": "$color.alert-danger-text",
             "icon": "✕",
             "title": "Error",
@@ -702,7 +702,8 @@
       },
       "accordion-body": {
         "style": {
-          "color": "$color.muted"
+          "color": "$color.muted",
+          "typography": "$type.13-8px-w400-lh1-55"
         }
       },
       "alert": {
@@ -916,8 +917,7 @@
       "demo-label": {
         "style": {
           "background": "$color.surface-alt",
-          "color": "$color.muted",
-          "typography": "$type.11-7px-w650-lh1-55"
+          "border": "$border.subtle"
         }
       },
       "error-text": {
@@ -1037,8 +1037,7 @@
       },
       "section-title": {
         "style": {
-          "border": "$border.subtle-2px",
-          "typography": "$type.23-25px-w650-lh1-25"
+          "border": "$border.subtle-2px"
         }
       },
       "sidebar": {
@@ -1106,6 +1105,7 @@
       "alert": {
         "props_schema": {
           "body": "string",
+          "fg": "string",
           "icon": "string",
           "title": "string"
         },
@@ -1117,8 +1117,8 @@
               "align": "start",
               "gap": "$space.3",
               "layout": "row",
-              "margin": "$space.3",
-              "padding": "$space.3"
+              "margin": ["$space.0px", "$space.0px", "$space.14px"],
+              "padding": ["$space.3", "$space.4"]
             }
           },
           "class": ["alert"],
@@ -1131,7 +1131,10 @@
                   "content": "@props.icon"
                 }
               },
-              "class": ["alert-icon"]
+              "class": ["alert-icon"],
+              "bindings": {
+                "style.color": "@props.fg"
+              }
             },
             {
               "id": "body",
@@ -1151,7 +1154,10 @@
                       "content": "@props.title"
                     }
                   },
-                  "class": ["alert-title"]
+                  "class": ["alert-title"],
+                  "bindings": {
+                    "style.color": "@props.fg"
+                  }
                 },
                 {
                   "id": "text",
@@ -1160,6 +1166,12 @@
                     "text": {
                       "content": "@props.body"
                     }
+                  },
+                  "style": {
+                    "typography": "$type.13-5px-w400-lh1-55"
+                  },
+                  "bindings": {
+                    "style.color": "@props.fg"
                   }
                 }
               ]
@@ -1170,6 +1182,7 @@
       "badge": {
         "props_schema": {
           "dot": "bool",
+          "fg": "string",
           "label": "string"
         },
         "root": {
@@ -1178,9 +1191,9 @@
           "props": {
             "container": {
               "align": "center",
-              "gap": "$space.1",
+              "gap": "$space.6px",
               "layout": "row",
-              "padding": "$space.1"
+              "padding": ["$space.2px", "$space.9px"]
             }
           },
           "class": ["badge"],
@@ -1201,6 +1214,9 @@
                 }
               },
               "class": ["badge-dot"],
+              "bindings": {
+                "style.background": "@props.fg"
+              },
               "visible": "@props.dot"
             },
             {
@@ -1210,6 +1226,9 @@
                 "text": {
                   "content": "@props.label"
                 }
+              },
+              "bindings": {
+                "style.color": "@props.fg"
               }
             }
           ]
@@ -1217,6 +1236,7 @@
       },
       "box": {
         "props_schema": {
+          "fg": "string",
           "label": "string"
         },
         "root": {
@@ -1231,7 +1251,7 @@
               },
               "justify": "center",
               "layout": "row",
-              "padding": "$space.2"
+              "padding": "$space.3"
             }
           },
           "class": ["box"],
@@ -1243,6 +1263,12 @@
                 "text": {
                   "content": "@props.label"
                 }
+              },
+              "style": {
+                "typography": "$type.12-75px-w600-lh1-55"
+              },
+              "bindings": {
+                "style.color": "@props.fg"
               }
             }
           ]
@@ -1258,7 +1284,7 @@
           "props": {
             "container": {
               "layout": "column",
-              "margin": "$space.3",
+              "margin": "$space.18px",
               "width": {
                 "mode": "fill"
               }
@@ -1267,14 +1293,32 @@
           "class": ["demo"],
           "children": [
             {
-              "id": "label",
-              "type": "text",
+              "id": "label-box",
+              "type": "container",
               "props": {
-                "text": {
-                  "content": "@props.label"
+                "container": {
+                  "padding": ["$space.2", "$space.14px"],
+                  "width": {
+                    "mode": "fill"
+                  }
                 }
               },
-              "class": ["demo-label"]
+              "class": ["demo-label"],
+              "children": [
+                {
+                  "id": "label",
+                  "type": "text",
+                  "props": {
+                    "text": {
+                      "content": "@props.label"
+                    }
+                  },
+                  "style": {
+                    "color": "$color.muted",
+                    "typography": "$type.11-7px-w650-lh1-55"
+                  }
+                }
+              ]
             }
           ]
         }
@@ -1288,22 +1332,32 @@
           "type": "container",
           "props": {
             "container": {
-              "gap": "$space.1",
               "layout": "column",
-              "margin": "$space.3"
+              "margin": "$space.4"
             }
           },
           "class": ["field"],
           "children": [
             {
-              "id": "label",
-              "type": "text",
+              "id": "label-box",
+              "type": "container",
               "props": {
-                "text": {
-                  "content": "@props.label"
+                "container": {
+                  "margin": ["$space.0px", "$space.0px", "$space.5px"]
                 }
               },
-              "class": ["field-label"]
+              "children": [
+                {
+                  "id": "label",
+                  "type": "text",
+                  "props": {
+                    "text": {
+                      "content": "@props.label"
+                    }
+                  },
+                  "class": ["field-label"]
+                }
+              ]
             }
           ]
         }
@@ -1318,31 +1372,59 @@
           "type": "container",
           "props": {
             "container": {
-              "gap": "$space.2",
               "layout": "column",
-              "margin": "$space.6"
+              "margin": "$space.44px"
             }
           },
           "children": [
             {
-              "id": "title",
-              "type": "text",
+              "id": "title-box",
+              "type": "container",
               "props": {
-                "text": {
-                  "content": "@props.title"
+                "container": {
+                  "margin": ["$space.0px", "$space.0px", "$space.6px"],
+                  "padding": ["$space.0px", "$space.0px", "$space.2"],
+                  "width": {
+                    "mode": "fill"
+                  }
                 }
               },
-              "class": ["section-title"]
+              "class": ["section-title"],
+              "children": [
+                {
+                  "id": "title",
+                  "type": "text",
+                  "props": {
+                    "text": {
+                      "content": "@props.title"
+                    }
+                  },
+                  "style": {
+                    "typography": "$type.23-25px-w650-lh1-25"
+                  }
+                }
+              ]
             },
             {
-              "id": "desc",
-              "type": "text",
+              "id": "desc-box",
+              "type": "container",
               "props": {
-                "text": {
-                  "content": "@props.desc"
+                "container": {
+                  "margin": ["$space.0px", "$space.0px", "$space.18px"]
                 }
               },
-              "class": ["section-desc"]
+              "children": [
+                {
+                  "id": "desc",
+                  "type": "text",
+                  "props": {
+                    "text": {
+                      "content": "@props.desc"
+                    }
+                  },
+                  "class": ["section-desc"]
+                }
+              ]
             }
           ]
         }
@@ -1372,7 +1454,7 @@
                 "container": {
                   "gap": "$space.4",
                   "layout": "row",
-                  "padding": "$space.2"
+                  "padding": ["$space.10px", "$space.14px"]
                 }
               },
               "class": ["table-head"],
@@ -1384,6 +1466,10 @@
                     "text": {
                       "content": "@c.label"
                     }
+                  },
+                  "style": {
+                    "color": "$color.muted",
+                    "typography": "$type.11-7px-w700-lh1-55"
                   },
                   "repeat": {
                     "over": "@props.columns",
@@ -1423,7 +1509,7 @@
                 "mode": "fill"
               },
               "layout": "column",
-              "padding": "$space.4",
+              "padding": ["$space.20px", "$space.14px"],
               "scroll": "vertical",
               "width": {
                 "mode": "fixed",
@@ -1434,14 +1520,28 @@
           "class": ["sidebar"],
           "children": [
             {
-              "id": "brand",
-              "type": "text",
+              "id": "brand-box",
+              "type": "container",
               "props": {
-                "text": {
-                  "content": "Component Catalog"
+                "container": {
+                  "padding": ["$space.1", "$space.10px", "$space.4"],
+                  "width": {
+                    "mode": "fill"
+                  }
                 }
               },
-              "class": ["brand"]
+              "children": [
+                {
+                  "id": "brand",
+                  "type": "text",
+                  "props": {
+                    "text": {
+                      "content": "Component Catalog"
+                    }
+                  },
+                  "class": ["brand"]
+                }
+              ]
             },
             {
               "id": "nav",
@@ -1484,6 +1584,7 @@
                       "props": {
                         "button": {
                           "label": "@l.label",
+                          "padding": ["$space.6px", "$space.10px"],
                           "variant": "ghost",
                           "width": {
                             "mode": "fill"
@@ -1491,6 +1592,9 @@
                         }
                       },
                       "class": ["nav-link"],
+                      "style": {
+                        "typography": "$type.13-5px-w400-lh1-55"
+                      },
                       "events": {
                         "on_press": "nav_go"
                       },
@@ -1515,7 +1619,7 @@
           "type": "container",
           "props": {
             "container": {
-              "align": "center",
+              "align": "stretch",
               "layout": "column",
               "width": {
                 "mode": "fill"
@@ -1533,7 +1637,7 @@
                   "gap": "$space.4",
                   "justify": "between",
                   "layout": "row",
-                  "padding": "$space.3",
+                  "padding": ["$space.14px", "$space.32px"],
                   "width": {
                     "mode": "fill"
                   }
@@ -1556,6 +1660,7 @@
                   "type": "badge",
                   "props": {
                     "dot": false,
+                    "fg": "$color.info",
                     "label": "No JavaScript · No animations · Follows system dark mode"
                   },
                   "class": ["badge-info"]
@@ -1567,9 +1672,8 @@
               "type": "container",
               "props": {
                 "container": {
-                  "gap": "$space.4",
                   "layout": "column",
-                  "padding": "$space.6",
+                  "padding": ["$space.28px", "$space.32px", "$space.48px"],
                   "scroll": "vertical",
                   "width": {
                     "mode": "fixed",
@@ -1599,35 +1703,50 @@
                           "type": "container",
                           "props": {
                             "container": {
-                              "gap": "$space.3",
-                              "layout": "row",
-                              "padding": "$space.2"
+                              "padding": "$space.18px"
                             }
                           },
-                          "class": ["demo-body", "lay"],
+                          "class": ["demo-body"],
                           "children": [
                             {
-                              "id": "b1",
-                              "type": "box",
+                              "id": "body-lay",
+                              "type": "container",
                               "props": {
-                                "label": "One"
-                              }
-                            },
-                            {
-                              "id": "b2",
-                              "type": "box",
-                              "props": {
-                                "label": "Two"
+                                "container": {
+                                  "gap": "$space.10px",
+                                  "layout": "row",
+                                  "padding": "$space.10px"
+                                }
                               },
-                              "class": ["box-alt"]
-                            },
-                            {
-                              "id": "b3",
-                              "type": "box",
-                              "props": {
-                                "label": "Three"
-                              },
-                              "class": ["box-warn"]
+                              "class": ["lay"],
+                              "children": [
+                                {
+                                  "id": "b1",
+                                  "type": "box",
+                                  "props": {
+                                    "fg": "$color.primary-hover",
+                                    "label": "One"
+                                  }
+                                },
+                                {
+                                  "id": "b2",
+                                  "type": "box",
+                                  "props": {
+                                    "fg": "$color.success",
+                                    "label": "Two"
+                                  },
+                                  "class": ["box-alt"]
+                                },
+                                {
+                                  "id": "b3",
+                                  "type": "box",
+                                  "props": {
+                                    "fg": "$color.warning",
+                                    "label": "Three"
+                                  },
+                                  "class": ["box-warn"]
+                                }
+                              ]
                             }
                           ]
                         }
@@ -1645,38 +1764,53 @@
                           "type": "container",
                           "props": {
                             "container": {
-                              "gap": "$space.3",
-                              "layout": "column",
-                              "padding": "$space.2"
+                              "padding": "$space.18px"
                             }
                           },
-                          "class": ["demo-body", "lay"],
+                          "class": ["demo-body"],
                           "children": [
                             {
-                              "id": "d-col-b1",
-                              "type": "box",
+                              "id": "d-col-lay",
+                              "type": "container",
                               "props": {
-                                "label": "Header"
-                              }
-                            },
-                            {
-                              "id": "d-col-b2",
-                              "type": "box",
-                              "props": {
-                                "label": "Content",
-                                "width": {
-                                  "mode": "fill"
+                                "container": {
+                                  "gap": "$space.10px",
+                                  "layout": "column",
+                                  "padding": "$space.10px"
                                 }
                               },
-                              "class": ["box-alt"]
-                            },
-                            {
-                              "id": "d-col-b3",
-                              "type": "box",
-                              "props": {
-                                "label": "Footer"
-                              },
-                              "class": ["box-warn"]
+                              "class": ["lay"],
+                              "children": [
+                                {
+                                  "id": "d-col-b1",
+                                  "type": "box",
+                                  "props": {
+                                    "fg": "$color.primary-hover",
+                                    "label": "Header"
+                                  }
+                                },
+                                {
+                                  "id": "d-col-b2",
+                                  "type": "box",
+                                  "props": {
+                                    "fg": "$color.success",
+                                    "label": "Content",
+                                    "width": {
+                                      "mode": "fill"
+                                    }
+                                  },
+                                  "class": ["box-alt"]
+                                },
+                                {
+                                  "id": "d-col-b3",
+                                  "type": "box",
+                                  "props": {
+                                    "fg": "$color.warning",
+                                    "label": "Footer"
+                                  },
+                                  "class": ["box-warn"]
+                                }
+                              ]
                             }
                           ]
                         }
@@ -1694,65 +1828,83 @@
                           "type": "container",
                           "props": {
                             "container": {
-                              "col_gap": "$space.3",
-                              "columns": [
-                                {
-                                  "min": 120,
-                                  "track": "adaptive"
-                                }
-                              ],
-                              "layout": "grid",
-                              "padding": "$space.2",
-                              "row_gap": "$space.3"
+                              "padding": "$space.18px"
                             }
                           },
-                          "class": ["demo-body", "lay"],
+                          "class": ["demo-body"],
                           "children": [
                             {
-                              "id": "d-wrap-b1",
-                              "type": "box",
+                              "id": "d-wrap-lay",
+                              "type": "container",
                               "props": {
-                                "label": "Alpha"
-                              }
-                            },
-                            {
-                              "id": "d-wrap-b2",
-                              "type": "box",
-                              "props": {
-                                "label": "Beta"
+                                "container": {
+                                  "columns": [
+                                    {
+                                      "min": 120,
+                                      "track": "adaptive"
+                                    }
+                                  ],
+                                  "layout": "grid",
+                                  "padding": "$space.10px",
+                                  "row_gap": "$space.10px",
+                                  "col_gap": "$space.10px"
+                                }
                               },
-                              "class": ["box-alt"]
-                            },
-                            {
-                              "id": "d-wrap-b3",
-                              "type": "box",
-                              "props": {
-                                "label": "Gamma"
-                              },
-                              "class": ["box-warn"]
-                            },
-                            {
-                              "id": "b4",
-                              "type": "box",
-                              "props": {
-                                "label": "Delta"
-                              },
-                              "class": ["box-danger"]
-                            },
-                            {
-                              "id": "b5",
-                              "type": "box",
-                              "props": {
-                                "label": "Epsilon"
-                              }
-                            },
-                            {
-                              "id": "b6",
-                              "type": "box",
-                              "props": {
-                                "label": "Zeta"
-                              },
-                              "class": ["box-alt"]
+                              "class": ["lay"],
+                              "children": [
+                                {
+                                  "id": "d-wrap-b1",
+                                  "type": "box",
+                                  "props": {
+                                    "fg": "$color.primary-hover",
+                                    "label": "Alpha"
+                                  }
+                                },
+                                {
+                                  "id": "d-wrap-b2",
+                                  "type": "box",
+                                  "props": {
+                                    "fg": "$color.success",
+                                    "label": "Beta"
+                                  },
+                                  "class": ["box-alt"]
+                                },
+                                {
+                                  "id": "d-wrap-b3",
+                                  "type": "box",
+                                  "props": {
+                                    "fg": "$color.warning",
+                                    "label": "Gamma"
+                                  },
+                                  "class": ["box-warn"]
+                                },
+                                {
+                                  "id": "b4",
+                                  "type": "box",
+                                  "props": {
+                                    "fg": "$color.danger",
+                                    "label": "Delta"
+                                  },
+                                  "class": ["box-danger"]
+                                },
+                                {
+                                  "id": "b5",
+                                  "type": "box",
+                                  "props": {
+                                    "fg": "$color.primary-hover",
+                                    "label": "Epsilon"
+                                  }
+                                },
+                                {
+                                  "id": "b6",
+                                  "type": "box",
+                                  "props": {
+                                    "fg": "$color.success",
+                                    "label": "Zeta"
+                                  },
+                                  "class": ["box-alt"]
+                                }
+                              ]
                             }
                           ]
                         }
@@ -1772,7 +1924,7 @@
                             "container": {
                               "gap": "$space.3",
                               "layout": "column",
-                              "padding": "$space.2"
+                              "padding": "$space.18px"
                             }
                           },
                           "class": ["demo-body"],
@@ -1782,10 +1934,10 @@
                               "type": "container",
                               "props": {
                                 "container": {
-                                  "gap": "$space.3",
+                                  "gap": "$space.10px",
                                   "justify": "between",
                                   "layout": "row",
-                                  "padding": "$space.2"
+                                  "padding": "$space.10px"
                                 }
                               },
                               "class": ["lay"],
@@ -1794,6 +1946,7 @@
                                   "id": "r1-b1",
                                   "type": "box",
                                   "props": {
+                                    "fg": "$color.muted",
                                     "label": "Left"
                                   },
                                   "class": ["box-plain"]
@@ -1802,6 +1955,7 @@
                                   "id": "r1-b2",
                                   "type": "box",
                                   "props": {
+                                    "fg": "$color.muted",
                                     "label": "Center"
                                   },
                                   "class": ["box-plain"]
@@ -1810,6 +1964,7 @@
                                   "id": "r1-b3",
                                   "type": "box",
                                   "props": {
+                                    "fg": "$color.muted",
                                     "label": "Right"
                                   },
                                   "class": ["box-plain"]
@@ -1828,7 +1983,7 @@
                                   },
                                   "justify": "center",
                                   "layout": "row",
-                                  "padding": "$space.2"
+                                  "padding": "$space.10px"
                                 }
                               },
                               "class": ["lay"],
@@ -1837,6 +1992,7 @@
                                   "id": "r2-b1",
                                   "type": "box",
                                   "props": {
+                                    "fg": "$color.primary-hover",
                                     "label": "Centered box"
                                   }
                                 }
@@ -1858,70 +2014,88 @@
                           "type": "container",
                           "props": {
                             "container": {
-                              "col_gap": "$space.3",
-                              "columns": [
-                                {
-                                  "track": "fill"
-                                },
-                                {
-                                  "track": "fill"
-                                },
-                                {
-                                  "track": "fill"
-                                }
-                              ],
-                              "layout": "grid",
-                              "padding": "$space.2",
-                              "row_gap": "$space.3"
+                              "padding": "$space.18px"
                             }
                           },
-                          "class": ["demo-body", "lay"],
+                          "class": ["demo-body"],
                           "children": [
                             {
-                              "id": "d-grid3-b1",
-                              "type": "box",
+                              "id": "d-grid3-lay",
+                              "type": "container",
                               "props": {
-                                "label": "1"
-                              }
-                            },
-                            {
-                              "id": "d-grid3-b2",
-                              "type": "box",
-                              "props": {
-                                "label": "2"
+                                "container": {
+                                  "columns": [
+                                    {
+                                      "track": "fill"
+                                    },
+                                    {
+                                      "track": "fill"
+                                    },
+                                    {
+                                      "track": "fill"
+                                    }
+                                  ],
+                                  "layout": "grid",
+                                  "padding": "$space.10px",
+                                  "row_gap": "$space.10px",
+                                  "col_gap": "$space.10px"
+                                }
                               },
-                              "class": ["box-alt"]
-                            },
-                            {
-                              "id": "d-grid3-b3",
-                              "type": "box",
-                              "props": {
-                                "label": "3"
-                              },
-                              "class": ["box-warn"]
-                            },
-                            {
-                              "id": "d-grid3-b4",
-                              "type": "box",
-                              "props": {
-                                "label": "4"
-                              },
-                              "class": ["box-danger"]
-                            },
-                            {
-                              "id": "d-grid3-b5",
-                              "type": "box",
-                              "props": {
-                                "label": "5"
-                              }
-                            },
-                            {
-                              "id": "d-grid3-b6",
-                              "type": "box",
-                              "props": {
-                                "label": "6"
-                              },
-                              "class": ["box-alt"]
+                              "class": ["lay"],
+                              "children": [
+                                {
+                                  "id": "d-grid3-b1",
+                                  "type": "box",
+                                  "props": {
+                                    "fg": "$color.primary-hover",
+                                    "label": "1"
+                                  }
+                                },
+                                {
+                                  "id": "d-grid3-b2",
+                                  "type": "box",
+                                  "props": {
+                                    "fg": "$color.success",
+                                    "label": "2"
+                                  },
+                                  "class": ["box-alt"]
+                                },
+                                {
+                                  "id": "d-grid3-b3",
+                                  "type": "box",
+                                  "props": {
+                                    "fg": "$color.warning",
+                                    "label": "3"
+                                  },
+                                  "class": ["box-warn"]
+                                },
+                                {
+                                  "id": "d-grid3-b4",
+                                  "type": "box",
+                                  "props": {
+                                    "fg": "$color.danger",
+                                    "label": "4"
+                                  },
+                                  "class": ["box-danger"]
+                                },
+                                {
+                                  "id": "d-grid3-b5",
+                                  "type": "box",
+                                  "props": {
+                                    "fg": "$color.primary-hover",
+                                    "label": "5"
+                                  }
+                                },
+                                {
+                                  "id": "d-grid3-b6",
+                                  "type": "box",
+                                  "props": {
+                                    "fg": "$color.success",
+                                    "label": "6"
+                                  },
+                                  "class": ["box-alt"]
+                                }
+                              ]
                             }
                           ]
                         }
@@ -1939,84 +2113,101 @@
                           "type": "container",
                           "props": {
                             "container": {
-                              "gap": "$space.3",
-                              "layout": "column",
-                              "padding": "$space.2"
+                              "padding": "$space.18px"
                             }
                           },
-                          "class": ["demo-body", "lay"],
+                          "class": ["demo-body"],
                           "children": [
                             {
-                              "id": "head",
-                              "type": "box",
-                              "props": {
-                                "label": "Header",
-                                "width": {
-                                  "mode": "fill"
-                                }
-                              },
-                              "class": ["box-dark"]
-                            },
-                            {
-                              "id": "mid",
+                              "id": "d-areas-lay",
                               "type": "container",
                               "props": {
                                 "container": {
-                                  "gap": "$space.3",
-                                  "layout": "row"
+                                  "gap": "$space.10px",
+                                  "layout": "column",
+                                  "padding": "$space.10px"
                                 }
                               },
+                              "class": ["lay"],
                               "children": [
                                 {
-                                  "id": "d-areas-nav",
+                                  "id": "head",
                                   "type": "box",
                                   "props": {
-                                    "label": "Nav",
-                                    "width": {
-                                      "mode": "fixed",
-                                      "value": 160
-                                    }
-                                  },
-                                  "class": ["box-plain"]
-                                },
-                                {
-                                  "id": "d-areas-main",
-                                  "type": "box",
-                                  "props": {
-                                    "height": {
-                                      "mode": "fixed",
-                                      "value": 90
-                                    },
-                                    "label": "Main",
+                                    "fg": "$color.inverse-text",
+                                    "label": "Header",
                                     "width": {
                                       "mode": "fill"
                                     }
-                                  }
+                                  },
+                                  "class": ["box-dark"]
                                 },
                                 {
-                                  "id": "aside",
-                                  "type": "box",
+                                  "id": "mid",
+                                  "type": "container",
                                   "props": {
-                                    "label": "Aside",
-                                    "width": {
-                                      "mode": "fixed",
-                                      "value": 160
+                                    "container": {
+                                      "gap": "$space.10px",
+                                      "layout": "row"
                                     }
                                   },
-                                  "class": ["box-plain"]
+                                  "children": [
+                                    {
+                                      "id": "d-areas-nav",
+                                      "type": "box",
+                                      "props": {
+                                        "fg": "$color.muted",
+                                        "label": "Nav",
+                                        "width": {
+                                          "mode": "fixed",
+                                          "value": 160
+                                        }
+                                      },
+                                      "class": ["box-plain"]
+                                    },
+                                    {
+                                      "id": "d-areas-main",
+                                      "type": "box",
+                                      "props": {
+                                        "fg": "$color.primary-hover",
+                                        "height": {
+                                          "mode": "fixed",
+                                          "value": 90
+                                        },
+                                        "label": "Main",
+                                        "width": {
+                                          "mode": "fill"
+                                        }
+                                      }
+                                    },
+                                    {
+                                      "id": "aside",
+                                      "type": "box",
+                                      "props": {
+                                        "fg": "$color.muted",
+                                        "label": "Aside",
+                                        "width": {
+                                          "mode": "fixed",
+                                          "value": 160
+                                        }
+                                      },
+                                      "class": ["box-plain"]
+                                    }
+                                  ]
+                                },
+                                {
+                                  "id": "foot",
+                                  "type": "box",
+                                  "props": {
+                                    "fg": "$color.warning",
+                                    "label": "Footer",
+                                    "width": {
+                                      "mode": "fill"
+                                    }
+                                  },
+                                  "class": ["box-warn"]
                                 }
                               ]
-                            },
-                            {
-                              "id": "foot",
-                              "type": "box",
-                              "props": {
-                                "label": "Footer",
-                                "width": {
-                                  "mode": "fill"
-                                }
-                              },
-                              "class": ["box-warn"]
                             }
                           ]
                         }
@@ -2034,57 +2225,74 @@
                           "type": "container",
                           "props": {
                             "container": {
-                              "col_gap": "$space.3",
-                              "columns": [
-                                {
-                                  "min": 140,
-                                  "track": "adaptive"
-                                }
-                              ],
-                              "layout": "grid",
-                              "padding": "$space.2",
-                              "row_gap": "$space.3"
+                              "padding": "$space.18px"
                             }
                           },
-                          "class": ["demo-body", "lay"],
+                          "class": ["demo-body"],
                           "children": [
                             {
-                              "id": "d-autofit-b1",
-                              "type": "box",
+                              "id": "d-autofit-lay",
+                              "type": "container",
                               "props": {
-                                "label": "Item 1"
-                              }
-                            },
-                            {
-                              "id": "d-autofit-b2",
-                              "type": "box",
-                              "props": {
-                                "label": "Item 2"
+                                "container": {
+                                  "columns": [
+                                    {
+                                      "min": 140,
+                                      "track": "adaptive"
+                                    }
+                                  ],
+                                  "layout": "grid",
+                                  "padding": "$space.10px",
+                                  "row_gap": "$space.10px",
+                                  "col_gap": "$space.10px"
+                                }
                               },
-                              "class": ["box-alt"]
-                            },
-                            {
-                              "id": "d-autofit-b3",
-                              "type": "box",
-                              "props": {
-                                "label": "Item 3"
-                              },
-                              "class": ["box-warn"]
-                            },
-                            {
-                              "id": "d-autofit-b4",
-                              "type": "box",
-                              "props": {
-                                "label": "Item 4"
-                              },
-                              "class": ["box-danger"]
-                            },
-                            {
-                              "id": "d-autofit-b5",
-                              "type": "box",
-                              "props": {
-                                "label": "Item 5"
-                              }
+                              "class": ["lay"],
+                              "children": [
+                                {
+                                  "id": "d-autofit-b1",
+                                  "type": "box",
+                                  "props": {
+                                    "fg": "$color.primary-hover",
+                                    "label": "Item 1"
+                                  }
+                                },
+                                {
+                                  "id": "d-autofit-b2",
+                                  "type": "box",
+                                  "props": {
+                                    "fg": "$color.success",
+                                    "label": "Item 2"
+                                  },
+                                  "class": ["box-alt"]
+                                },
+                                {
+                                  "id": "d-autofit-b3",
+                                  "type": "box",
+                                  "props": {
+                                    "fg": "$color.warning",
+                                    "label": "Item 3"
+                                  },
+                                  "class": ["box-warn"]
+                                },
+                                {
+                                  "id": "d-autofit-b4",
+                                  "type": "box",
+                                  "props": {
+                                    "fg": "$color.danger",
+                                    "label": "Item 4"
+                                  },
+                                  "class": ["box-danger"]
+                                },
+                                {
+                                  "id": "d-autofit-b5",
+                                  "type": "box",
+                                  "props": {
+                                    "fg": "$color.primary-hover",
+                                    "label": "Item 5"
+                                  }
+                                }
+                              ]
                             }
                           ]
                         }
@@ -2102,73 +2310,91 @@
                           "type": "container",
                           "props": {
                             "container": {
-                              "col_gap": "$space.3",
-                              "columns": [
-                                {
-                                  "min": 140,
-                                  "track": "adaptive"
-                                },
-                                {
-                                  "min": 140,
-                                  "track": "adaptive"
-                                },
-                                {
-                                  "min": 140,
-                                  "track": "adaptive"
-                                }
-                              ],
-                              "layout": "grid",
-                              "padding": "$space.2",
-                              "row_gap": "$space.3"
+                              "padding": "$space.18px"
                             }
                           },
-                          "class": ["demo-body", "lay"],
+                          "class": ["demo-body"],
                           "children": [
                             {
-                              "id": "d-columns-b1",
-                              "type": "box",
+                              "id": "d-columns-lay",
+                              "type": "container",
                               "props": {
-                                "label": "Short"
-                              }
-                            },
-                            {
-                              "id": "d-columns-b2",
-                              "type": "box",
-                              "props": {
-                                "label": "A much taller column item with more text inside"
+                                "container": {
+                                  "columns": [
+                                    {
+                                      "min": 140,
+                                      "track": "adaptive"
+                                    },
+                                    {
+                                      "min": 140,
+                                      "track": "adaptive"
+                                    },
+                                    {
+                                      "min": 140,
+                                      "track": "adaptive"
+                                    }
+                                  ],
+                                  "layout": "grid",
+                                  "padding": "$space.10px",
+                                  "row_gap": "$space.10px",
+                                  "col_gap": "$space.14px"
+                                }
                               },
-                              "class": ["box-alt"]
-                            },
-                            {
-                              "id": "d-columns-b3",
-                              "type": "box",
-                              "props": {
-                                "label": "Mid"
-                              },
-                              "class": ["box-warn"]
-                            },
-                            {
-                              "id": "d-columns-b4",
-                              "type": "box",
-                              "props": {
-                                "label": "Another taller item to show column flow"
-                              },
-                              "class": ["box-danger"]
-                            },
-                            {
-                              "id": "d-columns-b5",
-                              "type": "box",
-                              "props": {
-                                "label": "Tiny"
-                              }
-                            },
-                            {
-                              "id": "d-columns-b6",
-                              "type": "box",
-                              "props": {
-                                "label": "Last one"
-                              },
-                              "class": ["box-alt"]
+                              "class": ["lay"],
+                              "children": [
+                                {
+                                  "id": "d-columns-b1",
+                                  "type": "box",
+                                  "props": {
+                                    "fg": "$color.primary-hover",
+                                    "label": "Short"
+                                  }
+                                },
+                                {
+                                  "id": "d-columns-b2",
+                                  "type": "box",
+                                  "props": {
+                                    "fg": "$color.success",
+                                    "label": "A much taller column item with more text inside"
+                                  },
+                                  "class": ["box-alt"]
+                                },
+                                {
+                                  "id": "d-columns-b3",
+                                  "type": "box",
+                                  "props": {
+                                    "fg": "$color.warning",
+                                    "label": "Mid"
+                                  },
+                                  "class": ["box-warn"]
+                                },
+                                {
+                                  "id": "d-columns-b4",
+                                  "type": "box",
+                                  "props": {
+                                    "fg": "$color.danger",
+                                    "label": "Another taller item to show column flow"
+                                  },
+                                  "class": ["box-danger"]
+                                },
+                                {
+                                  "id": "d-columns-b5",
+                                  "type": "box",
+                                  "props": {
+                                    "fg": "$color.primary-hover",
+                                    "label": "Tiny"
+                                  }
+                                },
+                                {
+                                  "id": "d-columns-b6",
+                                  "type": "box",
+                                  "props": {
+                                    "fg": "$color.success",
+                                    "label": "Last one"
+                                  },
+                                  "class": ["box-alt"]
+                                }
+                              ]
                             }
                           ]
                         }
@@ -2186,87 +2412,104 @@
                           "type": "container",
                           "props": {
                             "container": {
-                              "gap": "$space.3",
-                              "height": {
-                                "mode": "fixed",
-                                "value": 220
-                              },
-                              "layout": "column",
-                              "padding": "$space.2"
+                              "padding": "$space.18px"
                             }
                           },
-                          "class": ["demo-body", "lay"],
+                          "class": ["demo-body"],
                           "children": [
                             {
-                              "id": "d-holy-head",
-                              "type": "box",
-                              "props": {
-                                "label": "Header",
-                                "width": {
-                                  "mode": "fill"
-                                }
-                              },
-                              "class": ["box-dark"]
-                            },
-                            {
-                              "id": "d-holy-mid",
+                              "id": "d-holy-lay",
                               "type": "container",
                               "props": {
                                 "container": {
-                                  "gap": "$space.3",
+                                  "gap": "$space.10px",
                                   "height": {
-                                    "mode": "fill"
+                                    "mode": "fixed",
+                                    "value": 220
                                   },
-                                  "layout": "row"
+                                  "layout": "column",
+                                  "padding": "$space.10px"
                                 }
                               },
+                              "class": ["lay"],
                               "children": [
                                 {
-                                  "id": "d-holy-nav",
+                                  "id": "d-holy-head",
                                   "type": "box",
                                   "props": {
-                                    "label": "Nav",
-                                    "width": {
-                                      "mode": "fixed",
-                                      "value": 150
-                                    }
-                                  },
-                                  "class": ["box-plain"]
-                                },
-                                {
-                                  "id": "d-holy-main",
-                                  "type": "box",
-                                  "props": {
-                                    "label": "Main content",
+                                    "fg": "$color.inverse-text",
+                                    "label": "Header",
                                     "width": {
                                       "mode": "fill"
                                     }
-                                  }
+                                  },
+                                  "class": ["box-dark"]
                                 },
                                 {
-                                  "id": "d-holy-aside",
-                                  "type": "box",
+                                  "id": "d-holy-mid",
+                                  "type": "container",
                                   "props": {
-                                    "label": "Sidebar",
-                                    "width": {
-                                      "mode": "fixed",
-                                      "value": 150
+                                    "container": {
+                                      "gap": "$space.10px",
+                                      "height": {
+                                        "mode": "fill"
+                                      },
+                                      "layout": "row"
                                     }
                                   },
-                                  "class": ["box-plain"]
+                                  "children": [
+                                    {
+                                      "id": "d-holy-nav",
+                                      "type": "box",
+                                      "props": {
+                                        "fg": "$color.muted",
+                                        "label": "Nav",
+                                        "width": {
+                                          "mode": "fixed",
+                                          "value": 150
+                                        }
+                                      },
+                                      "class": ["box-plain"]
+                                    },
+                                    {
+                                      "id": "d-holy-main",
+                                      "type": "box",
+                                      "props": {
+                                        "fg": "$color.primary-hover",
+                                        "label": "Main content",
+                                        "width": {
+                                          "mode": "fill"
+                                        }
+                                      }
+                                    },
+                                    {
+                                      "id": "d-holy-aside",
+                                      "type": "box",
+                                      "props": {
+                                        "fg": "$color.muted",
+                                        "label": "Sidebar",
+                                        "width": {
+                                          "mode": "fixed",
+                                          "value": 150
+                                        }
+                                      },
+                                      "class": ["box-plain"]
+                                    }
+                                  ]
+                                },
+                                {
+                                  "id": "d-holy-foot",
+                                  "type": "box",
+                                  "props": {
+                                    "fg": "$color.warning",
+                                    "label": "Footer",
+                                    "width": {
+                                      "mode": "fill"
+                                    }
+                                  },
+                                  "class": ["box-warn"]
                                 }
                               ]
-                            },
-                            {
-                              "id": "d-holy-foot",
-                              "type": "box",
-                              "props": {
-                                "label": "Footer",
-                                "width": {
-                                  "mode": "fill"
-                                }
-                              },
-                              "class": ["box-warn"]
                             }
                           ]
                         }
@@ -2284,34 +2527,48 @@
                           "type": "container",
                           "props": {
                             "container": {
-                              "gap": "$space.4",
-                              "layout": "row",
-                              "padding": "$space.2"
+                              "padding": "$space.18px"
                             }
                           },
-                          "class": ["demo-body", "lay"],
+                          "class": ["demo-body"],
                           "children": [
                             {
-                              "id": "d-sidebar-aside",
-                              "type": "box",
+                              "id": "d-sidebar-lay",
+                              "type": "container",
                               "props": {
-                                "label": "Aside 200px",
-                                "width": {
-                                  "mode": "fixed",
-                                  "value": 200
+                                "container": {
+                                  "gap": "$space.14px",
+                                  "layout": "row",
+                                  "padding": "$space.10px"
                                 }
                               },
-                              "class": ["box-plain"]
-                            },
-                            {
-                              "id": "d-sidebar-main",
-                              "type": "box",
-                              "props": {
-                                "label": "Main content area",
-                                "width": {
-                                  "mode": "fill"
+                              "class": ["lay"],
+                              "children": [
+                                {
+                                  "id": "d-sidebar-aside",
+                                  "type": "box",
+                                  "props": {
+                                    "fg": "$color.muted",
+                                    "label": "Aside 200px",
+                                    "width": {
+                                      "mode": "fixed",
+                                      "value": 200
+                                    }
+                                  },
+                                  "class": ["box-plain"]
+                                },
+                                {
+                                  "id": "d-sidebar-main",
+                                  "type": "box",
+                                  "props": {
+                                    "fg": "$color.primary-hover",
+                                    "label": "Main content area",
+                                    "width": {
+                                      "mode": "fill"
+                                    }
+                                  }
                                 }
-                              }
+                              ]
                             }
                           ]
                         }
@@ -2329,33 +2586,47 @@
                           "type": "container",
                           "props": {
                             "container": {
-                              "gap": "$space.4",
-                              "layout": "row",
-                              "padding": "$space.2"
+                              "padding": "$space.18px"
                             }
                           },
-                          "class": ["demo-body", "lay"],
+                          "class": ["demo-body"],
                           "children": [
                             {
-                              "id": "a",
-                              "type": "box",
+                              "id": "d-split-lay",
+                              "type": "container",
                               "props": {
-                                "label": "Column A",
-                                "width": {
-                                  "mode": "fill"
-                                }
-                              }
-                            },
-                            {
-                              "id": "b",
-                              "type": "box",
-                              "props": {
-                                "label": "Column B",
-                                "width": {
-                                  "mode": "fill"
+                                "container": {
+                                  "gap": "$space.14px",
+                                  "layout": "row",
+                                  "padding": "$space.10px"
                                 }
                               },
-                              "class": ["box-alt"]
+                              "class": ["lay"],
+                              "children": [
+                                {
+                                  "id": "a",
+                                  "type": "box",
+                                  "props": {
+                                    "fg": "$color.primary-hover",
+                                    "label": "Column A",
+                                    "width": {
+                                      "mode": "fill"
+                                    }
+                                  }
+                                },
+                                {
+                                  "id": "b",
+                                  "type": "box",
+                                  "props": {
+                                    "fg": "$color.success",
+                                    "label": "Column B",
+                                    "width": {
+                                      "mode": "fill"
+                                    }
+                                  },
+                                  "class": ["box-alt"]
+                                }
+                              ]
                             }
                           ]
                         }
@@ -2373,35 +2644,50 @@
                           "type": "container",
                           "props": {
                             "container": {
-                              "gap": "$space.2",
-                              "layout": "row",
-                              "padding": "$space.2"
+                              "padding": "$space.18px"
                             }
                           },
-                          "class": ["demo-body", "lay"],
+                          "class": ["demo-body"],
                           "children": [
                             {
-                              "id": "d-inline-b1",
-                              "type": "box",
+                              "id": "d-inline-lay",
+                              "type": "container",
                               "props": {
-                                "label": "Tag 1"
-                              }
-                            },
-                            {
-                              "id": "d-inline-b2",
-                              "type": "box",
-                              "props": {
-                                "label": "Tag 2"
+                                "container": {
+                                  "gap": "$space.6px",
+                                  "layout": "row",
+                                  "padding": "$space.10px"
+                                }
                               },
-                              "class": ["box-alt"]
-                            },
-                            {
-                              "id": "d-inline-b3",
-                              "type": "box",
-                              "props": {
-                                "label": "Tag 3"
-                              },
-                              "class": ["box-warn"]
+                              "class": ["lay"],
+                              "children": [
+                                {
+                                  "id": "d-inline-b1",
+                                  "type": "box",
+                                  "props": {
+                                    "fg": "$color.primary-hover",
+                                    "label": "Tag 1"
+                                  }
+                                },
+                                {
+                                  "id": "d-inline-b2",
+                                  "type": "box",
+                                  "props": {
+                                    "fg": "$color.success",
+                                    "label": "Tag 2"
+                                  },
+                                  "class": ["box-alt"]
+                                },
+                                {
+                                  "id": "d-inline-b3",
+                                  "type": "box",
+                                  "props": {
+                                    "fg": "$color.warning",
+                                    "label": "Tag 3"
+                                  },
+                                  "class": ["box-warn"]
+                                }
+                              ]
                             }
                           ]
                         }
@@ -2431,7 +2717,7 @@
                             "container": {
                               "gap": "$space.2",
                               "layout": "column",
-                              "padding": "$space.4"
+                              "padding": "$space.18px"
                             }
                           },
                           "class": ["demo-body"],
@@ -2441,9 +2727,11 @@
                               "type": "text",
                               "props": {
                                 "text": {
-                                  "content": "Heading 1",
-                                  "size": "$text.4xl"
+                                  "content": "Heading 1"
                                 }
+                              },
+                              "style": {
+                                "typography": "$type.30px-w650-lh1-25"
                               }
                             },
                             {
@@ -2451,9 +2739,11 @@
                               "type": "text",
                               "props": {
                                 "text": {
-                                  "content": "Heading 2",
-                                  "size": "$text.3xl"
+                                  "content": "Heading 2"
                                 }
+                              },
+                              "style": {
+                                "typography": "$type.23-25px-w650-lh1-25"
                               }
                             },
                             {
@@ -2461,9 +2751,11 @@
                               "type": "text",
                               "props": {
                                 "text": {
-                                  "content": "Heading 3",
-                                  "size": "$text.2xl"
+                                  "content": "Heading 3"
                                 }
+                              },
+                              "style": {
+                                "typography": "$type.18-75px-w650-lh1-25"
                               }
                             },
                             {
@@ -2471,9 +2763,11 @@
                               "type": "text",
                               "props": {
                                 "text": {
-                                  "content": "Heading 4",
-                                  "size": "$text.xl"
+                                  "content": "Heading 4"
                                 }
+                              },
+                              "style": {
+                                "typography": "$type.15-75px-w650-lh1-25"
                               }
                             },
                             {
@@ -2481,9 +2775,11 @@
                               "type": "text",
                               "props": {
                                 "text": {
-                                  "content": "Heading 5",
-                                  "size": "$text.lg"
+                                  "content": "Heading 5"
                                 }
+                              },
+                              "style": {
+                                "typography": "$type.14-25px-w650-lh1-25"
                               }
                             },
                             {
@@ -2491,9 +2787,12 @@
                               "type": "text",
                               "props": {
                                 "text": {
-                                  "content": "Heading 6",
-                                  "size": "$text.sm"
+                                  "content": "Heading 6"
                                 }
+                              },
+                              "style": {
+                                "typography": "$type.12-75px-w650-lh1-25",
+                                "color": "$color.muted"
                               }
                             }
                           ]
@@ -2514,7 +2813,7 @@
                             "container": {
                               "gap": "$space.2",
                               "layout": "column",
-                              "padding": "$space.4"
+                              "padding": "$space.18px"
                             }
                           },
                           "class": ["demo-body"],
@@ -2605,7 +2904,7 @@
                           "props": {
                             "container": {
                               "layout": "column",
-                              "padding": "$space.4"
+                              "padding": "$space.18px"
                             }
                           },
                           "class": ["demo-body"],
@@ -2636,7 +2935,7 @@
                           "props": {
                             "container": {
                               "layout": "column",
-                              "padding": "$space.4"
+                              "padding": "$space.18px"
                             }
                           },
                           "class": ["demo-body"],
@@ -2648,7 +2947,7 @@
                                 "container": {
                                   "gap": "$space.1",
                                   "layout": "column",
-                                  "padding": "$space.3"
+                                  "padding": ["$space.10px", "$space.4"]
                                 }
                               },
                               "class": ["quote"],
@@ -2691,7 +2990,7 @@
                           "props": {
                             "container": {
                               "layout": "column",
-                              "padding": "$space.4"
+                              "padding": "$space.18px"
                             }
                           },
                           "class": ["demo-body"],
@@ -2702,7 +3001,7 @@
                               "props": {
                                 "container": {
                                   "layout": "column",
-                                  "padding": "$space.4",
+                                  "padding": ["$space.14px", "$space.4"],
                                   "scroll": "horizontal"
                                 }
                               },
@@ -2747,9 +3046,9 @@
                           "props": {
                             "container": {
                               "align": "center",
-                              "gap": "$space.3",
+                              "gap": "$space.10px",
                               "layout": "row",
-                              "padding": "$space.4"
+                              "padding": "$space.18px"
                             }
                           },
                           "class": ["demo-body", "btn-row"],
@@ -2889,9 +3188,9 @@
                           "props": {
                             "container": {
                               "align": "center",
-                              "gap": "$space.3",
+                              "gap": "$space.10px",
                               "layout": "row",
-                              "padding": "$space.4"
+                              "padding": "$space.18px"
                             }
                           },
                           "class": ["demo-body", "btn-row"],
@@ -2902,6 +3201,7 @@
                               "props": {
                                 "button": {
                                   "label": "Small",
+                                  "padding": ["$space.1", "$space.10px"],
                                   "variant": "primary"
                                 }
                               },
@@ -2937,6 +3237,7 @@
                               "props": {
                                 "button": {
                                   "label": "Large",
+                                  "padding": ["$space.3", "$space.6"],
                                   "variant": "primary"
                                 }
                               },
@@ -2967,7 +3268,7 @@
                             "container": {
                               "gap": "$space.3",
                               "layout": "column",
-                              "padding": "$space.4"
+                              "padding": "$space.18px"
                             }
                           },
                           "class": ["demo-body"],
@@ -2978,7 +3279,7 @@
                               "props": {
                                 "container": {
                                   "align": "center",
-                                  "gap": "$space.3",
+                                  "gap": "$space.10px",
                                   "layout": "row"
                                 }
                               },
@@ -3064,9 +3365,9 @@
                           "props": {
                             "container": {
                               "align": "center",
-                              "gap": "$space.3",
+                              "gap": "$space.10px",
                               "layout": "row",
-                              "padding": "$space.4"
+                              "padding": "$space.18px"
                             }
                           },
                           "class": ["demo-body", "btn-row"],
@@ -3076,6 +3377,7 @@
                               "type": "badge",
                               "props": {
                                 "dot": false,
+                                "fg": "$color.muted",
                                 "label": "Default"
                               }
                             },
@@ -3084,6 +3386,7 @@
                               "type": "badge",
                               "props": {
                                 "dot": false,
+                                "fg": "$color.primary-hover",
                                 "label": "Primary"
                               },
                               "class": ["badge-primary"]
@@ -3093,6 +3396,7 @@
                               "type": "badge",
                               "props": {
                                 "dot": false,
+                                "fg": "$color.success",
                                 "label": "Success"
                               },
                               "class": ["badge-success"]
@@ -3102,6 +3406,7 @@
                               "type": "badge",
                               "props": {
                                 "dot": false,
+                                "fg": "$color.warning",
                                 "label": "Warning"
                               },
                               "class": ["badge-warning"]
@@ -3111,6 +3416,7 @@
                               "type": "badge",
                               "props": {
                                 "dot": false,
+                                "fg": "$color.danger",
                                 "label": "Danger"
                               },
                               "class": ["badge-danger"]
@@ -3120,6 +3426,7 @@
                               "type": "badge",
                               "props": {
                                 "dot": false,
+                                "fg": "$color.info",
                                 "label": "Info"
                               },
                               "class": ["badge-info"]
@@ -3141,9 +3448,9 @@
                           "props": {
                             "container": {
                               "align": "center",
-                              "gap": "$space.3",
+                              "gap": "$space.10px",
                               "layout": "row",
-                              "padding": "$space.4"
+                              "padding": "$space.18px"
                             }
                           },
                           "class": ["demo-body", "btn-row"],
@@ -3153,6 +3460,7 @@
                               "type": "badge",
                               "props": {
                                 "dot": true,
+                                "fg": "$color.success",
                                 "label": "Online"
                               },
                               "class": ["badge-success"]
@@ -3162,6 +3470,7 @@
                               "type": "badge",
                               "props": {
                                 "dot": true,
+                                "fg": "$color.warning",
                                 "label": "Away"
                               },
                               "class": ["badge-warning"]
@@ -3171,6 +3480,7 @@
                               "type": "badge",
                               "props": {
                                 "dot": true,
+                                "fg": "$color.danger",
                                 "label": "Busy"
                               },
                               "class": ["badge-danger"]
@@ -3180,6 +3490,7 @@
                               "type": "badge",
                               "props": {
                                 "dot": true,
+                                "fg": "$color.primary-hover",
                                 "label": "Active"
                               },
                               "class": ["badge-primary"]
@@ -3211,7 +3522,7 @@
                           "props": {
                             "container": {
                               "layout": "column",
-                              "padding": "$space.4",
+                              "padding": "$space.18px",
                               "width": {
                                 "mode": "fixed",
                                 "value": 640
@@ -3248,14 +3559,30 @@
                                   }
                                 },
                                 {
-                                  "id": "name-help",
-                                  "type": "text",
+                                  "id": "name-help-box",
+                                  "type": "container",
                                   "props": {
-                                    "text": {
-                                      "content": "As it should appear on official documents."
+                                    "container": {
+                                      "margin": [
+                                        "$space.1",
+                                        "$space.0px",
+                                        "$space.0px",
+                                        "$space.0px"
+                                      ]
                                     }
                                   },
-                                  "class": ["help"]
+                                  "children": [
+                                    {
+                                      "id": "name-help",
+                                      "type": "text",
+                                      "props": {
+                                        "text": {
+                                          "content": "As it should appear on official documents."
+                                        }
+                                      },
+                                      "class": ["help"]
+                                    }
+                                  ]
                                 }
                               ]
                             },
@@ -3367,14 +3694,30 @@
                                       }
                                     },
                                     {
-                                      "id": "pass-err",
-                                      "type": "text",
+                                      "id": "pass-err-box",
+                                      "type": "container",
                                       "props": {
-                                        "text": {
-                                          "content": "Password must be at least 12 characters."
+                                        "container": {
+                                          "margin": [
+                                            "$space.1",
+                                            "$space.0px",
+                                            "$space.0px",
+                                            "$space.0px"
+                                          ]
                                         }
                                       },
-                                      "class": ["error-text"]
+                                      "children": [
+                                        {
+                                          "id": "pass-err",
+                                          "type": "text",
+                                          "props": {
+                                            "text": {
+                                              "content": "Password must be at least 12 characters."
+                                            }
+                                          },
+                                          "class": ["error-text"]
+                                        }
+                                      ]
                                     }
                                   ]
                                 },
@@ -3433,15 +3776,15 @@
                                   "events": {
                                     "on_select": "on_select_role"
                                   },
+                                  "a11y": {
+                                    "label": "Role",
+                                    "role": "combobox"
+                                  },
                                   "options": {
                                     "over": "@data.roles",
                                     "as": "r",
                                     "value": "@r.value",
                                     "label": "@r.label"
-                                  },
-                                  "a11y": {
-                                    "label": "Role",
-                                    "role": "combobox"
                                   }
                                 }
                               ]
@@ -3502,14 +3845,30 @@
                                   }
                                 },
                                 {
-                                  "id": "site-help",
-                                  "type": "text",
+                                  "id": "site-help-box",
+                                  "type": "container",
                                   "props": {
-                                    "text": {
-                                      "content": "Read-only field."
+                                    "container": {
+                                      "margin": [
+                                        "$space.1",
+                                        "$space.0px",
+                                        "$space.0px",
+                                        "$space.0px"
+                                      ]
                                     }
                                   },
-                                  "class": ["help"]
+                                  "children": [
+                                    {
+                                      "id": "site-help",
+                                      "type": "text",
+                                      "props": {
+                                        "text": {
+                                          "content": "Read-only field."
+                                        }
+                                      },
+                                      "class": ["help"]
+                                    }
+                                  ]
                                 }
                               ]
                             },
@@ -3570,14 +3929,30 @@
                                   }
                                 },
                                 {
-                                  "id": "vol-help",
-                                  "type": "text",
+                                  "id": "vol-help-box",
+                                  "type": "container",
                                   "props": {
-                                    "text": {
-                                      "content": "0 = silent, 100 = everything."
+                                    "container": {
+                                      "margin": [
+                                        "$space.1",
+                                        "$space.0px",
+                                        "$space.0px",
+                                        "$space.0px"
+                                      ]
                                     }
                                   },
-                                  "class": ["help"]
+                                  "children": [
+                                    {
+                                      "id": "vol-help",
+                                      "type": "text",
+                                      "props": {
+                                        "text": {
+                                          "content": "0 = silent, 100 = everything."
+                                        }
+                                      },
+                                      "class": ["help"]
+                                    }
+                                  ]
                                 }
                               ]
                             },
@@ -3631,6 +4006,7 @@
                                       "props": {
                                         "button": {
                                           "label": "Choose file",
+                                          "padding": ["$space.2", "$space.14px"],
                                           "variant": "secondary"
                                         }
                                       },
@@ -3650,7 +4026,10 @@
                                           "content": "No file chosen"
                                         }
                                       },
-                                      "class": ["help"]
+                                      "class": ["help"],
+                                      "style": {
+                                        "typography": "$type.12-75px-w400-lh1-55"
+                                      }
                                     }
                                   ]
                                 }
@@ -3663,8 +4042,8 @@
                                 "container": {
                                   "gap": "$space.1",
                                   "layout": "column",
-                                  "margin": "$space.3",
-                                  "padding": "$space.4"
+                                  "margin": ["$space.0px", "$space.0px", "$space.4"],
+                                  "padding": ["$space.14px", "$space.4", "$space.4"]
                                 }
                               },
                               "class": ["fieldset"],
@@ -3677,7 +4056,10 @@
                                       "content": "Contact preferences"
                                     }
                                   },
-                                  "class": ["field-label"]
+                                  "class": ["field-label"],
+                                  "style": {
+                                    "typography": "$type.13-2px-w650-lh1-55"
+                                  }
                                 },
                                 {
                                   "id": "pref-email",
@@ -3745,8 +4127,8 @@
                                 "container": {
                                   "gap": "$space.1",
                                   "layout": "column",
-                                  "margin": "$space.3",
-                                  "padding": "$space.4"
+                                  "margin": ["$space.0px", "$space.0px", "$space.4"],
+                                  "padding": ["$space.14px", "$space.4", "$space.4"]
                                 }
                               },
                               "class": ["fieldset"],
@@ -3763,7 +4145,10 @@
                                       "content": "Plan"
                                     }
                                   },
-                                  "class": ["field-label"]
+                                  "class": ["field-label"],
+                                  "style": {
+                                    "typography": "$type.13-2px-w650-lh1-55"
+                                  }
                                 },
                                 {
                                   "id": "plan-free",
@@ -3960,7 +4345,7 @@
                               "props": {
                                 "container": {
                                   "align": "center",
-                                  "gap": "$space.3",
+                                  "gap": "$space.10px",
                                   "layout": "row"
                                 }
                               },
@@ -4034,9 +4419,9 @@
                           "props": {
                             "container": {
                               "align": "end",
-                              "gap": "$space.4",
+                              "gap": "$space.3",
                               "layout": "row",
-                              "padding": "$space.4"
+                              "padding": "$space.18px"
                             }
                           },
                           "class": ["demo-body"],
@@ -4045,7 +4430,8 @@
                               "id": "f-q",
                               "type": "field",
                               "props": {
-                                "label": "Search"
+                                "label": "Search",
+                                "margin": "$space.0px"
                               },
                               "children": [
                                 {
@@ -4078,7 +4464,8 @@
                               "id": "f-cat",
                               "type": "field",
                               "props": {
-                                "label": "Category"
+                                "label": "Category",
+                                "margin": "$space.0px"
                               },
                               "children": [
                                 {
@@ -4099,6 +4486,10 @@
                                   "events": {
                                     "on_select": "on_select_role"
                                   },
+                                  "a11y": {
+                                    "label": "Category",
+                                    "role": "combobox"
+                                  },
                                   "options": {
                                     "items": [
                                       {
@@ -4114,10 +4505,6 @@
                                         "label": "Components"
                                       }
                                     ]
-                                  },
-                                  "a11y": {
-                                    "label": "Category",
-                                    "role": "combobox"
                                   }
                                 }
                               ]
@@ -4166,7 +4553,7 @@
                           "props": {
                             "container": {
                               "layout": "column",
-                              "padding": "$space.4"
+                              "padding": "$space.18px"
                             }
                           },
                           "class": ["demo-body"],
@@ -4178,7 +4565,12 @@
                                 "container": {
                                   "gap": "$space.1",
                                   "layout": "column",
-                                  "padding": "$space.2"
+                                  "padding": [
+                                    "$space.0px",
+                                    "$space.0px",
+                                    "$space.0px",
+                                    "$space.22px"
+                                  ]
                                 }
                               },
                               "children": [
@@ -4215,7 +4607,7 @@
                           "props": {
                             "container": {
                               "layout": "column",
-                              "padding": "$space.4"
+                              "padding": "$space.18px"
                             }
                           },
                           "class": ["demo-body"],
@@ -4227,7 +4619,12 @@
                                 "container": {
                                   "gap": "$space.1",
                                   "layout": "column",
-                                  "padding": "$space.2"
+                                  "padding": [
+                                    "$space.0px",
+                                    "$space.0px",
+                                    "$space.0px",
+                                    "$space.22px"
+                                  ]
                                 }
                               },
                               "children": [
@@ -4264,7 +4661,7 @@
                           "props": {
                             "container": {
                               "layout": "column",
-                              "padding": "$space.4"
+                              "padding": "$space.18px"
                             }
                           },
                           "class": ["demo-body"],
@@ -4276,7 +4673,12 @@
                                 "container": {
                                   "gap": "$space.1",
                                   "layout": "column",
-                                  "padding": "$space.2"
+                                  "padding": [
+                                    "$space.0px",
+                                    "$space.0px",
+                                    "$space.0px",
+                                    "$space.22px"
+                                  ]
                                 }
                               },
                               "children": [
@@ -4390,9 +4792,9 @@
                           "type": "container",
                           "props": {
                             "container": {
-                              "gap": "$space.4",
+                              "gap": "$space.14px",
                               "layout": "row",
-                              "padding": "$space.4"
+                              "padding": "$space.18px"
                             }
                           },
                           "class": ["demo-body"],
@@ -4436,7 +4838,7 @@
                           "props": {
                             "container": {
                               "layout": "column",
-                              "padding": "$space.4"
+                              "padding": "$space.18px"
                             }
                           },
                           "class": ["demo-body"],
@@ -4484,7 +4886,7 @@
                           "props": {
                             "container": {
                               "layout": "column",
-                              "padding": "$space.4"
+                              "padding": "$space.18px"
                             }
                           },
                           "class": ["demo-body"],
@@ -4505,10 +4907,10 @@
                                   "props": {
                                     "container": {
                                       "align": "center",
-                                      "gap": "$space.3",
+                                      "gap": "$space.10px",
                                       "justify": "between",
                                       "layout": "row",
-                                      "padding": "$space.2"
+                                      "padding": ["$space.9px", "$space.14px"]
                                     }
                                   },
                                   "bindings": {
@@ -4534,12 +4936,12 @@
                                       "type": "badge",
                                       "props": {
                                         "dot": false,
+                                        "fg": "@g.fg",
                                         "label": "@g.badge"
                                       },
                                       "bindings": {
                                         "style.background": "@g.bg",
-                                        "style.border-color": "@g.fg",
-                                        "style.color": "@g.fg"
+                                        "style.border-color": "@g.fg"
                                       }
                                     }
                                   ]
@@ -4563,7 +4965,7 @@
                           "props": {
                             "container": {
                               "layout": "column",
-                              "padding": "$space.4"
+                              "padding": "$space.18px"
                             }
                           },
                           "class": ["demo-body"],
@@ -4600,7 +5002,10 @@
                                           "content": "@p.k"
                                         }
                                       },
-                                      "class": ["field-label"]
+                                      "class": ["field-label"],
+                                      "style": {
+                                        "typography": "$type.15px-w650-lh1-55"
+                                      }
                                     },
                                     {
                                       "id": "v",
@@ -4643,7 +5048,7 @@
                           "props": {
                             "container": {
                               "layout": "column",
-                              "padding": "$space.4"
+                              "padding": "$space.18px"
                             }
                           },
                           "class": ["demo-body"],
@@ -4678,7 +5083,7 @@
                                     "container": {
                                       "gap": "$space.4",
                                       "layout": "row",
-                                      "padding": "$space.2"
+                                      "padding": ["$space.10px", "$space.14px"]
                                     }
                                   },
                                   "class": ["table-row"],
@@ -4721,12 +5126,12 @@
                                       "type": "badge",
                                       "props": {
                                         "dot": true,
+                                        "fg": "@m.fg",
                                         "label": "@m.status"
                                       },
                                       "bindings": {
                                         "style.background": "@m.bg",
-                                        "style.border-color": "@m.fg",
-                                        "style.color": "@m.fg"
+                                        "style.border-color": "@m.fg"
                                       }
                                     },
                                     {
@@ -4759,7 +5164,7 @@
                           "props": {
                             "container": {
                               "layout": "column",
-                              "padding": "$space.4"
+                              "padding": "$space.18px"
                             }
                           },
                           "class": ["demo-body"],
@@ -4794,7 +5199,7 @@
                                     "container": {
                                       "gap": "$space.4",
                                       "layout": "row",
-                                      "padding": "$space.2"
+                                      "padding": ["$space.10px", "$space.14px"]
                                     }
                                   },
                                   "class": ["table-row"],
@@ -4846,12 +5251,12 @@
                                       "type": "badge",
                                       "props": {
                                         "dot": false,
+                                        "fg": "@o.fg",
                                         "label": "@o.status"
                                       },
                                       "bindings": {
                                         "style.background": "@o.bg",
-                                        "style.border-color": "@o.fg",
-                                        "style.color": "@o.fg"
+                                        "style.border-color": "@o.fg"
                                       }
                                     }
                                   ]
@@ -4875,7 +5280,7 @@
                           "props": {
                             "container": {
                               "layout": "column",
-                              "padding": "$space.4"
+                              "padding": "$space.18px"
                             }
                           },
                           "class": ["demo-body"],
@@ -4913,7 +5318,7 @@
                                     "container": {
                                       "gap": "$space.4",
                                       "layout": "row",
-                                      "padding": "$space.2"
+                                      "padding": ["$space.10px", "$space.14px"]
                                     }
                                   },
                                   "class": ["table-row"],
@@ -4974,12 +5379,12 @@
                                       "type": "badge",
                                       "props": {
                                         "dot": false,
+                                        "fg": "@v.fg",
                                         "label": "@v.state"
                                       },
                                       "bindings": {
                                         "style.background": "@v.bg",
-                                        "style.border-color": "@v.fg",
-                                        "style.color": "@v.fg"
+                                        "style.border-color": "@v.fg"
                                       }
                                     }
                                   ]
@@ -5003,7 +5408,7 @@
                           "props": {
                             "container": {
                               "layout": "column",
-                              "padding": "$space.4"
+                              "padding": "$space.18px"
                             }
                           },
                           "class": ["demo-body"],
@@ -5053,7 +5458,7 @@
                                     "container": {
                                       "gap": "$space.4",
                                       "layout": "row",
-                                      "padding": "$space.2"
+                                      "padding": ["$space.10px", "$space.14px"]
                                     }
                                   },
                                   "class": ["table-row"],
@@ -5141,12 +5546,12 @@
                                       "type": "badge",
                                       "props": {
                                         "dot": false,
+                                        "fg": "@p.fg",
                                         "label": "@p.status"
                                       },
                                       "bindings": {
                                         "style.background": "@p.bg",
-                                        "style.border-color": "@p.fg",
-                                        "style.color": "@p.fg"
+                                        "style.border-color": "@p.fg"
                                       }
                                     },
                                     {
@@ -5165,6 +5570,7 @@
                                           "props": {
                                             "button": {
                                               "label": "Edit",
+                                              "padding": ["$space.1", "$space.10px"],
                                               "variant": "ghost"
                                             }
                                           },
@@ -5183,6 +5589,7 @@
                                           "props": {
                                             "button": {
                                               "label": "Remove",
+                                              "padding": ["$space.1", "$space.10px"],
                                               "variant": "ghost"
                                             }
                                           },
@@ -5235,7 +5642,7 @@
                                 }
                               ],
                               "layout": "grid",
-                              "padding": "$space.4",
+                              "padding": "$space.18px",
                               "row_gap": "$space.4"
                             }
                           },
@@ -5284,9 +5691,11 @@
                                       "type": "text",
                                       "props": {
                                         "text": {
-                                          "content": "Project Orion",
-                                          "size": "$text.lg"
+                                          "content": "Project Orion"
                                         }
+                                      },
+                                      "style": {
+                                        "typography": "$type.15-75px-w650-lh1-25"
                                       }
                                     },
                                     {
@@ -5306,10 +5715,10 @@
                                   "type": "container",
                                   "props": {
                                     "container": {
-                                      "gap": "$space.3",
+                                      "gap": "$space.10px",
                                       "justify": "end",
                                       "layout": "row",
-                                      "padding": "$space.3"
+                                      "padding": ["$space.3", "$space.4"]
                                     }
                                   },
                                   "class": ["card-footer"],
@@ -5320,6 +5729,7 @@
                                       "props": {
                                         "button": {
                                           "label": "Details",
+                                          "padding": ["$space.1", "$space.10px"],
                                           "variant": "secondary"
                                         }
                                       },
@@ -5338,6 +5748,7 @@
                                       "props": {
                                         "button": {
                                           "label": "Open",
+                                          "padding": ["$space.1", "$space.10px"],
                                           "variant": "primary"
                                         }
                                       },
@@ -5370,10 +5781,10 @@
                                   "props": {
                                     "container": {
                                       "align": "center",
-                                      "gap": "$space.3",
+                                      "gap": "$space.10px",
                                       "justify": "between",
                                       "layout": "row",
-                                      "padding": "$space.3"
+                                      "padding": ["$space.3", "$space.4"]
                                     }
                                   },
                                   "class": ["card-header"],
@@ -5385,6 +5796,9 @@
                                         "text": {
                                           "content": "Weekly report"
                                         }
+                                      },
+                                      "style": {
+                                        "typography": "$type.15px-w650-lh1-55"
                                       }
                                     },
                                     {
@@ -5392,6 +5806,7 @@
                                       "type": "badge",
                                       "props": {
                                         "dot": false,
+                                        "fg": "$color.info",
                                         "label": "New"
                                       },
                                       "class": ["badge-info"]
@@ -5515,6 +5930,10 @@
                                             "text": {
                                               "content": "MR"
                                             }
+                                          },
+                                          "style": {
+                                            "color": "$color.on-accent",
+                                            "typography": "$type.18px-w700-lh1-55"
                                           }
                                         }
                                       ]
@@ -5534,9 +5953,11 @@
                                           "type": "text",
                                           "props": {
                                             "text": {
-                                              "content": "Mariana Rocha",
-                                              "size": "$text.lg"
+                                              "content": "Mariana Rocha"
                                             }
+                                          },
+                                          "style": {
+                                            "typography": "$type.15-75px-w650-lh1-25"
                                           }
                                         },
                                         {
@@ -5554,6 +5975,7 @@
                                           "type": "badge",
                                           "props": {
                                             "dot": true,
+                                            "fg": "$color.success",
                                             "label": "Available"
                                           },
                                           "class": ["badge-success"]
@@ -5567,10 +5989,10 @@
                                   "type": "container",
                                   "props": {
                                     "container": {
-                                      "gap": "$space.3",
+                                      "gap": "$space.10px",
                                       "justify": "end",
                                       "layout": "row",
-                                      "padding": "$space.3"
+                                      "padding": ["$space.3", "$space.4"]
                                     }
                                   },
                                   "class": ["card-footer"],
@@ -5581,6 +6003,7 @@
                                       "props": {
                                         "button": {
                                           "label": "Message",
+                                          "padding": ["$space.1", "$space.10px"],
                                           "variant": "ghost"
                                         }
                                       },
@@ -5599,6 +6022,7 @@
                                       "props": {
                                         "button": {
                                           "label": "Profile",
+                                          "padding": ["$space.1", "$space.10px"],
                                           "variant": "primary"
                                         }
                                       },
@@ -5639,7 +6063,7 @@
                                 }
                               ],
                               "layout": "grid",
-                              "padding": "$space.4",
+                              "padding": "$space.18px",
                               "row_gap": "$space.4"
                             }
                           },
@@ -5650,7 +6074,6 @@
                               "type": "container",
                               "props": {
                                 "container": {
-                                  "gap": "$space.1",
                                   "layout": "column",
                                   "padding": "$space.4"
                                 }
@@ -5673,14 +6096,25 @@
                                   "class": ["stat-label"]
                                 },
                                 {
-                                  "id": "value",
-                                  "type": "text",
+                                  "id": "value-box",
+                                  "type": "container",
                                   "props": {
-                                    "text": {
-                                      "content": "@s.value"
+                                    "container": {
+                                      "margin": ["$space.2px", "$space.0px"]
                                     }
                                   },
-                                  "class": ["stat-value"]
+                                  "children": [
+                                    {
+                                      "id": "value",
+                                      "type": "text",
+                                      "props": {
+                                        "text": {
+                                          "content": "@s.value"
+                                        }
+                                      },
+                                      "class": ["stat-value"]
+                                    }
+                                  ]
                                 },
                                 {
                                   "id": "delta",
@@ -5689,6 +6123,9 @@
                                     "text": {
                                       "content": "@s.delta"
                                     }
+                                  },
+                                  "style": {
+                                    "typography": "$type.12-3px-w600-lh1-55"
                                   },
                                   "bindings": {
                                     "style.color": "@s.delta_color"
@@ -5723,7 +6160,7 @@
                           "props": {
                             "container": {
                               "layout": "column",
-                              "padding": "$space.4"
+                              "padding": "$space.18px"
                             }
                           },
                           "class": ["demo-body"],
@@ -5733,13 +6170,13 @@
                               "type": "alert",
                               "props": {
                                 "body": "@a.body",
+                                "fg": "@a.fg",
                                 "icon": "@a.icon",
                                 "title": "@a.title"
                               },
                               "bindings": {
                                 "style.background": "@a.bg",
-                                "style.border-color": "@a.fg",
-                                "style.color": "@a.fg"
+                                "style.border": "@a.border"
                               },
                               "repeat": {
                                 "over": "@data.alerts",
@@ -5931,9 +6368,9 @@
                           "props": {
                             "container": {
                               "align": "center",
-                              "gap": "$space.3",
+                              "gap": "$space.10px",
                               "layout": "row",
-                              "padding": "$space.4"
+                              "padding": "$space.18px"
                             }
                           },
                           "class": ["demo-body", "btn-row"],
@@ -5972,6 +6409,10 @@
                                     "text": {
                                       "content": "@a.initials"
                                     }
+                                  },
+                                  "style": {
+                                    "color": "$color.on-accent",
+                                    "typography": "$type.12-75px-w700-lh1-55"
                                   }
                                 }
                               ]
@@ -5993,7 +6434,7 @@
                           "props": {
                             "container": {
                               "layout": "column",
-                              "padding": "$space.4"
+                              "padding": "$space.18px"
                             }
                           },
                           "class": ["demo-body"],
@@ -6026,7 +6467,7 @@
                             "container": {
                               "gap": "$space.3",
                               "layout": "column",
-                              "padding": "$space.4"
+                              "padding": "$space.18px"
                             }
                           },
                           "class": ["demo-body"],
@@ -6059,7 +6500,7 @@
                                     "mode": "fill"
                                   },
                                   "justify": "center",
-                                  "padding": "$space.4",
+                                  "padding": "$space.20px",
                                   "width": {
                                     "mode": "fill"
                                   }
@@ -6095,7 +6536,7 @@
                                           "align": "center",
                                           "justify": "between",
                                           "layout": "row",
-                                          "padding": "$space.4"
+                                          "padding": ["$space.14px", "$space.18px"]
                                         }
                                       },
                                       "class": ["card-header"],
@@ -6107,6 +6548,9 @@
                                             "text": {
                                               "content": "Confirm deletion"
                                             }
+                                          },
+                                          "style": {
+                                            "typography": "$type.15px-w650-lh1-55"
                                           }
                                         },
                                         {
@@ -6134,7 +6578,7 @@
                                       "props": {
                                         "container": {
                                           "layout": "column",
-                                          "padding": "$space.4"
+                                          "padding": "$space.18px"
                                         }
                                       },
                                       "class": ["card-body"],
@@ -6155,10 +6599,10 @@
                                       "type": "container",
                                       "props": {
                                         "container": {
-                                          "gap": "$space.3",
+                                          "gap": "$space.10px",
                                           "justify": "end",
                                           "layout": "row",
-                                          "padding": "$space.3"
+                                          "padding": ["$space.3", "$space.18px"]
                                         }
                                       },
                                       "class": ["card-footer"],
@@ -6230,9 +6674,9 @@
                           "props": {
                             "container": {
                               "align": "center",
-                              "gap": "$space.2",
+                              "gap": "$space.6px",
                               "layout": "row",
-                              "padding": "$space.4"
+                              "padding": "$space.18px"
                             }
                           },
                           "class": ["demo-body"],
@@ -6272,9 +6716,9 @@
                           "props": {
                             "container": {
                               "align": "center",
-                              "gap": "$space.2",
+                              "gap": "$space.6px",
                               "layout": "row",
-                              "padding": "$space.4"
+                              "padding": "$space.18px"
                             }
                           },
                           "class": ["demo-body"],
@@ -6289,13 +6733,13 @@
                                 }
                               },
                               "bindings": {
+                                "disabled": "@p.disabled",
                                 "style.background": "@p.bg",
                                 "style.color": "@p.fg"
                               },
                               "events": {
                                 "on_press": "nav_go"
                               },
-                              "visible": "@p.enabled",
                               "repeat": {
                                 "over": "@data.pages",
                                 "as": "p",
@@ -6323,7 +6767,7 @@
                           "props": {
                             "container": {
                               "layout": "column",
-                              "padding": "$space.4"
+                              "padding": "$space.18px"
                             }
                           },
                           "class": ["demo-body"],
@@ -6353,6 +6797,7 @@
                                       "props": {
                                         "button": {
                                           "label": "What is this catalog?",
+                                          "padding": ["$space.3", "$space.4"],
                                           "variant": "ghost",
                                           "width": {
                                             "mode": "fill"
@@ -6368,15 +6813,26 @@
                                       }
                                     },
                                     {
-                                      "id": "a1",
-                                      "type": "text",
+                                      "id": "a1-box",
+                                      "type": "container",
                                       "props": {
-                                        "text": {
-                                          "content": "A single-page demo of layout patterns and UI components."
+                                        "container": {
+                                          "padding": ["$space.0px", "$space.4", "$space.14px"]
                                         }
                                       },
-                                      "class": ["accordion-body"],
-                                      "visible": "@ui.faq_1"
+                                      "visible": "@ui.faq_1",
+                                      "children": [
+                                        {
+                                          "id": "a1",
+                                          "type": "text",
+                                          "props": {
+                                            "text": {
+                                              "content": "A single-page demo of layout patterns and UI components."
+                                            }
+                                          },
+                                          "class": ["accordion-body"]
+                                        }
+                                      ]
                                     }
                                   ]
                                 },
@@ -6395,6 +6851,7 @@
                                       "props": {
                                         "button": {
                                           "label": "Can I use it in my project?",
+                                          "padding": ["$space.3", "$space.4"],
                                           "variant": "ghost",
                                           "width": {
                                             "mode": "fill"
@@ -6410,15 +6867,26 @@
                                       }
                                     },
                                     {
-                                      "id": "a2",
-                                      "type": "text",
+                                      "id": "a2-box",
+                                      "type": "container",
                                       "props": {
-                                        "text": {
-                                          "content": "Yes. Everything is dependency-free."
+                                        "container": {
+                                          "padding": ["$space.0px", "$space.4", "$space.14px"]
                                         }
                                       },
-                                      "class": ["accordion-body"],
-                                      "visible": "@ui.faq_2"
+                                      "visible": "@ui.faq_2",
+                                      "children": [
+                                        {
+                                          "id": "a2",
+                                          "type": "text",
+                                          "props": {
+                                            "text": {
+                                              "content": "Yes. Everything is dependency-free."
+                                            }
+                                          },
+                                          "class": ["accordion-body"]
+                                        }
+                                      ]
                                     }
                                   ]
                                 },
@@ -6437,6 +6905,7 @@
                                       "props": {
                                         "button": {
                                           "label": "Why no JavaScript?",
+                                          "padding": ["$space.3", "$space.4"],
                                           "variant": "ghost",
                                           "width": {
                                             "mode": "fill"
@@ -6452,15 +6921,26 @@
                                       }
                                     },
                                     {
-                                      "id": "a3",
-                                      "type": "text",
+                                      "id": "a3-box",
+                                      "type": "container",
                                       "props": {
-                                        "text": {
-                                          "content": "To demonstrate how far semantic markup plus tokens can go on its own."
+                                        "container": {
+                                          "padding": ["$space.0px", "$space.4", "$space.14px"]
                                         }
                                       },
-                                      "class": ["accordion-body"],
-                                      "visible": "@ui.faq_3"
+                                      "visible": "@ui.faq_3",
+                                      "children": [
+                                        {
+                                          "id": "a3",
+                                          "type": "text",
+                                          "props": {
+                                            "text": {
+                                              "content": "To demonstrate how far semantic markup plus tokens can go on its own."
+                                            }
+                                          },
+                                          "class": ["accordion-body"]
+                                        }
+                                      ]
                                     }
                                   ]
                                 }
@@ -6483,7 +6963,7 @@
                           "props": {
                             "container": {
                               "layout": "column",
-                              "padding": "$space.4"
+                              "padding": "$space.18px"
                             }
                           },
                           "class": ["demo-body"],
@@ -6514,6 +6994,7 @@
                                       "props": {
                                         "radio": {
                                           "group": "demo-tabs",
+                                          "padding": ["$space.9px", "$space.4"],
                                           "value": "specs"
                                         }
                                       },
@@ -6535,6 +7016,10 @@
                                             "text": {
                                               "content": "Specs"
                                             }
+                                          },
+                                          "style": {
+                                            "color": "$color.muted",
+                                            "typography": "$type.13-5px-w600-lh1-55"
                                           }
                                         }
                                       ]
@@ -6545,6 +7030,7 @@
                                       "props": {
                                         "radio": {
                                           "group": "demo-tabs",
+                                          "padding": ["$space.9px", "$space.4"],
                                           "value": "usage"
                                         }
                                       },
@@ -6566,6 +7052,10 @@
                                             "text": {
                                               "content": "Usage"
                                             }
+                                          },
+                                          "style": {
+                                            "color": "$color.muted",
+                                            "typography": "$type.13-5px-w600-lh1-55"
                                           }
                                         }
                                       ]
@@ -6576,6 +7066,7 @@
                                       "props": {
                                         "radio": {
                                           "group": "demo-tabs",
+                                          "padding": ["$space.9px", "$space.4"],
                                           "value": "faq"
                                         }
                                       },
@@ -6597,6 +7088,10 @@
                                             "text": {
                                               "content": "FAQ"
                                             }
+                                          },
+                                          "style": {
+                                            "color": "$color.muted",
+                                            "typography": "$type.13-5px-w600-lh1-55"
                                           }
                                         }
                                       ]
@@ -6609,7 +7104,7 @@
                                   "props": {
                                     "container": {
                                       "layout": "column",
-                                      "padding": "$space.2"
+                                      "padding": ["$space.4", "$space.1"]
                                     }
                                   },
                                   "class": ["tab-panel"],
@@ -6633,7 +7128,7 @@
                                   "props": {
                                     "container": {
                                       "layout": "column",
-                                      "padding": "$space.2"
+                                      "padding": ["$space.4", "$space.1"]
                                     }
                                   },
                                   "class": ["tab-panel"],
@@ -6657,7 +7152,7 @@
                                   "props": {
                                     "container": {
                                       "layout": "column",
-                                      "padding": "$space.2"
+                                      "padding": ["$space.4", "$space.1"]
                                     }
                                   },
                                   "class": ["tab-panel"],
@@ -6694,7 +7189,7 @@
                   "gap": "$space.3",
                   "justify": "between",
                   "layout": "row",
-                  "padding": "$space.4",
+                  "padding": ["$space.18px", "$space.32px"],
                   "width": {
                     "mode": "fill"
                   }
@@ -6710,7 +7205,10 @@
                       "content": "Component Catalog — fictional data, pure HTML/CSS."
                     }
                   },
-                  "class": ["small"]
+                  "class": ["small"],
+                  "style": {
+                    "color": "$color.muted"
+                  }
                 },
                 {
                   "id": "back-top",
