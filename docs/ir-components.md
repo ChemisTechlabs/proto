@@ -53,8 +53,12 @@ node whose `type` is the component name — the subtree is never repeated.
 - A component id equal to a primitive name is a load error — it would silently
   shadow the primitive (like naming an HTML component `div`).
 - **Instance = component root**: the instance's `id` replaces `id: "self"`; its
-  `class`, `style`, `states`, `bindings` merge onto the component root.
-  `@props.x` / `@events.x` inside the body are the holes the instance fills.
+  `class`, `style`, `states`, `bindings` merge onto the component root, and its
+  inline `children` append after the component root's own children (the instance
+  composes content into the component — e.g. a `field` instance appends its
+  input). `@props.x` / `@events.x` inside the body are the holes the instance
+  fills; a prop value may itself be an `@...` ref, resolved in the instance's
+  scope (enclosing repeat aliases, frame state, inline data).
 - **Instance placement geometry**: the layout/sizing/spacing props of a
   component instance apply to the component root, exactly like the merged
   `style` — placing a component in a layout is the instance's business, not the

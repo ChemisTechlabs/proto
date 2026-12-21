@@ -41,9 +41,12 @@
 //! - `$...` token refs pass through unchanged: token resolution belongs to
 //!   [`super::presentation`].
 //!
-//! Frame states, breakpoints and component instance expansion are Wave 11;
-//! select option rendering and interactive primitives are Wave 12. This
-//! module does not claim them.
+//! Component instance expansion (Wave 11) lives in
+//! [`super::eval_components`]: it resolves the instance props in the
+//! instance's scope and enters an expansion scope (props + chain) through
+//! [`EvalScope::enter_expansion`]. Frame states and breakpoints remain
+//! Wave 11 work; select option rendering and interactive primitives are
+//! Wave 12. This module does not claim them.
 
 use super::board_canvas;
 use super::diagnostics::{
@@ -103,17 +106,21 @@ impl BindingContext {
 ///
 /// Holds the enclosing repeat/select-option alias bindings (innermost
 /// last) and, inside a component instance expansion (Wave 11), the
-/// instance's props map that fills `@props.x` holes. Frame-level
-/// evaluation leaves `props` empty, so a `@props.x` ref there reports
-/// [`DiagnosticKind::MissingHoleContext`] instead of guessing.
+/// instance's resolved props map that fills `@props.x` holes plus the
+/// expansion chain (the component names whose expansion this scope is
+/// inside, outermost first) that cycle detection checks. Frame-level
+/// evaluation leaves `props` empty and the chain empty, so a `@props.x`
+/// ref there reports [`DiagnosticKind::MissingHoleContext`] instead of
+/// guessing.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct EvalScope {
     aliases: Vec<(String, IrValue)>,
     props: Option<BTreeMap<String, IrValue>>,
+    expansions: Vec<String>,
 }
 
 impl EvalScope {
-    /// Empty scope: no aliases, no component props.
+    /// Empty scope: no aliases, no component props, no expansion chain.
     pub fn new() -> Self {
         Self::default()
     }
@@ -124,7 +131,25 @@ impl EvalScope {
         Self {
             aliases: Vec::new(),
             props: Some(props),
+            expansions: Vec::new(),
         }
+    }
+
+    /// The scope of one component instance expansion (Wave 11): this
+    /// scope plus the instance's resolved props (replacing any enclosing
+    /// instance's props — a body's `@props.x` holes belong to its own
+    /// component) and the expansion chain link used for cycle detection.
+    /// Enclosing repeat aliases stay bound: component bodies resolve
+    /// state/data/alias refs at the using frame (docs/ir-data-events.md §1).
+    pub(crate) fn enter_expansion(
+        &self,
+        component: &str,
+        props: BTreeMap<String, IrValue>,
+    ) -> Self {
+        let mut scope = self.clone();
+        scope.props = Some(props);
+        scope.expansions.push(component.to_string());
+        scope
     }
 
     /// Bind one repeat alias to its item record (innermost scope).
@@ -140,6 +165,13 @@ impl EvalScope {
     /// Whether the scope carries component instance props.
     pub fn has_props(&self) -> bool {
         self.props.is_some()
+    }
+
+    /// The component expansion chain this scope is inside (outermost
+    /// first); empty at frame level. Cycle detection refuses an instance
+    /// whose component name is already on the chain.
+    pub fn expansion_chain(&self) -> &[String] {
+        &self.expansions
     }
 
     /// Look up an alias binding, innermost first.
@@ -367,7 +399,7 @@ impl<'a> EvalContext<'a> {
                             Some(reference.to_string()),
                             DiagnosticKind::MissingHoleContext,
                             format!(
-                                "`{reference}` is a component hole outside an instance expansion (Wave 11)"
+                                "`{reference}` is a component hole outside an instance expansion"
                             ),
                         ));
                         None
@@ -977,7 +1009,8 @@ mod tests {
         let ctx = constructed_ctx(&workspace, &themes, &frame);
         let mut diags = RenderDiagnostics::new();
 
-        // Frame-level scope: no instance expansion yet (Wave 11).
+        // Frame-level scope: no instance expansion is active, so the hole
+        // is diagnosed instead of guessed.
         assert!(
             ctx.eval_reference(&EvalScope::new(), "@props.label", "root", &mut diags)
                 .is_none()

@@ -136,10 +136,18 @@
 //! `style.scrollbar` presentation) and `text` leaves with real content and
 //! resolved paint. All IR geometry scales with the canvas zoom; app chrome
 //! does not. Unsupported node types (interactive primitives, image,
-//! overlay, component instances — Waves 11-13) render identified
-//! placeholders with diagnostics. Unresolved placements keep the wave-3
-//! rectangle/label/indicator behavior. Frame states/breakpoints/component
-//! expansion remain Wave 11, select options/interactive primitives Wave 12.
+//! overlay — Waves 12-13) render identified placeholders with diagnostics.
+//! Unresolved placements keep the wave-3 rectangle/label/indicator behavior.
+//!
+//! Wave 11 adds component instance expansion ([`eval_components`]): a node
+//! whose `type` names a registered component plans as the component's
+//! subtree — the instance id replaces the root's `self`, class/style/
+//! states/bindings merge onto the root, `@props.x` holes fill from the
+//! instance props (resolved in the instance's scope), instance children
+//! append, and nested instances expand recursively with cycle detection.
+//! Unknown component names keep the identified placeholder. Frame
+//! states/breakpoints remain Wave 11 work; select options/interactive
+//! primitives are Wave 12.
 //!
 //! Canvas-engine migration (phases 1-3, final): the pure, unit-tested
 //! planner, plan types, element-id helpers and the view-owned inner scroll
@@ -203,6 +211,7 @@ use std::path::{Path, PathBuf};
 mod board_canvas;
 pub mod diagnostics;
 pub mod eval;
+pub mod eval_components;
 pub mod eval_nodes;
 pub mod frame_plan;
 mod live_bridge;

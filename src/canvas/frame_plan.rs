@@ -46,9 +46,14 @@
 //! Unsupported or unresolved input never panics and never silently turns
 //! supported structural content into a rect-only label:
 //!
-//! - unsupported node types (interactive primitives, `image`, `overlay`,
-//!   component instances — Waves 11-13) render an identified placeholder
-//!   and record [`DiagnosticKind::UnsupportedNodeType`];
+//! - unsupported node types (interactive primitives, `image`, `overlay` —
+//!   Waves 12-13) render an identified placeholder and record
+//!   [`DiagnosticKind::UnsupportedNodeType`];
+//! - component instances (Wave 11) expand into their component subtree
+//!   ([`super::eval_components`]); an UNKNOWN component name keeps the
+//!   identified placeholder with [`DiagnosticKind::UnsupportedNodeType`],
+//!   and a component cycle renders an identified placeholder with
+//!   [`DiagnosticKind::ComponentCycle`] (never a hang);
 //! - `visible: "fn:..."` renders an identified placeholder (Wave 8);
 //! - a failed repeat expansion renders an identified placeholder (the
 //!   diagnostics recorded by `expand_repeat` explain why);
@@ -66,8 +71,8 @@
 //!   stop color — GPUI's gradient constructor has exactly two stops and
 //!   declared positions are never clamped.
 //!
-//! Wave A2 (single-owner scroll routing), Wave 11 (frame
-//! states/breakpoints/component expansion), Wave 12 (interactive
+//! Wave A2 (single-owner scroll routing) landed; Wave 11 frame
+//! states/breakpoints, Wave 12 (interactive
 //! primitives/select options) and Wave 13 (images/overlay/assets) are out
 //! of scope; the fallbacks above identify exactly that.
 
@@ -554,6 +559,26 @@ fn plan_node_once(
     diags: &mut RenderDiagnostics,
 ) -> NodePlan {
     let element_id = namespaced_element_id(id_prefix, path);
+    let node_type = match NodeType::try_from(node.kind.as_str()) {
+        Ok(node_type) => node_type,
+        Err(()) => {
+            // Wave 11: a kind outside the primitive vocabulary is a
+            // component instance — it plans as the component's subtree,
+            // not as a per-node presentation of its own (the instance's
+            // class/style/states/bindings merge onto the component root).
+            return plan_component_instance(
+                ctx,
+                node,
+                scope,
+                path,
+                &element_id,
+                parent,
+                scale,
+                id_prefix,
+                diags,
+            );
+        }
+    };
     let presentation = ctx.present_node(node, scope, path, diags);
     match presentation.visibility() {
         Visibility::Hidden => return NodePlan::Hidden,
@@ -577,23 +602,6 @@ fn plan_node_once(
         // fall through to the GPUI/system Label default.
         paint.color = Some(ctx.default_text_color());
     }
-
-    let Ok(node_type) = NodeType::try_from(node.kind.as_str()) else {
-        // A component instance: expansion is Wave 11.
-        diags.push(RenderDiagnostic::new(
-            path,
-            Some(node.kind.clone()),
-            DiagnosticKind::UnsupportedNodeType,
-            format!(
-                "`{}` is a component instance; instance expansion is Wave 11",
-                node.kind
-            ),
-        ));
-        return NodePlan::Placeholder {
-            element_id: element_id.clone(),
-            label: format!("component: {} (Wave 11)", node.kind),
-        };
-    };
 
     match node_type {
         NodeType::Page | NodeType::Container => plan_box(
@@ -629,7 +637,7 @@ fn plan_node_once(
                 Some(node.kind.clone()),
                 DiagnosticKind::UnsupportedNodeType,
                 format!(
-                    "`{}` has no Wave 9 renderer (interactive primitives, image and overlay are \
+                    "`{}` has no renderer yet (interactive primitives, image and overlay are \
                      Waves 12-13)",
                     node.kind
                 ),
@@ -640,6 +648,79 @@ fn plan_node_once(
             }
         }
     }
+}
+
+/// Plan one component instance node (Wave 11): the component's subtree
+/// root, with the instance merged onto it ([`super::eval_components`]).
+///
+/// The instance node's own `visible` is honored here, in the INSTANCE's
+/// scope (it may reference enclosing repeat aliases); the component
+/// root's own visibility is evaluated later, inside the expansion scope,
+/// when the merged root plans through [`plan_node_once`]. The instance's
+/// `repeat` was already expanded by the caller ([`plan_node_multi`]).
+/// The expanded root plans at the instance's own path — the instance id
+/// replaces the root's `self`, so element ids and diagnostics keep the
+/// instance's stable identity.
+#[allow(clippy::too_many_arguments)]
+fn plan_component_instance(
+    ctx: &EvalContext,
+    node: &Node,
+    scope: &EvalScope,
+    path: &str,
+    element_id: &str,
+    parent: &ParentCtx,
+    scale: f32,
+    id_prefix: &str,
+    diags: &mut RenderDiagnostics,
+) -> NodePlan {
+    match ctx.eval_visibility(node, scope, path, diags) {
+        Visibility::Hidden => return NodePlan::Hidden,
+        Visibility::FnPlaceholder { function } => {
+            return NodePlan::Placeholder {
+                element_id: element_id.to_string(),
+                label: format!("fn visibility: {function}"),
+            };
+        }
+        Visibility::Visible => {}
+    }
+
+    let Some(component) = ctx.find_component(&node.kind) else {
+        // Unknown component name (a load-time validation error; the
+        // renderer stays total): the identified placeholder is kept.
+        diags.push(RenderDiagnostic::new(
+            path,
+            Some(node.kind.clone()),
+            DiagnosticKind::UnsupportedNodeType,
+            format!(
+                "`{}` is not a primitive and not a registered component",
+                node.kind
+            ),
+        ));
+        return NodePlan::Placeholder {
+            element_id: element_id.to_string(),
+            label: format!("unknown component: {}", node.kind),
+        };
+    };
+
+    let Some(expansion) = ctx.expand_instance(node, component, scope, path, diags) else {
+        // Refused expansion — a component cycle; the diagnostic is
+        // already recorded. Identified placeholder, never a hang.
+        return NodePlan::Placeholder {
+            element_id: element_id.to_string(),
+            label: format!("component cycle: {}", node.kind),
+        };
+    };
+
+    plan_node_once(
+        ctx,
+        &expansion.root,
+        &expansion.scope,
+        path,
+        parent,
+        scale,
+        id_prefix,
+        diags,
+    )
 }
 
 /// Convert the resolved style cascade into a scaled [`PaintPlan`],
@@ -1567,26 +1648,573 @@ mod tests {
         assert_eq!(diags.items()[0].kind(), DiagnosticKind::UnsupportedNodeType);
     }
 
-    #[test]
-    fn component_instances_plan_wave11_placeholders() {
-        let (workspace, themes) = example_project("hello_tabs_proto");
+    // -- Wave 11: component instance expansion -----------------------------
+
+    /// The `card` component of the planner tests: a container root `self`
+    /// (class `card`) with one text child holding a `@props.title` hole.
+    const CARD_COMPONENT: &str = r#"{
+        "props_schema": { "title": "string" },
+        "root": { "id": "self", "type": "container",
+            "props": { "container": { "layout": "column" } },
+            "class": ["card"],
+            "children": [
+                { "id": "title", "type": "text",
+                  "props": { "text": { "content": "@props.title" } } }
+            ] }
+    }"#;
+
+    /// A constructed frame carrying the given frame-local components and
+    /// classes, with `children` as the root page's children. A `card` class
+    /// declaration (empty style) is always present — the CARD_COMPONENT root
+    /// references it — and the caller's classes override it.
+    fn component_frame(
+        components: &[(&str, &str)],
+        classes: &[(&str, &str)],
+        children: &[Node],
+    ) -> crate::Frame {
         let mut frame = constructed_frame();
+        for (name, json) in components {
+            frame.components.insert(
+                name.to_string(),
+                serde_json::from_str::<crate::Component>(json).unwrap(),
+            );
+        }
+        frame.classes.insert(
+            "card".to_string(),
+            serde_json::from_str::<crate::ClassDef>(r#"{"style": {}}"#).unwrap(),
+        );
+        for (name, json) in classes {
+            frame.classes.insert(
+                name.to_string(),
+                serde_json::from_str::<crate::ClassDef>(json).unwrap(),
+            );
+        }
         let mut root = frame.root.clone();
-        root.children = vec![parse_node(
-            r#"{ "id": "custom", "type": "my_button", "props": { "label": "Hi" } }"#,
-        )];
+        root.children = children.to_vec();
         frame.root = root;
-        let ctx = EvalContext::new(&workspace, &themes, "constructed.frame.json", &frame, None);
+        frame
+    }
+
+    /// Find the render node at an exact node path anywhere in a plan.
+    fn find_render<'a>(plan: &'a NodePlan, path: &str) -> Option<&'a NodeRender> {
+        match plan {
+            NodePlan::Node(render) => {
+                if render.node_path == path {
+                    return Some(render);
+                }
+                render
+                    .children
+                    .iter()
+                    .find_map(|child| find_render(child, path))
+            }
+            _ => None,
+        }
+    }
+
+    /// The text content of a render node's first child (a text leaf).
+    fn first_child_content(render: &NodeRender) -> String {
+        let NodePlan::Node(child) = &render.children[0] else {
+            panic!("expected a node child, got {:?}", render.children[0]);
+        };
+        child.text.as_ref().expect("text render").content.clone()
+    }
+
+    #[test]
+    fn component_instance_plans_the_component_subtree() {
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let frame = component_frame(
+            &[("card", CARD_COMPONENT)],
+            &[("card", r##"{"style": {"background": "#111111"}}"##)],
+            &[parse_node(
+                r#"{ "id": "my-card", "type": "card", "props": { "title": "Hello" } }"#,
+            )],
+        );
+        let ctx = constructed_ctx(&workspace, &themes, &frame);
         let mut diags = RenderDiagnostics::new();
         let plan = plan_frame(&ctx, 1.0, "p", &mut diags);
         let NodePlan::Node(root) = &plan else {
             panic!();
         };
-        let NodePlan::Placeholder { label, .. } = &root.children[0] else {
+        let NodePlan::Node(card) = &root.children[0] else {
+            panic!(
+                "expected the expanded component root, got {:?}",
+                root.children[0]
+            );
+        };
+        // The instance id replaces `self`: the root plans at the instance
+        // path, keeping the instance's stable element identity.
+        assert_eq!(card.node_path, "root/my-card");
+        assert_eq!(card.kind, RenderKind::Container);
+        assert_eq!(card.element_id, namespaced_element_id("p", "root/my-card"));
+        // The component root's class resolves through the frame classes.
+        assert_eq!(
+            card.paint.background,
+            Some(Background::Color(rgb(0x111111)))
+        );
+        // The component's own child plans under the instance path, with the
+        // `@props.title` hole filled from the instance props.
+        assert_eq!(card.children.len(), 1);
+        let NodePlan::Node(title) = &card.children[0] else {
             panic!();
         };
-        assert_eq!(label, "component: my_button (Wave 11)");
-        assert_eq!(diags.items()[0].kind(), DiagnosticKind::UnsupportedNodeType);
+        assert_eq!(title.node_path, "root/my-card/title");
+        assert_eq!(title.text.as_ref().unwrap().content, "Hello");
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+    }
+
+    #[test]
+    fn instance_prop_refs_resolve_in_the_instance_scope() {
+        // State-ref and data-ref prop values resolve in the instance's
+        // scope, before the expansion scope is entered.
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let frame = component_frame(
+            &[("card", CARD_COMPONENT)],
+            &[],
+            &[
+                parse_node(
+                    r#"{ "id": "by-state", "type": "card", "props": { "title": "@form.email" } }"#,
+                ),
+                parse_node(
+                    r#"{ "id": "by-data", "type": "card", "props": { "title": "@data.settings.theme" } }"#,
+                ),
+            ],
+        );
+        let ctx = constructed_ctx(&workspace, &themes, &frame);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "p", &mut diags);
+        let NodePlan::Node(root) = &plan else {
+            panic!();
+        };
+        let NodePlan::Node(by_state) = &root.children[0] else {
+            panic!();
+        };
+        let NodePlan::Node(by_data) = &root.children[1] else {
+            panic!();
+        };
+        assert_eq!(first_child_content(by_state), "ada@example.com");
+        assert_eq!(first_child_content(by_data), "dark");
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+    }
+
+    #[test]
+    fn instance_class_and_style_merge_onto_the_component_root() {
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let frame = component_frame(
+            &[("card", CARD_COMPONENT)],
+            &[
+                (
+                    "card",
+                    r##"{"style": {"background": "#111111", "radius": "2px"}}"##,
+                ),
+                ("card-alt", r##"{"style": {"background": "#222222"}}"##),
+            ],
+            &[parse_node(
+                r##"{ "id": "my-card", "type": "card",
+                     "props": { "title": "Hi" },
+                     "class": ["card-alt"],
+                     "style": { "radius": "8px" } }"##,
+            )],
+        );
+        let ctx = constructed_ctx(&workspace, &themes, &frame);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "p", &mut diags);
+        let NodePlan::Node(root) = &plan else {
+            panic!();
+        };
+        let NodePlan::Node(card) = &root.children[0] else {
+            panic!();
+        };
+        // Classes cascade in listed order: the instance's class (appended
+        // after the component root's own) wins per key.
+        assert_eq!(
+            card.paint.background,
+            Some(Background::Color(rgb(0x222222)))
+        );
+        // The instance's local style merges per key onto the root and beats
+        // every class layer.
+        assert_eq!(card.paint.radius, Some(8.0));
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+    }
+
+    #[test]
+    fn instance_children_append_after_the_component_children() {
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let frame = component_frame(
+            &[("card", CARD_COMPONENT)],
+            &[],
+            &[parse_node(
+                r#"{ "id": "my-card", "type": "card",
+                     "props": { "title": "Hi" },
+                     "children": [
+                         { "id": "extra", "type": "container" }
+                     ] }"#,
+            )],
+        );
+        let ctx = constructed_ctx(&workspace, &themes, &frame);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "p", &mut diags);
+        let NodePlan::Node(root) = &plan else {
+            panic!();
+        };
+        let NodePlan::Node(card) = &root.children[0] else {
+            panic!();
+        };
+        let paths: Vec<&str> = card
+            .children
+            .iter()
+            .map(|child| match child {
+                NodePlan::Node(render) => render.node_path.as_str(),
+                other => panic!("expected node plans, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(paths, ["root/my-card/title", "root/my-card/extra"]);
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+    }
+
+    #[test]
+    fn repeat_over_an_instance_expands_one_subtree_per_item() {
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let frame = component_frame(
+            &[("card", CARD_COMPONENT)],
+            &[],
+            &[parse_node(
+                r#"{ "id": "user-card", "type": "card",
+                     "repeat": { "over": "@data.users", "as": "u", "key": "id" },
+                     "props": { "title": "@u.name" } }"#,
+            )],
+        );
+        let ctx = constructed_ctx(&workspace, &themes, &frame);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "p", &mut diags);
+        let NodePlan::Node(root) = &plan else {
+            panic!();
+        };
+        // One expanded subtree per repeat item, keyed by the domain key;
+        // the prop ref resolves against the item's alias scope.
+        assert_eq!(root.children.len(), 2);
+        let first = find_render(&plan, "root/user-card[int:1]").expect("first item");
+        let second = find_render(&plan, "root/user-card[int:2]").expect("second item");
+        assert_eq!(first_child_content(first), "Ada");
+        assert_eq!(first_child_content(second), "Grace");
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+    }
+
+    #[test]
+    fn nested_component_instances_expand_recursively() {
+        // `outer`'s body instantiates `card`, passing its own hole through.
+        let outer = r#"{
+            "props_schema": { "title": "string" },
+            "root": { "id": "self", "type": "container",
+                "children": [
+                    { "id": "inner-slot", "type": "card",
+                      "props": { "title": "@props.title" } }
+                ] }
+        }"#;
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let frame = component_frame(
+            &[("card", CARD_COMPONENT), ("outer", outer)],
+            &[],
+            &[parse_node(
+                r#"{ "id": "my-outer", "type": "outer", "props": { "title": "Nested" } }"#,
+            )],
+        );
+        let ctx = constructed_ctx(&workspace, &themes, &frame);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "p", &mut diags);
+        // The inner instance expands inside the outer expansion, at its own
+        // path under the outer instance; the pass-through hole resolves
+        // against the outer instance's props.
+        let inner = find_render(&plan, "root/my-outer/inner-slot").expect("inner expansion");
+        let NodePlan::Node(title) = &inner.children[0] else {
+            panic!();
+        };
+        assert_eq!(title.node_path, "root/my-outer/inner-slot/title");
+        assert_eq!(title.text.as_ref().unwrap().content, "Nested");
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+    }
+
+    #[test]
+    fn unknown_component_keeps_the_identified_placeholder() {
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let frame = component_frame(
+            &[],
+            &[],
+            &[parse_node(
+                r#"{ "id": "custom", "type": "my_button", "props": { "label": "Hi" } }"#,
+            )],
+        );
+        let ctx = constructed_ctx(&workspace, &themes, &frame);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "p", &mut diags);
+        let NodePlan::Node(root) = &plan else {
+            panic!();
+        };
+        let NodePlan::Placeholder { label, element_id } = &root.children[0] else {
+            panic!("expected a placeholder, got {:?}", root.children[0]);
+        };
+        assert_eq!(label, "unknown component: my_button");
+        assert_eq!(element_id, &namespaced_element_id("p", "root/custom"));
+        let findings = diags.of_kind(DiagnosticKind::UnsupportedNodeType);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].node_path(), "root/custom");
+        assert!(
+            findings[0].message().contains("not a registered component"),
+            "{}",
+            findings[0].message()
+        );
+    }
+
+    #[test]
+    fn component_cycles_plan_identified_placeholders() {
+        // A body-nested self cycle (constructed, unvalidated input: the
+        // load-time validator rejects root-chain cycles only).
+        let loopy = r#"{
+            "props_schema": {},
+            "root": { "id": "self", "type": "container",
+                "children": [ { "id": "again", "type": "loopy" } ] }
+        }"#;
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let frame = component_frame(
+            &[("loopy", loopy)],
+            &[],
+            &[parse_node(r#"{ "id": "start", "type": "loopy" }"#)],
+        );
+        let ctx = constructed_ctx(&workspace, &themes, &frame);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "p", &mut diags);
+        // The outer instance expands once; the nested instance is refused
+        // with an identified placeholder — never a hang.
+        let outer = find_render(&plan, "root/start").expect("outer expansion");
+        assert_eq!(outer.children.len(), 1);
+        let NodePlan::Placeholder { label, .. } = &outer.children[0] else {
+            panic!(
+                "expected the cycle placeholder, got {:?}",
+                outer.children[0]
+            );
+        };
+        assert_eq!(label, "component cycle: loopy");
+        let findings = diags.of_kind(DiagnosticKind::ComponentCycle);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].node_path(), "root/start/again");
+    }
+
+    #[test]
+    fn mutual_component_cycles_are_refused() {
+        // `a`'s body instantiates `b`; `b`'s body instantiates `a`.
+        let a = r#"{
+            "props_schema": {},
+            "root": { "id": "self", "type": "container",
+                "children": [ { "id": "to-b", "type": "b" } ] }
+        }"#;
+        let b = r#"{
+            "props_schema": {},
+            "root": { "id": "self", "type": "container",
+                "children": [ { "id": "to-a", "type": "a" } ] }
+        }"#;
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let frame = component_frame(
+            &[("a", a), ("b", b)],
+            &[],
+            &[parse_node(r#"{ "id": "start", "type": "a" }"#)],
+        );
+        let ctx = constructed_ctx(&workspace, &themes, &frame);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "p", &mut diags);
+        // a expands, b expands inside it, and the nested a is refused.
+        let inner_a = find_render(&plan, "root/start/to-b/to-a");
+        assert!(inner_a.is_none(), "the cyclic instance must not expand");
+        let findings = diags.of_kind(DiagnosticKind::ComponentCycle);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].node_path(), "root/start/to-b/to-a");
+        assert!(
+            findings[0].message().contains("a -> b -> a"),
+            "{}",
+            findings[0].message()
+        );
+    }
+
+    #[test]
+    fn instance_visibility_is_honored_in_the_instance_scope() {
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let mut frame = component_frame(
+            &[("card", CARD_COMPONENT)],
+            &[],
+            &[
+                parse_node(
+                    r#"{ "id": "shown", "type": "card", "props": { "title": "A" },
+                         "visible": "@ui.open" }"#,
+                ),
+                parse_node(
+                    r#"{ "id": "hidden", "type": "card", "props": { "title": "B" },
+                         "visible": "@ui.closed" }"#,
+                ),
+                parse_node(
+                    r#"{ "id": "dyn", "type": "card", "props": { "title": "C" },
+                         "visible": "fn:has_error" }"#,
+                ),
+            ],
+        );
+        frame.state.insert(
+            "ui.closed".to_string(),
+            crate::StateVar {
+                kind: "bool".into(),
+                default: IrValue::Bool(false),
+            },
+        );
+        let ctx = constructed_ctx(&workspace, &themes, &frame);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "p", &mut diags);
+        let NodePlan::Node(root) = &plan else {
+            panic!();
+        };
+        // The strict-false instance is filtered out at plan time; the fn
+        // visibility instance keeps its identified placeholder.
+        assert_eq!(root.children.len(), 2);
+        assert!(find_render(&plan, "root/shown").is_some());
+        assert!(find_render(&plan, "root/hidden").is_none());
+        let NodePlan::Placeholder { label, .. } = &root.children[1] else {
+            panic!();
+        };
+        assert_eq!(label, "fn visibility: has_error");
+        assert_eq!(
+            diags.of_kind(DiagnosticKind::FnVisibilityPlaceholder).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn catalog_fixture_instances_expand_into_real_subtrees() {
+        // Proof over the real fixture: frame-local components expand
+        // everywhere they are instantiated, holes resolve, and nothing
+        // cycles.
+        let (workspace, themes) = example_project("component_catalog_proto");
+        let frame = frame_of(&workspace, "catalog.frame.json");
+        let ctx = EvalContext::new(&workspace, &themes, "catalog.frame.json", frame, None);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "catalog", &mut diags);
+
+        assert!(
+            diags.of_kind(DiagnosticKind::MissingHoleContext).is_empty(),
+            "every @props.x hole must resolve inside its expansion: {:?}",
+            diags.items()
+        );
+        assert!(
+            diags.of_kind(DiagnosticKind::ComponentCycle).is_empty(),
+            "no expansion may cycle: {:?}",
+            diags.items()
+        );
+
+        // badge instance: the root expands at the instance path; the dot
+        // child (`visible: "@props.dot"` = false) is hidden and filtered.
+        let badge = find_render(&plan, "root/main/topbar/topbar-badge").expect("badge expansion");
+        assert_eq!(badge.kind, RenderKind::Container);
+        assert_eq!(badge.children.len(), 1);
+        let NodePlan::Node(label) = &badge.children[0] else {
+            panic!();
+        };
+        assert_eq!(label.node_path, "root/main/topbar/topbar-badge/label");
+        assert_eq!(
+            label.text.as_ref().unwrap().content,
+            "No JavaScript · No animations · Follows system dark mode"
+        );
+
+        // table instance: the head repeat resolves `@props.columns` (five
+        // literal columns); the instance's appended row repeat expands over
+        // `@data.members` (five rows).
+        let table_path = "root/main/content/sec-tables/d-members/d-members-body/t";
+        let table = find_render(&plan, table_path).expect("table expansion");
+        assert_eq!(table.children.len(), 6, "head + five repeated rows");
+        let head = find_render(&plan, &format!("{table_path}/head")).expect("table head");
+        assert_eq!(head.children.len(), 5);
+        let col_contents: Vec<&str> = head
+            .children
+            .iter()
+            .map(|child| {
+                let NodePlan::Node(col) = child else {
+                    panic!("expected a column text, got {child:?}");
+                };
+                col.text.as_ref().unwrap().content.as_str()
+            })
+            .collect();
+        assert_eq!(
+            col_contents,
+            ["Name", "Role", "Email", "Status", "Projects"]
+        );
+
+        // The first row's nested badge instance (prop `label: "@m.status"`)
+        // expands with the repeat alias resolved in the instance scope.
+        let row_badge = find_render(
+            &plan,
+            &format!("{table_path}/d-members-row[str:ana.ribeiro@fictional.io]/c4"),
+        )
+        .expect("row badge expansion");
+        assert_eq!(row_badge.children.len(), 2, "dot visible + label");
+        let NodePlan::Node(row_label) = &row_badge.children[1] else {
+            panic!();
+        };
+        assert_eq!(row_label.text.as_ref().unwrap().content, "Active");
+
+        // alert instance with its own repeat: one expansion per data item,
+        // props resolved from the `@a.*` refs in the item scope. The repeat
+        // items are the direct children of the appended body container.
+        let alerts_body = find_render(&plan, "root/main/content/sec-alerts/d-alerts/d-alerts-body")
+            .expect("alerts body");
+        assert_eq!(alerts_body.children.len(), 4);
+        for child in &alerts_body.children {
+            let NodePlan::Node(alert) = child else {
+                panic!("expected an alert expansion, got {child:?}");
+            };
+            assert!(
+                alert
+                    .node_path
+                    .starts_with("root/main/content/sec-alerts/d-alerts/d-alerts-body/alert["),
+                "unexpected alert path {}",
+                alert.node_path
+            );
+        }
+        let first_alert = find_render(
+            &plan,
+            "root/main/content/sec-alerts/d-alerts/d-alerts-body/alert[str:Heads up]",
+        )
+        .expect("first alert expansion");
+        let NodePlan::Node(icon) = &first_alert.children[0] else {
+            panic!();
+        };
+        assert_eq!(icon.text.as_ref().unwrap().content, "i");
+        let alert_body = find_render(
+            &plan,
+            "root/main/content/sec-alerts/d-alerts/d-alerts-body/alert[str:Heads up]/body",
+        )
+        .expect("alert body");
+        let NodePlan::Node(alert_title) = &alert_body.children[0] else {
+            panic!();
+        };
+        assert_eq!(alert_title.text.as_ref().unwrap().content, "Heads up");
+
+        // field instance: the component's label child first, then the
+        // instance's appended children (the text_input keeps its Wave 12
+        // placeholder).
+        let field = find_render(
+            &plan,
+            "root/main/content/sec-forms/d-form/d-form-body/f-name",
+        )
+        .expect("field expansion");
+        assert_eq!(field.children.len(), 3);
+        let NodePlan::Node(field_label) = &field.children[0] else {
+            panic!();
+        };
+        assert_eq!(field_label.text.as_ref().unwrap().content, "Full name *");
+        let NodePlan::Placeholder { label, .. } = &field.children[1] else {
+            panic!("expected the text_input placeholder");
+        };
+        assert_eq!(label, "unsupported: text_input");
+        let NodePlan::Node(help) = &field.children[2] else {
+            panic!();
+        };
+        assert_eq!(
+            help.text.as_ref().unwrap().content,
+            "As it should appear on official documents."
+        );
     }
 
     #[test]

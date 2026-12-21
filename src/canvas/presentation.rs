@@ -51,9 +51,10 @@
 //! is an identified unsupported diagnostic.
 //!
 //! Runtime hover/pressed/focus layers and two-way interaction are out of
-//! scope. Frame states/breakpoints/component instance expansion are
-//! Wave 11; select option rendering and interactive primitives are
-//! Wave 12.
+//! scope. Component instance expansion (Wave 11) lives in
+//! [`super::eval_components`] and feeds this cascade the merged root node;
+//! frame states/breakpoints remain Wave 11 work; select option rendering
+//! and interactive primitives are Wave 12.
 
 use super::board_canvas::parse_hex_color;
 use super::diagnostics::{DiagnosticKind, RenderDiagnostic, RenderDiagnostics};

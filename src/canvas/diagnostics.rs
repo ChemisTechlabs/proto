@@ -30,8 +30,12 @@ pub enum DiagnosticKind {
     UnsupportedOptionRef,
     /// `@events.x` component hole (events are not executed).
     UnsupportedEventsHole,
-    /// `@props.x` hole outside a component instance expansion (Wave 11).
+    /// `@props.x` hole outside a component instance expansion.
     MissingHoleContext,
+    /// A component instance whose expansion would recurse into itself
+    /// (the component is already on the expansion chain): identified
+    /// placeholder, never a hang (Wave 11).
+    ComponentCycle,
     /// A node class name not declared in the frame's `classes`.
     UnknownClass,
     /// A `$group.name` token ref the theme set cannot resolve.
@@ -68,8 +72,8 @@ pub enum DiagnosticKind {
     TypeMismatch,
     /// A style value of the wrong shape for its key (bad enum literal).
     InvalidEnumValue,
-    /// A node type with no Wave 9 renderer (interactive primitives, image,
-    /// overlay, and component instances — Waves 11-13).
+    /// A node type with no renderer (interactive primitives, image,
+    /// overlay — Waves 12-13 — or an unknown component name).
     UnsupportedNodeType,
     /// A stack child `position.anchor` naming anything other than the
     /// stack node itself: identified and the default center anchor applies
@@ -111,6 +115,7 @@ impl DiagnosticKind {
             DiagnosticKind::UnsupportedOptionRef => "unsupported-option-ref",
             DiagnosticKind::UnsupportedEventsHole => "unsupported-events-hole",
             DiagnosticKind::MissingHoleContext => "missing-hole-context",
+            DiagnosticKind::ComponentCycle => "component-cycle",
             DiagnosticKind::UnknownClass => "unknown-class",
             DiagnosticKind::UnknownToken => "unknown-token",
             DiagnosticKind::InvalidTokenValue => "invalid-token-value",
@@ -312,6 +317,7 @@ mod tests {
             DiagnosticKind::UnsupportedOptionRef,
             DiagnosticKind::UnsupportedEventsHole,
             DiagnosticKind::MissingHoleContext,
+            DiagnosticKind::ComponentCycle,
             DiagnosticKind::UnknownClass,
             DiagnosticKind::UnknownToken,
             DiagnosticKind::InvalidTokenValue,

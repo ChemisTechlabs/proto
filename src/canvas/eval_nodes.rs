@@ -25,8 +25,9 @@
 //!   prop defaults. Read-only: no runtime interaction and no two-way
 //!   writes.
 //!
-//! Frame states, breakpoints and component instance expansion are Wave 11;
-//! select option rendering and interactive primitives are Wave 12.
+//! Frame states and breakpoints remain Wave 11 work; component instance
+//! expansion (Wave 11) lives in [`super::eval_components`]; select option
+//! rendering and interactive primitives are Wave 12.
 
 use super::diagnostics::{DiagnosticKind, RenderDiagnostic, RenderDiagnostics};
 use super::eval::{EvalContext, EvalScope, RepeatItem};
