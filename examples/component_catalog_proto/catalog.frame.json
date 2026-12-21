@@ -51,52 +51,30 @@
             "tone": "danger"
           }
         ],
-        "avatars": [
-          {
-            "initials": "AB",
-            "tone": "$color.success"
-          },
-          {
-            "initials": "CD",
-            "tone": "$color.primary"
-          },
-          {
-            "initials": "EF",
-            "tone": "$color.warning"
-          },
-          {
-            "initials": "GH",
-            "tone": "$color.danger"
-          },
-          {
-            "initials": "IJ",
-            "tone": "$color.accent"
-          },
-          {
-            "initials": "KL",
-            "tone": "$color.primary"
-          }
-        ],
         "crumbs": [
           {
             "current": false,
             "fg": "$color.primary",
-            "label": "Home"
+            "label": "Home",
+            "sep": false
           },
           {
             "current": false,
             "fg": "$color.primary",
-            "label": "Catalog"
+            "label": "Catalog",
+            "sep": true
           },
           {
             "current": false,
             "fg": "$color.primary",
-            "label": "Components"
+            "label": "Components",
+            "sep": true
           },
           {
             "current": true,
             "fg": "$color.muted",
-            "label": "Tables"
+            "label": "Tables",
+            "sep": true
           }
         ],
         "dl": [
@@ -115,6 +93,24 @@
           {
             "k": "Status",
             "v": "In development"
+          }
+        ],
+        "dl_horizontal": [
+          {
+            "k": "Version",
+            "v": "0.4.2"
+          },
+          {
+            "k": "Released",
+            "v": "2025-02-10"
+          },
+          {
+            "k": "Maintainer",
+            "v": "ChemisTechlabs"
+          },
+          {
+            "k": "License",
+            "v": "MIT"
           }
         ],
         "invoices": [
@@ -163,6 +159,9 @@
           {
             "active": true,
             "badge": "Current",
+            "badge_bg": "$color.primary-soft",
+            "badge_border": "$border.primary",
+            "badge_fg": "$color.primary-hover",
             "bg": "$color.primary-soft",
             "fg": "$color.primary-hover",
             "label": "Overview"
@@ -170,6 +169,9 @@
           {
             "active": false,
             "badge": "12",
+            "badge_bg": "$color.surface-alt",
+            "badge_border": "$border.strong",
+            "badge_fg": "$color.muted",
             "bg": "$color.surface",
             "fg": "$color.text",
             "label": "Team members"
@@ -177,6 +179,9 @@
           {
             "active": false,
             "badge": "7",
+            "badge_bg": "$color.warning-soft",
+            "badge_border": "$border.warning",
+            "badge_fg": "$color.warning",
             "bg": "$color.surface",
             "fg": "$color.text",
             "label": "Open orders"
@@ -184,6 +189,9 @@
           {
             "active": false,
             "badge": "1.2k",
+            "badge_bg": "$color.surface-alt",
+            "badge_border": "$border.strong",
+            "badge_fg": "$color.muted",
             "bg": "$color.surface",
             "fg": "$color.text",
             "label": "Archive"
@@ -441,59 +449,73 @@
         "pages": [
           {
             "bg": "$color.surface",
+            "border": "$border.strong",
             "current": false,
             "disabled": true,
             "enabled": true,
             "fg": "$color.text",
-            "label": "← Prev"
+            "label": "← Prev",
+            "type": "$type.13-2px-w400-lh1-55"
           },
           {
             "bg": "$color.primary",
+            "border": "$border.primary",
             "current": true,
             "disabled": false,
             "enabled": true,
             "fg": "$color.on-accent",
-            "label": "1"
+            "label": "1",
+            "type": "$type.13-2px-w650-lh1-55"
           },
           {
             "bg": "$color.surface",
+            "border": "$border.strong",
             "current": false,
             "disabled": false,
             "enabled": true,
             "fg": "$color.text",
-            "label": "2"
+            "label": "2",
+            "type": "$type.13-2px-w400-lh1-55"
           },
           {
             "bg": "$color.surface",
+            "border": "$border.strong",
             "current": false,
             "disabled": false,
             "enabled": true,
             "fg": "$color.text",
-            "label": "3"
+            "label": "3",
+            "type": "$type.13-2px-w400-lh1-55"
           },
           {
             "bg": "$color.surface",
+            "border": "$border.strong",
             "current": false,
             "disabled": false,
             "enabled": true,
             "fg": "$color.text",
-            "label": "…"
+            "label": "…",
+            "type": "$type.13-2px-w400-lh1-55"
           },
           {
             "bg": "$color.surface",
+            "border": "$border.strong",
             "current": false,
             "disabled": false,
             "enabled": true,
             "fg": "$color.text",
-            "label": "12"
+            "label": "12",
+            "type": "$type.13-2px-w400-lh1-55"
           },
           {
             "bg": "$color.surface",
+            "border": "$border.strong",
             "current": false,
             "disabled": false,
             "enabled": true,
             "fg": "$color.text",
-            "label": "Next →"
+            "label": "Next →",
+            "type": "$type.13-2px-w400-lh1-55"
           }
         ],
         "products": [
@@ -1227,6 +1249,9 @@
                   "content": "@props.label"
                 }
               },
+              "style": {
+                "typography": "$type.11-25px-w650-lh1-55"
+              },
               "bindings": {
                 "style.color": "@props.fg"
               }
@@ -1529,6 +1554,9 @@
                     "mode": "fill"
                   }
                 }
+              },
+              "style": {
+                "border": "$border.sidebar"
               },
               "children": [
                 {
@@ -2959,6 +2987,9 @@
                                     "text": {
                                       "content": "Design is not just what it looks like and feels like. Design is how it works."
                                     }
+                                  },
+                                  "style": {
+                                    "color": "$color.muted"
                                   }
                                 },
                                 {
@@ -2969,7 +3000,10 @@
                                       "content": "— Steve Jobs"
                                     }
                                   },
-                                  "class": ["small"]
+                                  "class": ["small"],
+                                  "style": {
+                                    "color": "$color.muted"
+                                  }
                                 }
                               ]
                             }
@@ -4010,6 +4044,9 @@
                                           "variant": "secondary"
                                         }
                                       },
+                                      "style": {
+                                        "typography": "$type.13-2px-w600-lh1-55"
+                                      },
                                       "events": {
                                         "on_press": "on_pick_file"
                                       },
@@ -4049,17 +4086,28 @@
                               "class": ["fieldset"],
                               "children": [
                                 {
-                                  "id": "fs-prefs-label",
-                                  "type": "text",
+                                  "id": "fs-prefs-label-box",
+                                  "type": "container",
                                   "props": {
-                                    "text": {
-                                      "content": "Contact preferences"
+                                    "container": {
+                                      "padding": ["$space.0px", "$space.6px"]
                                     }
                                   },
-                                  "class": ["field-label"],
-                                  "style": {
-                                    "typography": "$type.13-2px-w650-lh1-55"
-                                  }
+                                  "children": [
+                                    {
+                                      "id": "fs-prefs-label",
+                                      "type": "text",
+                                      "props": {
+                                        "text": {
+                                          "content": "Contact preferences"
+                                        }
+                                      },
+                                      "class": ["field-label"],
+                                      "style": {
+                                        "typography": "$type.13-2px-w650-lh1-55"
+                                      }
+                                    }
+                                  ]
                                 },
                                 {
                                   "id": "pref-email",
@@ -4138,17 +4186,28 @@
                               },
                               "children": [
                                 {
-                                  "id": "fs-plan-label",
-                                  "type": "text",
+                                  "id": "fs-plan-label-box",
+                                  "type": "container",
                                   "props": {
-                                    "text": {
-                                      "content": "Plan"
+                                    "container": {
+                                      "padding": ["$space.0px", "$space.6px"]
                                     }
                                   },
-                                  "class": ["field-label"],
-                                  "style": {
-                                    "typography": "$type.13-2px-w650-lh1-55"
-                                  }
+                                  "children": [
+                                    {
+                                      "id": "fs-plan-label",
+                                      "type": "text",
+                                      "props": {
+                                        "text": {
+                                          "content": "Plan"
+                                        }
+                                      },
+                                      "class": ["field-label"],
+                                      "style": {
+                                        "typography": "$type.13-2px-w650-lh1-55"
+                                      }
+                                    }
+                                  ]
                                 },
                                 {
                                   "id": "plan-free",
@@ -4929,6 +4988,9 @@
                                         "text": {
                                           "content": "@g.label"
                                         }
+                                      },
+                                      "bindings": {
+                                        "style.color": "@g.fg"
                                       }
                                     },
                                     {
@@ -4936,12 +4998,12 @@
                                       "type": "badge",
                                       "props": {
                                         "dot": false,
-                                        "fg": "@g.fg",
+                                        "fg": "@g.badge_fg",
                                         "label": "@g.badge"
                                       },
                                       "bindings": {
-                                        "style.background": "@g.bg",
-                                        "style.border-color": "@g.fg"
+                                        "style.background": "@g.badge_bg",
+                                        "style.border": "@g.badge_border"
                                       }
                                     }
                                   ]
@@ -5009,6 +5071,87 @@
                                     },
                                     {
                                       "id": "v",
+                                      "type": "text",
+                                      "props": {
+                                        "text": {
+                                          "content": "@p.v"
+                                        }
+                                      },
+                                      "class": ["muted"]
+                                    }
+                                  ]
+                                }
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    {
+                      "id": "d-dl-h",
+                      "type": "demo",
+                      "props": {
+                        "label": "Description list (horizontal)"
+                      },
+                      "children": [
+                        {
+                          "id": "d-dl-h-body",
+                          "type": "container",
+                          "props": {
+                            "container": {
+                              "layout": "column",
+                              "padding": "$space.18px"
+                            }
+                          },
+                          "class": ["demo-body"],
+                          "children": [
+                            {
+                              "id": "dl-h",
+                              "type": "container",
+                              "props": {
+                                "container": {
+                                  "gap": "$space.6px",
+                                  "layout": "column"
+                                }
+                              },
+                              "children": [
+                                {
+                                  "id": "dl-h-row",
+                                  "type": "container",
+                                  "props": {
+                                    "container": {
+                                      "columns": [
+                                        {
+                                          "track": "fixed",
+                                          "value": 180
+                                        },
+                                        {
+                                          "track": "fill"
+                                        }
+                                      ],
+                                      "layout": "grid"
+                                    }
+                                  },
+                                  "repeat": {
+                                    "over": "@data.dl_horizontal",
+                                    "as": "p",
+                                    "key": "k"
+                                  },
+                                  "children": [
+                                    {
+                                      "id": "dl-h-k",
+                                      "type": "text",
+                                      "props": {
+                                        "text": {
+                                          "content": "@p.k"
+                                        }
+                                      },
+                                      "style": {
+                                        "typography": "$type.15px-w650-lh1-55"
+                                      }
+                                    },
+                                    {
+                                      "id": "dl-h-v",
                                       "type": "text",
                                       "props": {
                                         "text": {
@@ -5100,6 +5243,9 @@
                                         "text": {
                                           "content": "@m.name"
                                         }
+                                      },
+                                      "style": {
+                                        "typography": "$type.13-5px-w400-lh1-55"
                                       }
                                     },
                                     {
@@ -5109,6 +5255,9 @@
                                         "text": {
                                           "content": "@m.role"
                                         }
+                                      },
+                                      "style": {
+                                        "typography": "$type.13-5px-w400-lh1-55"
                                       }
                                     },
                                     {
@@ -5141,6 +5290,9 @@
                                         "text": {
                                           "content": "@m.projects"
                                         }
+                                      },
+                                      "style": {
+                                        "typography": "$type.13-5px-w400-lh1-55"
                                       }
                                     }
                                   ]
@@ -5226,6 +5378,9 @@
                                         "text": {
                                           "content": "@o.customer"
                                         }
+                                      },
+                                      "style": {
+                                        "typography": "$type.13-5px-w400-lh1-55"
                                       }
                                     },
                                     {
@@ -5235,6 +5390,9 @@
                                         "text": {
                                           "content": "@o.date"
                                         }
+                                      },
+                                      "style": {
+                                        "typography": "$type.13-5px-w400-lh1-55"
                                       }
                                     },
                                     {
@@ -5244,6 +5402,9 @@
                                         "text": {
                                           "content": "@o.total"
                                         }
+                                      },
+                                      "style": {
+                                        "typography": "$type.13-5px-w400-lh1-55"
                                       }
                                     },
                                     {
@@ -5345,6 +5506,9 @@
                                         "text": {
                                           "content": "@v.client"
                                         }
+                                      },
+                                      "style": {
+                                        "typography": "$type.13-5px-w400-lh1-55"
                                       }
                                     },
                                     {
@@ -5354,6 +5518,9 @@
                                         "text": {
                                           "content": "@v.issued"
                                         }
+                                      },
+                                      "style": {
+                                        "typography": "$type.13-5px-w400-lh1-55"
                                       }
                                     },
                                     {
@@ -5363,6 +5530,9 @@
                                         "text": {
                                           "content": "@v.due"
                                         }
+                                      },
+                                      "style": {
+                                        "typography": "$type.13-5px-w400-lh1-55"
                                       }
                                     },
                                     {
@@ -5372,6 +5542,9 @@
                                         "text": {
                                           "content": "@v.amount"
                                         }
+                                      },
+                                      "style": {
+                                        "typography": "$type.13-5px-w400-lh1-55"
                                       }
                                     },
                                     {
@@ -5485,6 +5658,9 @@
                                         "text": {
                                           "content": "@p.product"
                                         }
+                                      },
+                                      "style": {
+                                        "typography": "$type.13-5px-w400-lh1-55"
                                       }
                                     },
                                     {
@@ -5494,6 +5670,9 @@
                                         "text": {
                                           "content": "@p.category"
                                         }
+                                      },
+                                      "style": {
+                                        "typography": "$type.13-5px-w400-lh1-55"
                                       }
                                     },
                                     {
@@ -5503,6 +5682,9 @@
                                         "text": {
                                           "content": "@p.price"
                                         }
+                                      },
+                                      "style": {
+                                        "typography": "$type.13-5px-w400-lh1-55"
                                       }
                                     },
                                     {
@@ -5512,6 +5694,9 @@
                                         "text": {
                                           "content": "@p.stock"
                                         }
+                                      },
+                                      "style": {
+                                        "typography": "$type.13-5px-w400-lh1-55"
                                       }
                                     },
                                     {
@@ -5521,6 +5706,9 @@
                                         "text": {
                                           "content": "@p.rating"
                                         }
+                                      },
+                                      "style": {
+                                        "typography": "$type.13-5px-w400-lh1-55"
                                       }
                                     },
                                     {
@@ -5530,6 +5718,9 @@
                                         "text": {
                                           "content": "@p.warehouse"
                                         }
+                                      },
+                                      "style": {
+                                        "typography": "$type.13-5px-w400-lh1-55"
                                       }
                                     },
                                     {
@@ -5539,6 +5730,9 @@
                                         "text": {
                                           "content": "@p.supplier"
                                         }
+                                      },
+                                      "style": {
+                                        "typography": "$type.13-5px-w400-lh1-55"
                                       }
                                     },
                                     {
@@ -5922,6 +6116,9 @@
                                         }
                                       },
                                       "class": ["avatar"],
+                                      "style": {
+                                        "background": "$color.accent"
+                                      },
                                       "children": [
                                         {
                                           "id": "initials",
@@ -6376,7 +6573,44 @@
                           "class": ["demo-body", "btn-row"],
                           "children": [
                             {
-                              "id": "av",
+                              "id": "av-ab",
+                              "type": "container",
+                              "props": {
+                                "container": {
+                                  "align": "center",
+                                  "height": {
+                                    "mode": "fixed",
+                                    "value": 64
+                                  },
+                                  "justify": "center",
+                                  "width": {
+                                    "mode": "fixed",
+                                    "value": 64
+                                  }
+                                }
+                              },
+                              "class": ["avatar"],
+                              "style": {
+                                "background": "$color.success"
+                              },
+                              "children": [
+                                {
+                                  "id": "av-ab-initials",
+                                  "type": "text",
+                                  "props": {
+                                    "text": {
+                                      "content": "AB"
+                                    }
+                                  },
+                                  "style": {
+                                    "color": "$color.on-accent",
+                                    "typography": "$type.18px-w700-lh1-55"
+                                  }
+                                }
+                              ]
+                            },
+                            {
+                              "id": "av-cd",
                               "type": "container",
                               "props": {
                                 "container": {
@@ -6393,21 +6627,159 @@
                                 }
                               },
                               "class": ["avatar"],
-                              "bindings": {
-                                "style.background": "@a.tone"
-                              },
-                              "repeat": {
-                                "over": "@data.avatars",
-                                "as": "a",
-                                "key": "initials"
-                              },
                               "children": [
                                 {
-                                  "id": "av-initials",
+                                  "id": "av-cd-initials",
                                   "type": "text",
                                   "props": {
                                     "text": {
-                                      "content": "@a.initials"
+                                      "content": "CD"
+                                    }
+                                  },
+                                  "style": {
+                                    "color": "$color.on-accent",
+                                    "typography": "$type.12-75px-w700-lh1-55"
+                                  }
+                                }
+                              ]
+                            },
+                            {
+                              "id": "av-ef",
+                              "type": "container",
+                              "props": {
+                                "container": {
+                                  "align": "center",
+                                  "height": {
+                                    "mode": "fixed",
+                                    "value": 28
+                                  },
+                                  "justify": "center",
+                                  "width": {
+                                    "mode": "fixed",
+                                    "value": 28
+                                  }
+                                }
+                              },
+                              "class": ["avatar"],
+                              "style": {
+                                "background": "$color.warning"
+                              },
+                              "children": [
+                                {
+                                  "id": "av-ef-initials",
+                                  "type": "text",
+                                  "props": {
+                                    "text": {
+                                      "content": "EF"
+                                    }
+                                  },
+                                  "style": {
+                                    "color": "$color.on-accent",
+                                    "typography": "$type.10-5px-w700-lh1-55"
+                                  }
+                                }
+                              ]
+                            },
+                            {
+                              "id": "av-gh",
+                              "type": "container",
+                              "props": {
+                                "container": {
+                                  "align": "center",
+                                  "height": {
+                                    "mode": "fixed",
+                                    "value": 40
+                                  },
+                                  "justify": "center",
+                                  "width": {
+                                    "mode": "fixed",
+                                    "value": 40
+                                  }
+                                }
+                              },
+                              "class": ["avatar"],
+                              "style": {
+                                "background": "$color.danger",
+                                "radius": "$radius.sm"
+                              },
+                              "children": [
+                                {
+                                  "id": "av-gh-initials",
+                                  "type": "text",
+                                  "props": {
+                                    "text": {
+                                      "content": "GH"
+                                    }
+                                  },
+                                  "style": {
+                                    "color": "$color.on-accent",
+                                    "typography": "$type.12-75px-w700-lh1-55"
+                                  }
+                                }
+                              ]
+                            },
+                            {
+                              "id": "av-ij",
+                              "type": "container",
+                              "props": {
+                                "container": {
+                                  "align": "center",
+                                  "height": {
+                                    "mode": "fixed",
+                                    "value": 40
+                                  },
+                                  "justify": "center",
+                                  "width": {
+                                    "mode": "fixed",
+                                    "value": 40
+                                  }
+                                }
+                              },
+                              "class": ["avatar"],
+                              "style": {
+                                "background": "$color.accent"
+                              },
+                              "children": [
+                                {
+                                  "id": "av-ij-initials",
+                                  "type": "text",
+                                  "props": {
+                                    "text": {
+                                      "content": "IJ"
+                                    }
+                                  },
+                                  "style": {
+                                    "color": "$color.on-accent",
+                                    "typography": "$type.12-75px-w700-lh1-55"
+                                  }
+                                }
+                              ]
+                            },
+                            {
+                              "id": "av-kl",
+                              "type": "container",
+                              "props": {
+                                "container": {
+                                  "align": "center",
+                                  "height": {
+                                    "mode": "fixed",
+                                    "value": 40
+                                  },
+                                  "justify": "center",
+                                  "width": {
+                                    "mode": "fixed",
+                                    "value": 40
+                                  }
+                                }
+                              },
+                              "class": ["avatar"],
+                              "children": [
+                                {
+                                  "id": "av-kl-initials",
+                                  "type": "text",
+                                  "props": {
+                                    "text": {
+                                      "content": "KL"
                                     }
                                   },
                                   "style": {
@@ -6683,21 +7055,48 @@
                           "children": [
                             {
                               "id": "crumb",
-                              "type": "text",
+                              "type": "container",
                               "props": {
-                                "text": {
-                                  "content": "@c.label"
+                                "container": {
+                                  "align": "center",
+                                  "gap": "$space.6px",
+                                  "layout": "row"
                                 }
-                              },
-                              "class": ["crumbs"],
-                              "bindings": {
-                                "style.color": "@c.fg"
                               },
                               "repeat": {
                                 "over": "@data.crumbs",
                                 "as": "c",
                                 "key": "label"
-                              }
+                              },
+                              "children": [
+                                {
+                                  "id": "crumb-sep",
+                                  "type": "text",
+                                  "props": {
+                                    "text": {
+                                      "content": "/"
+                                    }
+                                  },
+                                  "class": ["crumbs"],
+                                  "style": {
+                                    "color": "$color.muted"
+                                  },
+                                  "visible": "@c.sep"
+                                },
+                                {
+                                  "id": "crumb-label",
+                                  "type": "text",
+                                  "props": {
+                                    "text": {
+                                      "content": "@c.label"
+                                    }
+                                  },
+                                  "class": ["crumbs"],
+                                  "bindings": {
+                                    "style.color": "@c.fg"
+                                  }
+                                }
+                              ]
                             }
                           ]
                         }
@@ -6729,13 +7128,20 @@
                               "props": {
                                 "button": {
                                   "label": "@p.label",
+                                  "min_width": 34,
+                                  "padding": ["$space.6px", "$space.10px"],
                                   "variant": "ghost"
                                 }
+                              },
+                              "style": {
+                                "radius": "$radius.sm"
                               },
                               "bindings": {
                                 "disabled": "@p.disabled",
                                 "style.background": "@p.bg",
-                                "style.color": "@p.fg"
+                                "style.border": "@p.border",
+                                "style.color": "@p.fg",
+                                "style.typography": "@p.type"
                               },
                               "events": {
                                 "on_press": "nav_go"
@@ -6804,6 +7210,10 @@
                                           }
                                         }
                                       },
+                                      "style": {
+                                        "color": "$color.text",
+                                        "typography": "$type.15px-w600-lh1-55"
+                                      },
                                       "events": {
                                         "on_press": "on_faq_1_toggle"
                                       },
@@ -6858,6 +7268,10 @@
                                           }
                                         }
                                       },
+                                      "style": {
+                                        "color": "$color.text",
+                                        "typography": "$type.15px-w600-lh1-55"
+                                      },
                                       "events": {
                                         "on_press": "on_faq_2_toggle"
                                       },
@@ -6911,6 +7325,10 @@
                                             "mode": "fill"
                                           }
                                         }
+                                      },
+                                      "style": {
+                                        "color": "$color.text",
+                                        "typography": "$type.15px-w600-lh1-55"
                                       },
                                       "events": {
                                         "on_press": "on_faq_3_toggle"

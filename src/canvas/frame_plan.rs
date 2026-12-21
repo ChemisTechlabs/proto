@@ -4631,28 +4631,109 @@ mod tests {
         .expect("second list-group row");
         assert_eq!(row.paint.background, Some(Background::Color(rgb(0xffffff))));
 
-        // Avatar: the `avatar` class sets background `$color.primary`, but
-        // the per-record binding `@a.tone` wins — proof that the binding
-        // layer sits above classes on the real fixture.
-        let avatar = find_render(
+        // List-group row label: the record `fg` drives the ROW label color
+        // (`style.color: @g.fg`) — the active row paints primary-hover.
+        let group = "root/main/content/sec-lists/d-list-group/d-list-group-body/group";
+        let row_label = find_render(
             &plan,
-            "root/main/content/sec-misc/d-avatars/d-avatars-body/av[str:EF]",
+            &format!("{group}/group-li[str:Overview]/group-label"),
         )
-        .expect("third avatar");
+        .expect("active row label");
+        assert_eq!(row_label.paint.color, Some(rgb(0x2559c9))); // $color.primary-hover
+
+        // List-group badge: the per-record `badge_bg`/`badge_border`/
+        // `badge_fg` fields drive the badge through the painting channels
+        // (`style.background` + the `style.border` composite; a bare
+        // `border-color` binding does not paint) — each row's badge takes
+        // its own CSS variant tone instead of the row colors.
+        let badge = find_render(&plan, &format!("{group}/group-li[str:Overview]/badge"))
+            .expect("active row badge");
         assert_eq!(
-            avatar.paint.background,
-            Some(Background::Color(rgb(0xb97e0f))) // $color.warning
+            badge.paint.background,
+            Some(Background::Color(rgb(0xe3ecfd))) // $color.primary-soft
+        );
+        assert_eq!(
+            badge.paint.border.as_ref().expect("border").color,
+            rgb(0x2f6fed) // $border.primary
+        );
+        let badge = find_render(&plan, &format!("{group}/group-li[str:Team members]/badge"))
+            .expect("default row badge");
+        assert_eq!(
+            badge.paint.background,
+            Some(Background::Color(rgb(0xeef1f5))) // $color.surface-alt
+        );
+        assert_eq!(
+            badge.paint.border.as_ref().expect("border").color,
+            rgb(0xb9c2cd) // $border.strong
+        );
+        let badge_label = find_render(
+            &plan,
+            &format!("{group}/group-li[str:Team members]/badge/label"),
+        )
+        .expect("default row badge label");
+        assert_eq!(badge_label.paint.color, Some(rgb(0x5d6a78))); // $color.muted via @props.fg
+        let badge = find_render(&plan, &format!("{group}/group-li[str:Open orders]/badge"))
+            .expect("warning row badge");
+        assert_eq!(
+            badge.paint.background,
+            Some(Background::Color(rgb(0xfdf3dd))) // $color.warning-soft
+        );
+        assert_eq!(
+            badge.paint.border.as_ref().expect("border").color,
+            rgb(0xb97e0f) // $border.warning
         );
 
+        // Pagination items: the per-record `border`/`type` token refs paint
+        // through `style.border`/`style.typography` bindings — the current
+        // item takes the primary border and the 650 label, the other items
+        // the strong border and the 400 label.
+        let pages = "root/main/content/sec-navigation/d-pagination/d-pagination-body";
+        let current = find_render(&plan, &format!("{pages}/page[str:1]")).expect("current page");
+        assert_eq!(
+            current.paint.border.as_ref().expect("border").color,
+            rgb(0x2f6fed) // $border.primary
+        );
+        let NodePlan::Node(current_label) = &current.children[0] else {
+            panic!("expected the label child");
+        };
+        let current_text = current_label.text.as_ref().expect("label text");
+        assert_eq!(current_text.font_size, Some(13.2));
+        assert_eq!(current_text.font_weight, Some(650.0));
+        let other = find_render(&plan, &format!("{pages}/page[str:2]")).expect("page 2");
+        assert_eq!(
+            other.paint.border.as_ref().expect("border").color,
+            rgb(0xb9c2cd) // $border.strong
+        );
+        assert_eq!(other.min_width, Some(34.0));
+        let NodePlan::Node(other_label) = &other.children[0] else {
+            panic!("expected the label child");
+        };
+        assert_eq!(
+            other_label.text.as_ref().expect("label text").font_weight,
+            Some(400.0)
+        );
+        // The disabled item stays visible at the engine's 0.55 disabled
+        // opacity (CSS 0.5 — documented delta).
+        let prev = find_render(&plan, &format!("{pages}/page[str:← Prev]")).expect("prev page");
+        assert_eq!(prev.paint.opacity, Some(0.55));
+
         // Breadcrumb: the `crumbs` class sets color `$color.primary`; the
-        // current crumb's binding `@c.fg` = `$color.muted` wins the text
-        // paint.
-        let crumb = find_render(
-            &plan,
-            "root/main/content/sec-navigation/d-crumbs/d-crumbs-body/crumb[str:Tables]",
-        )
-        .expect("current crumb");
+        // current crumb label's binding `@c.fg` = `$color.muted` wins the
+        // text paint. The "/" separators ride the same repeat: the first
+        // item's separator is hidden (`visible: @c.sep` = false) and
+        // filtered at plan time, the rest paint muted.
+        let crumbs = "root/main/content/sec-navigation/d-crumbs/d-crumbs-body";
+        let crumb = find_render(&plan, &format!("{crumbs}/crumb[str:Tables]/crumb-label"))
+            .expect("current crumb label");
         assert_eq!(crumb.paint.color, Some(rgb(0x5d6a78))); // $color.muted
+        assert!(
+            find_render(&plan, &format!("{crumbs}/crumb[str:Home]/crumb-sep")).is_none(),
+            "the first crumb's separator stays hidden"
+        );
+        let sep = find_render(&plan, &format!("{crumbs}/crumb[str:Catalog]/crumb-sep"))
+            .expect("second crumb separator");
+        assert_eq!(sep.text.as_ref().expect("text").content, "/");
+        assert_eq!(sep.paint.color, Some(rgb(0x5d6a78))); // $color.muted
 
         // Alert component instance: the instance's `style.background:
         // @a.bg` merges onto the component root (Wave 11) and beats the
@@ -4667,6 +4748,175 @@ mod tests {
             alert.paint.background,
             Some(Background::Color(rgb(0xe5f6ec))) // $color.success-soft
         );
+    }
+
+    #[test]
+    fn catalog_fixture_static_fidelity_paints() {
+        // Proof over the real fixture: the static (non-binding) fidelity
+        // wiring of the catalog overhaul — exact tone backgrounds, variant
+        // measures and per-node typography/colors — lands on the planned
+        // paint.
+        let (workspace, themes) = example_project("component_catalog_proto");
+        let frame = frame_of(&workspace, "catalog.frame.json");
+        let ctx = EvalContext::new(&workspace, &themes, "catalog.frame.json", frame, None);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "catalog", &mut diags);
+
+        // Progress bars: the four bars paint primary/success/warning/
+        // danger (CSS .progress-bar + .success/.warning/.danger).
+        let bars = "root/main/content/sec-misc/d-progress/d-progress-body";
+        for (path, color) in [
+            ("d-progress-p1/bar", 0x2f6fed),
+            ("d-progress-p2/d-progress-bar", 0x2e9e5b),
+            ("d-progress-p3/d-progress-bar-2", 0xb97e0f),
+            ("d-progress-p4/d-progress-bar-3", 0xd64545),
+        ] {
+            let bar =
+                find_render(&plan, &format!("{bars}/{path}")).unwrap_or_else(|| panic!("{path}"));
+            assert_eq!(
+                bar.paint.background,
+                Some(Background::Color(rgb(color))),
+                "{path}"
+            );
+        }
+
+        // Avatar variants (static nodes — repeat items cannot carry
+        // per-item geometry): lg 64px with 18px initials, sm 28px with
+        // 10.5px initials, square radius 5px, per-variant tones above the
+        // `avatar` class default.
+        let avatars = "root/main/content/sec-misc/d-avatars/d-avatars-body";
+        let ab = find_render(&plan, &format!("{avatars}/av-ab")).expect("lg avatar");
+        assert_eq!(ab.width, SizeSpec::Fixed(64.0));
+        assert_eq!(
+            ab.paint.background,
+            Some(Background::Color(rgb(0x2e9e5b))) // $color.success
+        );
+        let NodePlan::Node(ab_initials) = &ab.children[0] else {
+            panic!("expected the initials child");
+        };
+        assert_eq!(
+            ab_initials.text.as_ref().expect("text").font_size,
+            Some(18.0)
+        );
+        let ef = find_render(&plan, &format!("{avatars}/av-ef")).expect("sm avatar");
+        assert_eq!(ef.width, SizeSpec::Fixed(28.0));
+        assert_eq!(
+            ef.paint.background,
+            Some(Background::Color(rgb(0xb97e0f))) // $color.warning over the class primary
+        );
+        let NodePlan::Node(ef_initials) = &ef.children[0] else {
+            panic!("expected the initials child");
+        };
+        assert_eq!(
+            ef_initials.text.as_ref().expect("text").font_size,
+            Some(10.5)
+        );
+        let gh = find_render(&plan, &format!("{avatars}/av-gh")).expect("square avatar");
+        assert_eq!(gh.paint.radius, Some(5.0)); // $radius.sm over the class full
+        // card3's avatar-lg c5 paints the accent tone (#7a5af8).
+        let card3_avatar = find_render(
+            &plan,
+            "root/main/content/sec-cards/d-cards/d-cards-body/card3/card3-body/avatar",
+        )
+        .expect("card3 avatar");
+        assert_eq!(
+            card3_avatar.paint.background,
+            Some(Background::Color(rgb(0x7a5af8))) // $color.accent
+        );
+
+        // Quote: the blockquote's muted color is wired onto the text
+        // leaves (no implicit inheritance).
+        let quote = "root/main/content/sec-typography/d-quote/d-quote-body/q";
+        for leaf in ["q1", "q2"] {
+            let text = find_render(&plan, &format!("{quote}/{leaf}"))
+                .unwrap_or_else(|| panic!("{leaf} plans"));
+            assert_eq!(text.paint.color, Some(rgb(0x5d6a78)), "{leaf}"); // $color.muted
+        }
+
+        // Accordion summaries: 15px/600 in the inherited --text color (the
+        // ghost variant default would paint 13.5px primary).
+        let acc = "root/main/content/sec-navigation/d-accordion/d-accordion-body/acc";
+        for (item, summary) in [
+            ("item1", "item1-q1"),
+            ("item2", "item2-q2"),
+            ("item3", "q3"),
+        ] {
+            let button = find_render(&plan, &format!("{acc}/{item}/{summary}"))
+                .unwrap_or_else(|| panic!("{summary} plans"));
+            let NodePlan::Node(label) = &button.children[0] else {
+                panic!("expected the label child");
+            };
+            let text = label.text.as_ref().expect("label text");
+            assert_eq!(text.font_size, Some(15.0), "{summary}");
+            assert_eq!(text.font_weight, Some(600.0), "{summary}");
+            assert_eq!(label.paint.color, Some(rgb(0x1d2733)), "{summary}"); // $color.text
+        }
+
+        // File button label: 13.2px/600 (CSS .file-label .file-btn).
+        let file_btn = find_render(
+            &plan,
+            "root/main/content/sec-forms/d-form/d-form-body/f-file/file-row/file-btn",
+        )
+        .expect("file button");
+        let NodePlan::Node(file_label) = &file_btn.children[0] else {
+            panic!("expected the label child");
+        };
+        let text = file_label.text.as_ref().expect("label text");
+        assert_eq!(text.font_size, Some(13.2));
+        assert_eq!(text.font_weight, Some(600.0));
+
+        // Table row cells: 13.5px/400 on the plain cells (CSS .table).
+        let row = "root/main/content/sec-tables/d-members/d-members-body/t/d-members-row[str:ana.ribeiro@fictional.io]";
+        for cell in ["c1", "c2", "c5"] {
+            let text_node = find_render(&plan, &format!("{row}/{cell}"))
+                .unwrap_or_else(|| panic!("{cell} plans"));
+            assert_eq!(
+                text_node.text.as_ref().expect("text").font_size,
+                Some(13.5),
+                "{cell}"
+            );
+        }
+
+        // Badge labels: 11.25px/650 (CSS .badge) on every instance.
+        let badge_label =
+            find_render(&plan, "root/main/topbar/topbar-badge/label").expect("badge label");
+        let text = badge_label.text.as_ref().expect("text");
+        assert_eq!(text.font_size, Some(11.25));
+        assert_eq!(text.font_weight, Some(650.0));
+
+        // dl-horizontal: one 180px+fill grid row per record under a 6px
+        // row gap (CSS dl.dl-horizontal grid 180px 1fr, row-gap 6px).
+        let dlh = "root/main/content/sec-lists/d-dl-h/d-dl-h-body/dl-h";
+        let dlh_box = find_render(&plan, dlh).expect("dl-h container");
+        let layout = dlh_box.layout.as_ref().expect("box layout");
+        assert_eq!(layout.gap, Some(6.0));
+        let first_row =
+            find_render(&plan, &format!("{dlh}/dl-h-row[str:Version]")).expect("first dl-h row");
+        let layout = first_row.layout.as_ref().expect("grid layout");
+        assert_eq!(layout.layout, Layout::Grid);
+        assert_eq!(
+            layout.columns,
+            vec![TrackSpec::Fixed(180.0), TrackSpec::Fill]
+        );
+        assert_eq!(first_row.children.len(), 2, "dt + dd cells");
+
+        // Legend padding 0 6px rides a wrapper container (text leaves
+        // accept no box props).
+        let legend_box = find_render(
+            &plan,
+            "root/main/content/sec-forms/d-form/d-form-body/fs-prefs/fs-prefs-label-box",
+        )
+        .expect("legend wrapper");
+        let layout = legend_box.layout.as_ref().expect("box layout");
+        assert_eq!(layout.padding, [0.0, 6.0, 0.0, 6.0]);
+
+        // Brand border: the sidebar-border composite on the brand wrapper
+        // (all four sides — per-side borders are inexpressible, documented
+        // in the fixture README).
+        let brand_box = find_render(&plan, "root/sidebar/brand-box").expect("brand wrapper");
+        let border = brand_box.paint.border.as_ref().expect("border");
+        assert_eq!(border.color, rgb(0x333f4d)); // $border.sidebar
+        assert_eq!(border.width, 1.0);
     }
 
     #[test]
