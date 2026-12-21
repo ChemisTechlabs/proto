@@ -69,7 +69,8 @@
 //! `gui`): ALL placements of the board, in board order, built
 //! into one logical tree (paint/hit order = tree order, later siblings
 //! on top). Resolved placements with a loaded frame render the frame
-//! content with NO label; rect-only/unresolved placements (or
+//! content with NO label chip, plus (issue #41) a frame title overlay;
+//! rect-only/unresolved placements (or
 //! dangling frame references) follow the rect-only treatment:
 //! rect + contrast-aware hairline outline +
 //! IR surface fill + a screen-space label chip ([`ProtoNode::Chrome`]).
@@ -134,7 +135,8 @@
 //! fill as its background (production `.bg(fill)`).
 //! Accessibility: when GPUI accessibility is active, the canvas exposes a
 //! neutral GenericContainer with a flat synthetic subtree of Role::Label
-//! leaves for visible, nonempty frame text, placeholders and rect chips.
+//! leaves for visible, nonempty frame text, placeholders, rect chips and
+//! (issue #41) frame title overlays.
 //! Keys are the namespaced production Label element ids, values are the
 //! text content, and bounds are the screen rects intersected with the
 //! active content masks and converted to physical px with the display
@@ -144,7 +146,8 @@
 //! real elements, whose GPUI core bounds are not overflow-mask clipped.
 //! The hook in `render_board_canvas` (mod.rs) builds the board content
 //! as one [`CustomCanvas`] holding EVERY placement in board order
-//! (resolved content, rect-only rects with label chips, identified
+//! (resolved content with its issue-#41 frame title overlay, rect-only
+//! rects with label chips, identified
 //! placeholders and identified root fallbacks); an empty board yields a
 //! canvas whose content root has zero placement children. The canvas
 //! element id is board-level (generation + board path), independent of
@@ -173,6 +176,31 @@
 //!   placeholder stays scale-free. Height hugs the wrapped text. The
 //!   chip is NOT clipped by the placement rect (`clip_children = false`),
 //!   matching the rect-only placement treatment.
+//!
+//! Issue #41 — frame title overlay: every RESOLVED placement also gets a
+//! paint-only screen-space title chrome node ([`ChromeKind::FrameTitle`])
+//! appended as the placement's NEXT sibling under the content root
+//! ([`prototype_content`]), so it paints in tree order right after its
+//! placement and — living outside the placement box — is NOT clipped by
+//! the placement's content clip. The title sits above the frame's top
+//! edge inside the virtual-bounds margin wave B' guarantees (one
+//! viewport per side), left-aligned with the frame's left edge, bottom
+//! edge a constant screen gap ([`TITLE_GAP_SCREEN`]) above the frame's
+//! top edge. The text is the frame document's display title
+//! ([`super::board_canvas::frame_title`]: the meta title, falling back
+//! to the frame id), derived fresh from the workspace at every build —
+//! a rename arriving via the live-query repaint path (live_update
+//! replaces the workspace frame, invalidates the geometry/plan caches
+//! and repaints the board) therefore updates the overlay on the next
+//! render. Metrics are rem ratios resolved at prepaint (constant screen
+//! size at every zoom, like the label chip) and the color is the
+//! semantic `muted_foreground` token, so the title is small, muted and
+//! follows the active app appearance. NON-INTERCEPTING: the title
+//! inserts NO hitbox and registers NO scroll owner, so pointer and
+//! scroll gestures in the title area dispatch exactly as if the title
+//! were not painted (the board's own hitboxes decide). Unresolved
+//! placements get no title (no frame document exists; their label chip
+//! already identifies them).
 //!
 //! Item 5 — inner scrolling, scrollbars and Wave A2 routing:
 //! - A box whose IR `scroll` prop is not `none` converts with the same
@@ -480,6 +508,9 @@ pub enum PaintPhase {
     ChromeChip,
     /// Screen-space chrome chip text glyphs (constant size, no scale).
     ChromeText,
+    /// Screen-space chrome frame-title glyphs (issue #41; constant size,
+    /// no scale, no background quad).
+    ChromeTitle,
 }
 
 /// Base logical style for every prototype node. GPUI `Style::default()`
@@ -665,27 +696,61 @@ pub struct ProtoGroup {
 }
 
 /// A paint-only screen-space chrome node (item 4): the rect-only
-/// placement label chip. It carries NO logical layout metrics — a
-/// zero-size absolute `LayoutId` is requested only to satisfy the tree
-/// structure (see `build_logical_tree`), and prepaint/paint derive the
-/// chip rect from the PARENT's screen rect plus constant screen-space
-/// insets and rem metrics. Its width follows the scaled placement content
-/// width and its label rewraps, while the logical tree stays scale-free.
+/// placement label chip, and (issue #41) the frame title overlay. It
+/// carries NO logical layout metrics — a zero-size absolute `LayoutId`
+/// is requested only to satisfy the tree structure (see
+/// `build_logical_tree`), and prepaint/paint derive the chrome rect
+/// from screen-space inputs plus constant screen-space values and rem
+/// metrics, while the logical tree stays scale-free.
 #[derive(Debug, Clone)]
 pub struct ProtoChrome {
     /// Stable node path (probe observation and diagnostics).
     pub path: String,
     /// Constant screen-px offset from the parent box's screen origin.
     /// The label chip uses (1, 1): the 1px outline inset of the
-    /// rect-only placement box.
+    /// rect-only placement box. Unused by the frame title overlay,
+    /// which anchors at its plan's `anchor_logical` instead.
     pub offset_screen: (f32, f32),
     pub kind: ChromeKind,
 }
 
-/// The kind of screen-space chrome. Only the label chip exists today.
+/// The kind of screen-space chrome: the rect-only placement label chip
+/// and the frame title overlay (issue #41).
 #[derive(Debug, Clone)]
 pub enum ChromeKind {
     LabelChip(LabelChipPlan),
+    FrameTitle(FrameTitlePlan),
+}
+
+/// The frame title overlay (issue #41): the frame document's display
+/// title painted above the placement's top edge, left-aligned with the
+/// frame's left edge. Screen-space chrome like the label chip: rem
+/// ratios resolved against `Window::rem_size()` at prepaint keep the
+/// title constant in screen px at every zoom. NON-INTERCEPTING:
+/// prepaint inserts NO hitbox for this kind and no scroll owner is
+/// registered, so pointer and scroll gestures in the title area
+/// dispatch exactly as if the title were not painted.
+#[derive(Debug, Clone)]
+pub struct FrameTitlePlan {
+    /// The display title ([`super::board_canvas::frame_title`]: the
+    /// frame meta title, falling back to the frame id).
+    pub text: SharedString,
+    /// Muted semantic token color (`muted_foreground`), so the title
+    /// follows the active app appearance like every other piece of
+    /// editor chrome.
+    pub color: Hsla,
+    /// Font size ratio (small and subordinate: 0.75rem).
+    pub font_size_rem: f32,
+    /// Line height ratio (1.0rem).
+    pub line_height_rem: f32,
+    /// The run font; `Font::default()` like the label chip.
+    pub font: Font,
+    /// Logical (unscaled, board-content) coordinates of the placement's
+    /// top-left corner. Prepaint maps this anchor to screen with the
+    /// standard logical→screen mapping — the same mapping the placement
+    /// box itself uses — so the title tracks the frame at every zoom
+    /// and scroll offset.
+    pub anchor_logical: (f32, f32),
 }
 
 /// The rect-only placement label chip:
@@ -730,6 +795,15 @@ const LABEL_FONT_SIZE_REM: f32 = 1.0;
 /// Chip line height ratio: gpui-component `Label` default
 /// `.line_height(rems(1.25))` (gpui-component-1.0.0 label.rs:244).
 const LABEL_LINE_HEIGHT_REM: f32 = 1.25;
+/// Frame-title font size ratio (issue #41): 0.75rem = 12px at the
+/// default rem — smaller than the label chip's 1rem, visually
+/// subordinate.
+const TITLE_FONT_SIZE_REM: f32 = 0.75;
+/// Frame-title line height ratio (issue #41): 1.0rem.
+const TITLE_LINE_HEIGHT_REM: f32 = 1.0;
+/// Frame-title gap (issue #41): constant screen px between the title's
+/// bottom edge and the placement's top edge.
+const TITLE_GAP_SCREEN: f32 = 2.0;
 
 /// App-chrome colors captured for one conversion pass. Placeholder labels
 /// are the only converted content that uses the live app foreground;
@@ -2144,10 +2218,13 @@ enum NodePaint {
     /// wrappers): participates in layout only — no quad, no hitbox, no
     /// content mask — matching production's plain wrapper Divs.
     Group,
-    /// Paint-only screen-space chrome (the rect-only label chip): the
-    /// zero-size absolute LayoutId satisfies the tree structure only;
-    /// prepaint/paint derive the rect from the parent's screen rect
-    /// plus constant screen-space metrics resolved from rem ratios.
+    /// Paint-only screen-space chrome (the rect-only label chip and the
+    /// issue-#41 frame title overlay): the zero-size absolute LayoutId
+    /// satisfies the tree structure only; prepaint/paint derive the rect
+    /// from screen-space inputs (the parent's screen rect for the chip,
+    /// the plan's logical anchor mapped through the standard mapping for
+    /// the title) plus constant screen-space metrics resolved from rem
+    /// ratios.
     Chrome(ProtoChrome),
 }
 
@@ -2611,11 +2688,12 @@ fn build_logical_tree(
         }
         ProtoNode::Chrome(c) => {
             // Zero-size absolute LayoutId: satisfies the tree structure
-            // ONLY. The chip's prepaint/paint ignore logical metrics and
-            // derive its rect from the parent's SCREEN rect, constant
-            // screen insets and rem metrics (see `prepaint_chrome`). Its
-            // width and wrapping follow the scaled placement while this
-            // logical placeholder stays scale-free. Absolute + zero size
+            // ONLY. The chrome prepaint/paint ignore logical metrics and
+            // derive the rect from screen-space inputs — the parent's
+            // SCREEN rect plus constant screen insets and rem metrics
+            // for the label chip, the plan's logical anchor mapped
+            // through the standard logical→screen mapping for the frame
+            // title overlay (see `prepaint_chrome`). Absolute + zero size
             // keeps it out of flow: siblings' layout is undisturbed.
             let mut style = base_style();
             style.position = Position::Absolute;
@@ -2813,23 +2891,29 @@ fn prepaint_tree(
     logical_rects: &mut Vec<(String, Bounds<Pixels>)>,
     screen_rects: &mut Vec<(String, Bounds<Pixels>)>,
 ) -> PaintNode {
-    // Paint-only chrome derives its screen rect from the PARENT's screen
-    // rect plus constant screen-space metrics — never from logical layout
-    // bounds (its zero-size absolute LayoutId is structure only).
+    // Paint-only chrome derives its screen rect from screen-space
+    // inputs — never from logical layout bounds (its zero-size absolute
+    // LayoutId is structure only): the label chip from the PARENT's
+    // screen rect plus constant screen-space metrics, the frame title
+    // overlay (issue #41) from its stored logical anchor mapped through
+    // the standard logical→screen mapping.
     //
-    // INVARIANT: this early return does not apply `scroll_offset`.
-    // Current chrome (placement labels/chips) is placement-owned, and the
-    // `parent_screen` it receives already carries every ancestor scroll
-    // offset through the normal `map_rect_with_offset` mapping of the
-    // parent chain. A chrome node placed DIRECTLY under a scroller is not
-    // presently constructed; if one is ever added, this arm must apply
-    // the accumulated `scroll_offset` explicitly or the chip will not
-    // track the scrolled content.
+    // INVARIANT: the label-chip arm does not apply `scroll_offset`
+    // itself. Current chrome is placement-owned, and the `parent_screen`
+    // it receives already carries every ancestor scroll offset through
+    // the normal `map_rect_with_offset` mapping of the parent chain. The
+    // frame-title arm DOES apply the received `scroll_offset` through
+    // `map_point_with_offset`, so a title placed directly under a
+    // scroller would track the scrolled content correctly.
     if let NodePaint::Chrome(chrome) = node.paint.clone() {
         return prepaint_chrome(
             node,
             &chrome,
             window,
+            root_origin,
+            element_origin,
+            scale,
+            scroll_offset,
             a11y_labels,
             parent_screen,
             hitboxes,
@@ -3083,13 +3167,59 @@ fn prepaint_chrome(
     node: &LogicalNode,
     chrome: &ProtoChrome,
     window: &mut Window,
+    root_origin: Point<Pixels>,
+    element_origin: Point<Pixels>,
+    scale: f32,
+    scroll_offset: Point<Pixels>,
     a11y_labels: &mut Vec<A11yLabel>,
     parent_screen: Bounds<Pixels>,
     hitboxes: &mut Vec<Hitbox>,
     logical_rects: &mut Vec<(String, Bounds<Pixels>)>,
     screen_rects: &mut Vec<(String, Bounds<Pixels>)>,
 ) -> PaintNode {
-    let ChromeKind::LabelChip(chip) = &chrome.kind;
+    match &chrome.kind {
+        ChromeKind::LabelChip(chip) => prepaint_label_chip(
+            node,
+            chrome,
+            chip,
+            window,
+            a11y_labels,
+            parent_screen,
+            hitboxes,
+            logical_rects,
+            screen_rects,
+        ),
+        ChromeKind::FrameTitle(title) => prepaint_frame_title(
+            node,
+            chrome,
+            title,
+            window,
+            root_origin,
+            element_origin,
+            scale,
+            scroll_offset,
+            a11y_labels,
+            logical_rects,
+            screen_rects,
+        ),
+    }
+}
+
+/// Prepaint the rect-only placement label chip: derive the chip rect
+/// from the PARENT's screen rect plus constant screen-space insets and
+/// rem metrics (item 4).
+#[allow(clippy::too_many_arguments)]
+fn prepaint_label_chip(
+    node: &LogicalNode,
+    chrome: &ProtoChrome,
+    chip: &LabelChipPlan,
+    window: &mut Window,
+    a11y_labels: &mut Vec<A11yLabel>,
+    parent_screen: Bounds<Pixels>,
+    hitboxes: &mut Vec<Hitbox>,
+    logical_rects: &mut Vec<(String, Bounds<Pixels>)>,
+    screen_rects: &mut Vec<(String, Bounds<Pixels>)>,
+) -> PaintNode {
     let rem = window.rem_size().as_f32();
     let padding = px(chip.padding_rem * rem);
     let font_size = px(chip.font_size_rem * rem);
@@ -3162,6 +3292,102 @@ fn prepaint_chrome(
         screen,
         paint: node.paint.clone(),
         shaped: Some((lines.into_iter().collect(), text_origin)),
+        scrollbar: None,
+        children: Vec::new(),
+    }
+}
+
+/// Prepaint the frame title overlay (issue #41): map the placement's
+/// logical top-left anchor to screen with the standard logical→screen
+/// mapping (the same mapping the placement box itself uses, so the
+/// title tracks the frame at every zoom and scroll offset), shape the
+/// title once at the SCREEN font metrics, and derive the title rect
+/// above the frame's top edge, left-aligned with the frame's left edge.
+///
+/// NON-INTERCEPTING: unlike the label chip, this arm inserts NO hitbox
+/// (and registers no scroll owner — titles are not scrollers), so
+/// pointer and scroll gestures in the title area hit exactly what they
+/// would hit if the title were not painted: the board's own hitboxes.
+#[allow(clippy::too_many_arguments)]
+fn prepaint_frame_title(
+    node: &LogicalNode,
+    chrome: &ProtoChrome,
+    title: &FrameTitlePlan,
+    window: &mut Window,
+    root_origin: Point<Pixels>,
+    element_origin: Point<Pixels>,
+    scale: f32,
+    scroll_offset: Point<Pixels>,
+    a11y_labels: &mut Vec<A11yLabel>,
+    logical_rects: &mut Vec<(String, Bounds<Pixels>)>,
+    screen_rects: &mut Vec<(String, Bounds<Pixels>)>,
+) -> PaintNode {
+    let rem = window.rem_size().as_f32();
+    let font_size = px(title.font_size_rem * rem);
+    let line_height = px(title.line_height_rem * rem);
+    // Shape once at the SCREEN font size with no wrap width: a frame
+    // title is a single line. Same total fallback as every other text
+    // path: unshapeable text yields no lines and paints nothing, never
+    // a panic. WrappedLine::size includes soft-wrap boundaries in its
+    // height.
+    let run = TextRun {
+        len: title.text.len(),
+        font: title.font.clone(),
+        color: title.color,
+        ..Default::default()
+    };
+    let lines = window
+        .text_system()
+        .shape_text(title.text.clone(), font_size, &[run], None, None)
+        .unwrap_or_default();
+    let mut text_size: Size<Pixels> = Size::default();
+    for line in &lines {
+        let line_size = line.size(line_height);
+        text_size.height += line_size.height;
+        text_size.width = text_size.width.max(line_size.width).ceil();
+    }
+    // The anchor is the placement's logical top-left, mapped with the
+    // same logical→screen mapping the placement box itself uses.
+    let anchor = map_point_with_offset(
+        point(px(title.anchor_logical.0), px(title.anchor_logical.1)),
+        root_origin,
+        element_origin,
+        scale,
+        scroll_offset,
+    );
+    // Title rect: bottom edge the constant screen gap above the frame's
+    // top edge, left-aligned with the frame's left edge, hugging the
+    // shaped text.
+    let origin = point(
+        anchor.x,
+        px(anchor.y.as_f32() - TITLE_GAP_SCREEN - text_size.height.as_f32()),
+    );
+    let screen = Bounds {
+        origin,
+        size: text_size,
+    };
+    if window.is_a11y_active() && !title.text.is_empty() {
+        let visible = screen.intersect(&window.content_mask().bounds);
+        if !visible.is_empty() {
+            a11y_labels.push(A11yLabel {
+                key: chrome.path.clone(),
+                value: title.text.clone(),
+                visible,
+            });
+        }
+    }
+    // Probe rects: the logical rect is the zero-size absolute placeholder
+    // LayoutId (structure only); the screen rect is the derived title
+    // rect. NO hitbox is inserted (non-intercepting, see the doc above).
+    logical_rects.push((node.path.clone(), window.layout_bounds(node.layout_id)));
+    screen_rects.push((node.path.clone(), screen));
+    // Text origin: the title rect origin (no padding — the title paints
+    // glyphs only, no chip quad).
+    PaintNode {
+        path: node.path.clone(),
+        screen,
+        paint: node.paint.clone(),
+        shaped: Some((lines.into_iter().collect(), origin)),
         scrollbar: None,
         children: Vec::new(),
     }
@@ -3478,60 +3704,95 @@ fn paint_tree(
             }
         }
 
-        // Paint-only screen-space chrome (the rect-only label chip):
-        // background quad + glyphs at CONSTANT screen size — no zoom
+        // Paint-only screen-space chrome: glyphs (and, for the label
+        // chip, a background quad) at CONSTANT screen size — no zoom
         // scale multiplication anywhere. The rect and the shaped lines
-        // were derived at prepaint from the parent's screen rect.
-        NodePaint::Chrome(chrome) => {
-            let ChromeKind::LabelChip(chip) = &chrome.kind;
-            let rem = window.rem_size().as_f32();
-            let font_size = px(chip.font_size_rem * rem);
-            let line_height = px(chip.line_height_rem * rem);
-            if let Some(probe) = probe {
-                probe
-                    .paint_order
-                    .borrow_mut()
-                    .push((node.path.clone(), PaintPhase::ChromeChip));
-                probe
-                    .paint_clips
-                    .borrow_mut()
-                    .push((node.path.clone(), window.content_mask().bounds));
-            }
-            window.paint_quad(gpui_kit::quad(
-                node.screen,
-                Corners {
-                    top_left: px(0.0),
-                    top_right: px(0.0),
-                    bottom_right: px(0.0),
-                    bottom_left: px(0.0),
-                },
-                Background::from(chip.chip_bg),
-                Edges::all(px(0.0)),
-                transparent_black(),
-                gpui_kit::BorderStyle::Solid,
-            ));
-            if let Some((lines, text_origin)) = &node.shaped {
+        // were derived at prepaint.
+        NodePaint::Chrome(chrome) => match &chrome.kind {
+            ChromeKind::LabelChip(chip) => {
+                let rem = window.rem_size().as_f32();
+                let font_size = px(chip.font_size_rem * rem);
+                let line_height = px(chip.line_height_rem * rem);
                 if let Some(probe) = probe {
                     probe
                         .paint_order
                         .borrow_mut()
-                        .push((node.path.clone(), PaintPhase::ChromeText));
+                        .push((node.path.clone(), PaintPhase::ChromeChip));
+                    probe
+                        .paint_clips
+                        .borrow_mut()
+                        .push((node.path.clone(), window.content_mask().bounds));
                 }
-                // Chrome metrics are already screen px, so the shared
-                // wrapped-line painter receives scale 1.0.
-                paint_text_lines(
-                    window,
-                    probe.as_ref(),
-                    &node.path,
-                    lines,
-                    *text_origin,
-                    font_size,
-                    line_height,
-                    chip.text_color,
-                    1.0,
-                );
+                window.paint_quad(gpui_kit::quad(
+                    node.screen,
+                    Corners {
+                        top_left: px(0.0),
+                        top_right: px(0.0),
+                        bottom_right: px(0.0),
+                        bottom_left: px(0.0),
+                    },
+                    Background::from(chip.chip_bg),
+                    Edges::all(px(0.0)),
+                    transparent_black(),
+                    gpui_kit::BorderStyle::Solid,
+                ));
+                if let Some((lines, text_origin)) = &node.shaped {
+                    if let Some(probe) = probe {
+                        probe
+                            .paint_order
+                            .borrow_mut()
+                            .push((node.path.clone(), PaintPhase::ChromeText));
+                    }
+                    // Chrome metrics are already screen px, so the shared
+                    // wrapped-line painter receives scale 1.0.
+                    paint_text_lines(
+                        window,
+                        probe.as_ref(),
+                        &node.path,
+                        lines,
+                        *text_origin,
+                        font_size,
+                        line_height,
+                        chip.text_color,
+                        1.0,
+                    );
+                }
             }
-        }
+            ChromeKind::FrameTitle(title) => {
+                // Frame title overlay (issue #41): glyphs only — no chip
+                // quad — at CONSTANT screen size, painted in tree order
+                // right after its placement. No hitbox was inserted at
+                // prepaint (non-intercepting).
+                let rem = window.rem_size().as_f32();
+                let font_size = px(title.font_size_rem * rem);
+                let line_height = px(title.line_height_rem * rem);
+                if let Some(probe) = probe {
+                    probe
+                        .paint_order
+                        .borrow_mut()
+                        .push((node.path.clone(), PaintPhase::ChromeTitle));
+                    probe
+                        .paint_clips
+                        .borrow_mut()
+                        .push((node.path.clone(), window.content_mask().bounds));
+                }
+                if let Some((lines, text_origin)) = &node.shaped {
+                    // Chrome metrics are already screen px, so the shared
+                    // wrapped-line painter receives scale 1.0.
+                    paint_text_lines(
+                        window,
+                        probe.as_ref(),
+                        &node.path,
+                        lines,
+                        *text_origin,
+                        font_size,
+                        line_height,
+                        title.color,
+                        1.0,
+                    );
+                }
+            }
+        },
 
         // Pure layout scaffolding: no quad, no mask, no probe paint
         // entry — production's wrapper Divs paint nothing themselves.
@@ -3901,14 +4162,68 @@ fn label_chip_chrome(
     })
 }
 
+/// Build the paint-only frame title overlay chrome for one placement
+/// (issue #41): the frame document's display title
+/// ([`super::board_canvas::frame_title`] — the meta title, falling back
+/// to the frame id) anchored at the placement's logical top-left.
+/// Returns `None` for unresolved placements (no frame document exists
+/// to title them; the rect-only label chip already identifies them).
+///
+/// The text derives from the CURRENT workspace frame at every build,
+/// so a rename arriving via the live-query repaint path (live_update
+/// replaces the workspace frame, invalidates the caches and repaints
+/// the board) updates the overlay on the next render. The color is the
+/// semantic `muted_foreground` token — small, muted, following the
+/// active app appearance like every other piece of editor chrome. The
+/// title node is appended as the placement's NEXT sibling under the
+/// content root (not inside the placement box), so the placement's
+/// content clip never clips it.
+fn frame_title_chrome(
+    workspace: &Workspace,
+    id_prefix: &str,
+    placement: &Placement,
+    rect: &PlacementRect,
+    colors: &ColorTokens,
+) -> Option<ProtoNode> {
+    if !rect.resolved {
+        return None;
+    }
+    let frame = workspace
+        .frames
+        .iter()
+        .find(|(path, _)| path == &placement.frame)
+        .map(|(_, frame)| frame)?;
+    Some(ProtoNode::Chrome(ProtoChrome {
+        path: namespaced_element_id(id_prefix, "frame-title"),
+        // Unused by the FrameTitle kind (it anchors at
+        // `anchor_logical`); the label chip uses (1, 1).
+        offset_screen: (0.0, 0.0),
+        kind: ChromeKind::FrameTitle(FrameTitlePlan {
+            text: SharedString::from(super::board_canvas::frame_title(frame)),
+            color: colors.muted_foreground,
+            font_size_rem: TITLE_FONT_SIZE_REM,
+            line_height_rem: TITLE_LINE_HEIGHT_REM,
+            font: Font::default(),
+            anchor_logical: (rect.x, rect.y),
+        }),
+    }))
+}
+
 /// Build the [`CustomCanvas`] for ALL placements of the board, in board
 /// order. Every placement becomes one child of the logical content root,
 /// so paint/hit order equals tree order (later siblings on top), in
 /// board order (mod.rs). Resolved placements with a loaded frame render
-/// the frame content with no label; rect-only/unresolved placements (or
-/// dangling frames) render the rect + screen-space label chip; a hidden
-/// root renders an empty placement (the content-empty arm). Conversion is
-/// total, so the defensive unsupported-root fallback arm (with its
+/// the frame content with no label chip, plus (issue #41) a paint-only
+/// frame title overlay as the placement's NEXT sibling — it paints in
+/// tree order right after its placement and, living outside the
+/// placement box, is not clipped by the placement's content clip (the
+/// title sits above the frame's top edge, inside the virtual-bounds
+/// margin wave B' guarantees); rect-only/unresolved placements (or
+/// dangling frames) render the rect + screen-space label chip and NO
+/// title (no frame document exists to title them — the chip already
+/// identifies them); a hidden root renders an empty placement (the
+/// content-empty arm) with its title overlay. Conversion is total, so
+/// the defensive unsupported-root fallback arm (with its
 /// `PrototypeUnsupported` diagnostic) is unreachable by construction —
 /// kept so a future conversion change fails loudly instead of panicking.
 /// Per-placement
@@ -3943,7 +4258,9 @@ pub fn prototype_content(
     #[cfg(test)]
     PROTOTYPE_CONTENT_CALLS.with(|c| c.set(c.get() + 1));
     // Every placement in board order; paint/hit order = tree order.
-    let mut children = Vec::with_capacity(board.frames.len());
+    // Each resolved placement's frame title overlay (issue #41) follows
+    // its placement node as the next sibling.
+    let mut children = Vec::with_capacity(board.frames.len() * 2);
     for (placement, rect) in board.frames.iter().zip(rects.iter()) {
         let id_prefix = placement_id_prefix(generation, board_path, &placement.id);
         let build = build_placement(project, &id_prefix, placement, rect, colors);
@@ -3952,6 +4269,11 @@ pub fn prototype_content(
         // PrototypeUnsupported entry would be logged too.
         super::log_render_diagnostics(&build.diags, &id_prefix);
         children.push(build.node);
+        if let Some(title) =
+            frame_title_chrome(&project.workspace, &id_prefix, placement, rect, colors)
+        {
+            children.push(title);
+        }
     }
 
     // Item 5: register every scroller in the shared registry and wire
@@ -6565,10 +6887,11 @@ mod tests {
     }
 
     #[test]
-    fn prototype_content_renders_all_placements_in_board_order_without_chips() {
-        // Item 4: every placement becomes one root child, in board
-        // order; resolved placements render content with NO label chip.
-        // The root path and element id are board-level.
+    fn prototype_content_renders_placements_with_title_overlays_in_board_order() {
+        // Item 4 + issue #41: every placement becomes one root child, in
+        // board order; resolved placements render content with NO label
+        // chip, plus a frame title overlay as the placement's NEXT
+        // sibling. The root path and element id are board-level.
         let project = example_project("hello_tabs_proto");
         let board = board_of(&project, "hello.board.json");
         let rects = super::super::board_canvas::placement_rects(&project.workspace, board);
@@ -6596,27 +6919,204 @@ mod tests {
             canvas.element_id,
             custom_canvas_element_id(7, "hello.board.json")
         );
-        // Two placements in board order: hello-mobile, hello-watch.
-        assert_eq!(root.children.len(), 2);
-        let mut seen = Vec::new();
-        for child in &root.children {
-            let ProtoNode::Box(b) = child else {
-                panic!("placement child must be a box")
-            };
-            seen.push(b.path.clone());
-            // Resolved placements clip content and carry NO chip.
-            assert!(b.clip_children, "resolved placements clip content");
-            assert!(
-                !b.children.iter().any(|c| matches!(c, ProtoNode::Chrome(_))),
-                "resolved placements have no label chip"
-            );
-        }
+        // Two placements in board order (hello-mobile, hello-watch), each
+        // followed by its frame title overlay.
+        assert_eq!(root.children.len(), 4);
         let mobile = placement_id_prefix(7, "hello.board.json", "hello-mobile");
         let watch = placement_id_prefix(7, "hello.board.json", "hello-watch");
+        let mut placements = Vec::new();
+        let mut titles = Vec::new();
+        for child in &root.children {
+            match child {
+                ProtoNode::Box(b) => {
+                    placements.push(b.path.clone());
+                    // Resolved placements clip content and carry NO chip.
+                    assert!(b.clip_children, "resolved placements clip content");
+                    assert!(
+                        !b.children.iter().any(|c| matches!(c, ProtoNode::Chrome(_))),
+                        "resolved placements have no label chip"
+                    );
+                }
+                ProtoNode::Chrome(c) => titles.push(c),
+                other => panic!("unexpected root child: {other:?}"),
+            }
+        }
         assert_eq!(
-            seen,
+            placements,
             vec![format!("{mobile}/placement"), format!("{watch}/placement")]
         );
+        // Issue #41: both placements reference the same frame, so both
+        // titles read its meta title; each title anchors at its own
+        // placement's logical top-left and uses the muted semantic token.
+        assert_eq!(titles.len(), 2);
+        for (title, (prefix, rect)) in titles
+            .iter()
+            .zip([(&mobile, &rects[0]), (&watch, &rects[1])])
+        {
+            assert_eq!(title.path, namespaced_element_id(prefix, "frame-title"));
+            let ChromeKind::FrameTitle(plan) = &title.kind else {
+                panic!("resolved placement chrome must be the frame title")
+            };
+            assert_eq!(plan.text, SharedString::from("Hello"));
+            assert_eq!(plan.color, colors.muted_foreground);
+            assert_eq!(plan.font_size_rem, TITLE_FONT_SIZE_REM);
+            assert_eq!(plan.line_height_rem, TITLE_LINE_HEIGHT_REM);
+            assert_eq!(plan.anchor_logical, (rect.x, rect.y));
+        }
+    }
+
+    /// Construct a frame document inline (the live_update tests' shape):
+    /// a minimal envelope with a `page` root, used by the issue-#41
+    /// title overlay tests.
+    fn inline_frame(id: &str, title: Option<&str>) -> crate::Frame {
+        let title_field = title
+            .map(|title| format!(r#","title":"{title}""#))
+            .unwrap_or_default();
+        let doc = crate::document::Document::from_json(&format!(
+            r#"{{"Frame":{{"id":"{id}"{title_field},"theme":{{"name":"brand","mode":"light"}},"viewport":{{"preset":"desktop"}},"root":{{"id":"root","type":"page"}}}}}}"#
+        ))
+        .expect("parse frame document");
+        let crate::document::Document::Frame(frame) = doc else {
+            panic!("expected a Frame document")
+        };
+        *frame
+    }
+
+    /// Collect the frame title overlay texts of a built canvas, in tree
+    /// order.
+    fn title_texts_of(canvas: &CustomCanvas) -> Vec<String> {
+        canvas_root(canvas)
+            .children
+            .iter()
+            .filter_map(|child| match child {
+                ProtoNode::Chrome(c) => match &c.kind {
+                    ChromeKind::FrameTitle(plan) => Some(plan.text.to_string()),
+                    ChromeKind::LabelChip(_) => None,
+                },
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn prototype_content_title_overlay_falls_back_to_the_frame_id() {
+        // Issue #41: the overlay text is the frame meta title; an absent
+        // title falls back to the frame id (the
+        // `board_canvas::frame_title` rule the placement label shares).
+        use crate::{BoardMeta, ParentRef, Position};
+        let workspace = Workspace {
+            boards: vec![(
+                "main.board.json".into(),
+                Board {
+                    schema_version: None,
+                    meta: BoardMeta {
+                        id: "main".into(),
+                        title: None,
+                    },
+                    parent: ParentRef {
+                        project: "app".into(),
+                    },
+                    layout: None,
+                    grid: None,
+                    frames: vec![
+                        Placement {
+                            id: "p-titled".into(),
+                            frame: "titled.frame.json".into(),
+                            position: Position { x: 10, y: 20 },
+                            viewport: None,
+                            mode: None,
+                            state: None,
+                        },
+                        Placement {
+                            id: "p-untitled".into(),
+                            frame: "untitled.frame.json".into(),
+                            position: Position { x: 500, y: 20 },
+                            viewport: None,
+                            mode: None,
+                            state: None,
+                        },
+                    ],
+                },
+            )],
+            frames: vec![
+                (
+                    "titled.frame.json".into(),
+                    inline_frame("titled", Some("Titled Frame")),
+                ),
+                ("untitled.frame.json".into(), inline_frame("untitled", None)),
+            ],
+            ..Workspace::default()
+        };
+        let project = LoadedProject {
+            themes: crate::ThemeSet::new(&workspace.themes).expect("empty theme set"),
+            workspace,
+        };
+        let board = board_of(&project, "main.board.json");
+        let rects = super::super::board_canvas::placement_rects(&project.workspace, board);
+        assert!(rects.iter().all(|rect| rect.resolved));
+        let colors = gpui_kit::component::ColorTokens::light();
+        let canvas = with_test_registry("main.board.json", |scrolls| {
+            prototype_content(
+                &project,
+                board,
+                "main.board.json",
+                &rects,
+                1.0,
+                2000.0,
+                2000.0,
+                3,
+                &colors,
+                scrolls,
+            )
+        });
+        assert_eq!(
+            title_texts_of(&canvas),
+            vec!["Titled Frame".to_string(), "untitled".to_string()],
+            "meta title when present, frame id when absent"
+        );
+    }
+
+    #[test]
+    fn prototype_content_title_overlay_tracks_live_renames() {
+        // Issue #41 live path, content level: the overlay text derives
+        // from the CURRENT workspace frame at every build. The live-query
+        // path replaces the workspace frame and invalidates the caches
+        // (live_update's frame-event test proves the invalidation and
+        // the repaint set); the repaint rebuilds the content and the
+        // overlay carries the new title.
+        let mut project = example_project("hello_tabs_proto");
+        let board = board_of(&project, "hello.board.json").clone();
+        let rects = super::super::board_canvas::placement_rects(&project.workspace, &board);
+        let colors = gpui_kit::component::ColorTokens::light();
+        let build_titles = |project: &LoadedProject| {
+            let canvas = with_test_registry("hello.board.json", |scrolls| {
+                prototype_content(
+                    project,
+                    &board,
+                    "hello.board.json",
+                    &rects,
+                    1.0,
+                    2000.0,
+                    2000.0,
+                    7,
+                    &colors,
+                    scrolls,
+                )
+            });
+            title_texts_of(&canvas)
+        };
+        assert_eq!(build_titles(&project), vec!["Hello", "Hello"]);
+        // Simulate the live-rename application: apply_change replaces the
+        // workspace frame (a rename leaves the geometry untouched).
+        project
+            .workspace
+            .frames
+            .iter_mut()
+            .find(|(path, _)| path == "hello.frame.json")
+            .map(|(_, frame)| frame)
+            .unwrap()
+            .title = Some("Hello v2".to_string());
+        assert_eq!(build_titles(&project), vec!["Hello v2", "Hello v2"]);
     }
 
     #[test]
@@ -6673,6 +7173,9 @@ mod tests {
             )
         });
         let root = canvas_root(&canvas);
+        // Exactly one root child: the rect-only placement box. Issue #41:
+        // an unresolved placement gets NO frame title overlay (no frame
+        // document exists to title it; the label chip identifies it).
         assert_eq!(root.children.len(), 1);
         let ProtoNode::Box(b) = &root.children[0] else {
             panic!("placement child must be a box")
@@ -6693,7 +7196,9 @@ mod tests {
             panic!("rect-only placement must carry a chrome chip")
         };
         assert_eq!(chip.offset_screen, CHIP_ANCHOR_INSET_SCREEN);
-        let ChromeKind::LabelChip(plan) = &chip.kind;
+        let ChromeKind::LabelChip(plan) = &chip.kind else {
+            panic!("rect-only placement chrome must be the label chip")
+        };
         assert_eq!(plan.text, SharedString::from(rects[0].label.clone()));
         assert_eq!(plan.padding_rem, CHIP_PADDING_REM);
         assert_eq!(plan.font_size_rem, LABEL_FONT_SIZE_REM);
@@ -6895,7 +7400,10 @@ mod tests {
             )
         });
         let root = canvas_root(&canvas);
-        assert_eq!(root.children.len(), 1);
+        // The placement box plus its frame title overlay (issue #41:
+        // a hidden root is still a resolved placement, so it keeps its
+        // title).
+        assert_eq!(root.children.len(), 2);
         let ProtoNode::Box(placement) = &root.children[0] else {
             panic!("placement must be a box")
         };
@@ -6906,6 +7414,15 @@ mod tests {
         };
         assert!(group.path.ends_with("/content-empty"));
         assert!(group.children.is_empty());
+        // Issue #41: the title overlay follows the placement node and
+        // reads the frame's meta title ("Demo").
+        let ProtoNode::Chrome(title) = &root.children[1] else {
+            panic!("hidden-root placement must keep its frame title overlay")
+        };
+        let ChromeKind::FrameTitle(plan) = &title.kind else {
+            panic!("expected the frame title chrome kind")
+        };
+        assert_eq!(plan.text, SharedString::from("Demo"));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -7131,7 +7648,8 @@ mod tests {
         );
 
         // prototype_content level: the mixed board builds a canvas with
-        // BOTH placements in board order.
+        // BOTH placements in board order, each followed by its frame
+        // title overlay (issue #41).
         let canvas = with_test_registry("board.json", |scrolls| {
             prototype_content(
                 &project,
@@ -7147,12 +7665,12 @@ mod tests {
             )
         });
         let root = canvas_root(&canvas);
-        assert_eq!(root.children.len(), 2);
+        assert_eq!(root.children.len(), 4);
         let ProtoNode::Box(first) = &root.children[0] else {
             panic!("first placement must be a box")
         };
         assert!(first.path.contains("p-good"), "board order: {}", first.path);
-        let ProtoNode::Box(second) = &root.children[1] else {
+        let ProtoNode::Box(second) = &root.children[2] else {
             panic!("second placement must be a box")
         };
         assert!(
@@ -7160,6 +7678,17 @@ mod tests {
             "board order: {}",
             second.path
         );
+        // Issue #41: each resolved placement's title overlay is its next
+        // sibling and reads that frame's own meta title.
+        for (index, expected) in [(1usize, "Good"), (3usize, "Unsupported")] {
+            let ProtoNode::Chrome(title) = &root.children[index] else {
+                panic!("title overlay must be a chrome node")
+            };
+            let ChromeKind::FrameTitle(plan) = &title.kind else {
+                panic!("expected the frame title chrome kind")
+            };
+            assert_eq!(plan.text, SharedString::from(expected));
+        }
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -11633,6 +12162,127 @@ mod tests {
                 "duplicate text values must have distinct accesskit ids"
             );
             let _ = std::fs::remove_dir_all(&tmp);
+        }
+
+        /// Issue #41: a multi-frame board renders each frame's title
+        /// overlay above the placement — left-aligned with the frame's
+        /// left edge, bottom edge a constant screen gap above the frame's
+        /// top edge — and the title inserts NO hitbox (non-intercepting:
+        /// pointer/scroll gestures in the title area dispatch exactly as
+        /// if the title were not painted). Also proves the titles join
+        /// the synthetic a11y subtree.
+        #[gpui_kit::test]
+        async fn frame_titles_render_above_each_placement_without_intercepting_pointer(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            use gpui_kit::test::TestWindowExt as _;
+            let tmp = std::env::temp_dir().join(format!("proto-cc-titles-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&tmp);
+            write_mixed_project(&tmp);
+            let project = load_project_dir(&tmp);
+            let board = board_of(&project, "board.json");
+            let rects =
+                super::super::super::board_canvas::placement_rects(&project.workspace, board);
+            // Production geometry (mod.rs render_board_canvas): shift the
+            // rects into the virtual content bounds — one viewport of
+            // margin per side — so the titles above the top edge land
+            // inside the content root exactly like in production.
+            let vb = super::super::super::board_canvas::virtual_content_bounds(
+                &rects, 300.0, 200.0, 1.0,
+            );
+            let shifted: Vec<super::super::super::board_canvas::PlacementRect> = rects
+                .iter()
+                .map(|r| super::super::super::board_canvas::PlacementRect {
+                    x: r.x - vb.origin_x,
+                    y: r.y - vb.origin_y,
+                    ..r.clone()
+                })
+                .collect();
+            let colors = gpui_kit::component::ColorTokens::light();
+            let probe = Rc::new(Probe::default());
+            let canvas = with_test_registry("board.json", |scrolls| {
+                prototype_content(
+                    &project,
+                    board,
+                    "board.json",
+                    &shifted,
+                    1.0,
+                    vb.width,
+                    vb.height,
+                    5,
+                    &colors,
+                    scrolls,
+                )
+            })
+            .with_probe(probe.clone());
+            let (handle, _view) = open_host_canvas(cx, canvas).await;
+            let _ = std::fs::remove_dir_all(&tmp);
+            let mut viz = gpui_kit::VisualTestContext::from_window(handle, cx);
+            viz.simulate_accessibility_activation();
+            viz.update(|window, cx| window.render_frame(cx));
+
+            let screen = probe.screen_rects.borrow().clone();
+            let rect = |path: &str| {
+                screen
+                    .iter()
+                    .find(|(p, _)| p == path)
+                    .map(|(_, r)| *r)
+                    .unwrap_or_else(|| panic!("missing screen rect for {path}"))
+            };
+            let eps = 0.01;
+            for placement_id in ["p-good", "p-unsupported"] {
+                let id_prefix = placement_id_prefix(5, "board.json", placement_id);
+                let placement = rect(&format!("{id_prefix}/placement"));
+                let title_path = namespaced_element_id(&id_prefix, "frame-title");
+                let title = rect(&title_path);
+                // Left-aligned with the frame's left edge; bottom edge
+                // the constant screen gap above the frame's top edge.
+                assert!(
+                    (title.origin.x.as_f32() - placement.origin.x.as_f32()).abs() < eps,
+                    "title left-aligned with the frame: {title:?} vs {placement:?}"
+                );
+                let title_bottom = title.origin.y.as_f32() + title.size.height.as_f32();
+                assert!(
+                    (title_bottom - (placement.origin.y.as_f32() - TITLE_GAP_SCREEN)).abs() < eps,
+                    "title bottom sits above the frame top: {title:?} vs {placement:?}"
+                );
+                assert!(
+                    title.size.width.as_f32() > 0.0 && title.size.height.as_f32() > 0.0,
+                    "title hugs nonzero text: {title:?}"
+                );
+                // The title actually paints glyphs.
+                let glyphs = probe.painted_glyphs.borrow();
+                assert!(
+                    glyphs.iter().any(|g| g.path == title_path),
+                    "title glyphs painted for {title_path}"
+                );
+                // NON-INTERCEPTING: the title inserted no hitbox of its
+                // own, and its rect lies entirely outside the placement
+                // box — pointer events in the title area fall through to
+                // the board's own hitboxes exactly like empty canvas.
+                let hitboxes = probe.hitboxes.borrow();
+                assert!(
+                    !hitboxes.iter().any(|h| h.bounds == title),
+                    "the title must insert no hitbox: {title:?}"
+                );
+                assert!(
+                    title.intersect(&placement).is_empty(),
+                    "the title must not overlap the frame content: {title:?} vs {placement:?}"
+                );
+            }
+
+            // The titles join the synthetic a11y subtree (visible,
+            // nonempty labels), so assistive technology can identify the
+            // frames too.
+            let tree = read_a11y_tree(&mut viz);
+            let values: Vec<&str> = synthetic_labels(&tree)
+                .iter()
+                .map(|(_, node)| node["aria"]["value"].as_str().expect("label value"))
+                .collect();
+            assert!(
+                values.contains(&"Good") && values.contains(&"Unsupported"),
+                "frame titles exposed to a11y: {values:?}"
+            );
         }
 
         /// Phase 2: the production hook in `render_board_canvas` (mod.rs)

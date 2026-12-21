@@ -156,7 +156,7 @@ pub fn placement_rect(workspace: &Workspace, placement: &Placement) -> Placement
         },
         Some(frame) => {
             let (w, h) = effective_viewport(placement, frame).size();
-            let frame_name = frame.title.clone().unwrap_or_else(|| frame.id.clone());
+            let frame_name = frame_title(frame);
             PlacementRect {
                 id: placement.id.clone(),
                 x: placement.position.x as f32,
@@ -168,6 +168,17 @@ pub fn placement_rect(workspace: &Workspace, placement: &Placement) -> Placement
             }
         }
     }
+}
+
+/// The display title of a frame document (issue #41): the frame meta
+/// `title` when present, otherwise the frame `id`. This is the same
+/// title-or-id rule the placement canvas label has always used (see
+/// [`placement_rect`]), so the placement label, the frame title overlay
+/// and any other canvas chrome never disagree about a frame's name. An
+/// absent title falls back to the id; a present-but-empty title is used
+/// as-is, exactly like the placement label.
+pub fn frame_title(frame: &crate::Frame) -> &str {
+    frame.title.as_deref().unwrap_or(&frame.id)
 }
 
 /// One rectangle per placement of `board`, in board order.
@@ -453,6 +464,56 @@ mod tests {
     }
 
     #[test]
+    fn frame_title_uses_the_meta_title_and_falls_back_to_the_frame_id() {
+        // Issue #41: the title overlay text is the frame meta title; an
+        // absent title falls back to the frame id — the same rule the
+        // placement label has always used.
+        let project = example_project("hello_tabs_proto");
+        let (_, frame) = project
+            .workspace
+            .frames
+            .iter()
+            .find(|(path, _)| path == "hello.frame.json")
+            .unwrap();
+        assert_eq!(frame_title(frame), "Hello");
+        let mut untitled = frame.clone();
+        untitled.title = None;
+        assert_eq!(frame_title(&untitled), "hello");
+    }
+
+    #[test]
+    fn placement_rect_recompute_after_a_live_rename_carries_the_new_title() {
+        // Issue #41 live path, geometry level: a frame rename arrives via
+        // live query, `live_update::apply_change` replaces the workspace
+        // frame and invalidates the cached geometry (proven by
+        // live_update's frame-event test); the next render recomputes the
+        // rect against the updated workspace, so the label — and the
+        // title overlay built from the same frame — carry the new title.
+        let mut project = example_project("hello_tabs_proto");
+        let board = board_of(&project, "hello.board.json").clone();
+        let before = placement_rects(&project.workspace, &board);
+        assert_eq!(before[0].label, "hello-mobile · Hello · 390x844");
+        // Simulate the live-rename application: the workspace frame is
+        // replaced (position and viewport unchanged, so the geometry
+        // itself is stable across the rename).
+        project
+            .workspace
+            .frames
+            .iter_mut()
+            .find(|(path, _)| path == "hello.frame.json")
+            .map(|(_, frame)| frame)
+            .unwrap()
+            .title = Some("Hello v2".to_string());
+        let after = placement_rects(&project.workspace, &board);
+        assert_eq!(after[0].label, "hello-mobile · Hello v2 · 390x844");
+        assert_eq!(after[1].label, "hello-watch · Hello v2 · 396x484");
+        assert_eq!(
+            (after[0].x, after[0].y, after[0].w, after[0].h),
+            (before[0].x, before[0].y, before[0].w, before[0].h)
+        );
+    }
+
+    #[test]
     fn effective_theme_ref_takes_mode_from_the_placement_override() {
         let project = example_project("hello_tabs_proto");
         let (_, frame) = project
@@ -683,6 +744,25 @@ mod tests {
             assert!(
                 ratio >= MIN_LABEL_CONTRAST,
                 "chip pair contrast {ratio} below {MIN_LABEL_CONTRAST}"
+            );
+        }
+    }
+
+    #[test]
+    fn frame_title_muted_pair_meets_aa_in_both_app_palettes() {
+        // Issue #41: the title overlay paints the semantic
+        // `muted_foreground` token directly on the board canvas
+        // background (the semantic `background` token) — both app-chrome
+        // tokens, so the pairing is palette-controlled, never dependent
+        // on the IR fill underneath. Pin that both default palettes keep
+        // the small muted title text at WCAG AA contrast.
+        for colors in [ColorTokens::light(), ColorTokens::dark()] {
+            let muted: Rgba = colors.muted_foreground.into();
+            let background: Rgba = colors.background.into();
+            let ratio = contrast_ratio(muted, background);
+            assert!(
+                ratio >= MIN_LABEL_CONTRAST,
+                "muted title contrast {ratio} below {MIN_LABEL_CONTRAST}"
             );
         }
     }

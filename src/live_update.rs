@@ -1830,6 +1830,13 @@ mod tests {
 
     #[test]
     fn frame_event_invalidates_exactly_its_placements() {
+        // The update below changes ONLY the frame title — doubling as the
+        // issue-#41 live-title path proof: a rename arriving via live
+        // query must invalidate the cached geometry/plans and mark the
+        // placing boards for repaint, so the next render re-derives the
+        // placement labels and the frame title overlays from the replaced
+        // workspace frame (the content-level half is proven by
+        // canvas::custom_canvas's title-overlay tests).
         let mut index = fixture_index();
         let mut workspace = fixture_workspace();
         let mut cache = filled_cache();
