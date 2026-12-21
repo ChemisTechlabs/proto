@@ -77,9 +77,14 @@
 //! opacity, per-box border-inset overflow clipping and — since item 5 —
 //! INNER SCROLLING with native gpui-base scrollbars routed through the
 //! Wave A2 scroll router; text leaves support multiline
-//! content and font weight/family. No images, SVG, interactive
-//! primitives or component-instance expansion (instances render as
-//! identified placeholders). `NodePlan::Placeholder` converts to
+//! content and font weight/family. No images or SVG; the interactive
+//! primitives other than `button` (text_input, select, checkbox, radio,
+//! switch, slider) and overlays render as identified placeholders.
+//! Component instances expand in the shared planner (Wave 11) BEFORE
+//! conversion, and `button` plans as a box render plus its label text
+//! child or free children — both convert through the existing box/text
+//! arms below, so no new [`ProtoNode`] shapes or walker arms exist for
+//! them. `NodePlan::Placeholder` converts to
 //! identified content (never a silent skip), and a hidden root renders
 //! an empty placement. Conversion is TOTAL: the only `None` conversion
 //! result is `NodePlan::Hidden`, which the planner filters out of child
@@ -4060,6 +4065,113 @@ mod tests {
         assert_eq!(t.font_size.as_f32(), 20.0);
         assert_eq!(t.line_height.as_f32(), 30.0);
         assert_eq!(t.color, Hsla::from(gpui_kit::rgb(0x112233)));
+    }
+
+    #[test]
+    fn plan_to_proto_converts_a_button_box_with_its_label_child() {
+        // A button plans as a box render (kind Button) plus its synthetic
+        // label text child; conversion maps it through the EXISTING
+        // box/text arms — no new ProtoNode shapes or walker arms.
+        use super::super::frame_plan::{
+            BoxRender, NodeRender, PaintPlan, RenderKind, SizeSpec, TextRender,
+        };
+        use crate::primitives::{Align, Justify, Scroll};
+
+        let label = NodeRender {
+            node_path: "root/save/label".into(),
+            element_id: "save-label".into(),
+            kind: RenderKind::Text,
+            paint: PaintPlan {
+                color: Some(gpui_kit::rgb(0xffffff)),
+                ..Default::default()
+            },
+            width: SizeSpec::Hug,
+            height: SizeSpec::Hug,
+            min_width: None,
+            max_width: None,
+            min_height: None,
+            max_height: None,
+            text: Some(TextRender {
+                content: "Save".into(),
+                font_size: Some(13.5),
+                font_weight: Some(600.0),
+                line_height: Some(18.9),
+                font_family: None,
+            }),
+            layout: None,
+            stack: None,
+            children: vec![],
+        };
+        let button = NodeRender {
+            node_path: "root/save".into(),
+            element_id: "save".into(),
+            kind: RenderKind::Button,
+            paint: PaintPlan {
+                background: Some(super::super::presentation::Background::Color(
+                    gpui_kit::rgb(0x2f6fed),
+                )),
+                border: Some(BorderPaint {
+                    color: gpui_kit::rgb(0x2f6fed),
+                    width: 1.0,
+                    style: BorderLineStyle::Solid,
+                }),
+                radius: Some(5.0),
+                opacity: Some(0.55),
+                ..Default::default()
+            },
+            width: SizeSpec::Hug,
+            height: SizeSpec::Hug,
+            min_width: None,
+            max_width: None,
+            min_height: None,
+            max_height: None,
+            text: None,
+            layout: Some(BoxRender {
+                layout: Layout::Row,
+                scroll: Scroll::None,
+                gap: None,
+                padding: [8.0, 16.0, 8.0, 16.0],
+                margin: [0.0; 4],
+                align: Align::Center,
+                justify: Justify::Center,
+                wrap: false,
+                columns: vec![],
+                row_gap: None,
+                col_gap: None,
+            }),
+            stack: None,
+            children: vec![NodePlan::Node(label)],
+        };
+        let Some(ProtoNode::Box(b)) = plan_to_proto_in(&NodePlan::Node(button), &col_parent(), 1.0)
+        else {
+            panic!("expected a box");
+        };
+        assert_eq!(b.path, "root/save");
+        assert_eq!(
+            b.background,
+            Some(Background::from(
+                Hsla::from(gpui_kit::rgb(0x2f6fed)).opacity(0.55)
+            )),
+            "the disabled group opacity bakes into the painted colors"
+        );
+        let border = b.border.expect("border");
+        assert_eq!(border.logical_width, 1.0);
+        assert_eq!(b.radius, 5.0);
+        assert_eq!(b.style.flex_direction, FlexDirection::Row);
+        assert_eq!(b.style.padding.top, DefiniteLength::from(px(8.0)));
+        assert_eq!(b.style.padding.left, DefiniteLength::from(px(16.0)));
+        assert_eq!(b.children.len(), 1);
+        let ProtoNode::Text(t) = &b.children[0] else {
+            panic!("expected the label text child, got {:?}", b.children[0]);
+        };
+        assert_eq!(t.path, "root/save/label");
+        assert_eq!(t.content.as_str(), "Save");
+        assert_eq!(t.font_size.as_f32(), 13.5);
+        assert_eq!(
+            t.color,
+            Hsla::from(gpui_kit::rgb(0xffffff)).opacity(0.55),
+            "the label inherits the accumulated group opacity"
+        );
     }
 
     #[test]

@@ -46,9 +46,12 @@
 //! Unsupported or unresolved input never panics and never silently turns
 //! supported structural content into a rect-only label:
 //!
-//! - unsupported node types (interactive primitives, `image`, `overlay` —
-//!   Waves 12-13) render an identified placeholder and record
-//!   [`DiagnosticKind::UnsupportedNodeType`];
+//! - unsupported node types (the interactive primitives other than
+//!   `button` — `text_input`, `select`, `checkbox`, `radio`, `switch`,
+//!   `slider` — plus `image` and `overlay`, Waves 12-13) render an
+//!   identified placeholder and record
+//!   [`DiagnosticKind::UnsupportedNodeType`]; `button` plans as a real
+//!   box plus its label text or free children (see [`plan_button`]);
 //! - component instances (Wave 11) expand into their component subtree
 //!   ([`super::eval_components`]); an UNKNOWN component name keeps the
 //!   identified placeholder with [`DiagnosticKind::UnsupportedNodeType`],
@@ -72,9 +75,13 @@
 //!   declared positions are never clamped.
 //!
 //! Wave A2 (single-owner scroll routing) landed; Wave 11 frame
-//! states/breakpoints, Wave 12 (interactive
+//! states/breakpoints, Wave 12 (the remaining interactive
 //! primitives/select options) and Wave 13 (images/overlay/assets) are out
-//! of scope; the fallbacks above identify exactly that.
+//! of scope; the fallbacks above identify exactly that. `button` paints
+//! since the primitive-defaults step: its built-in base measures live in
+//! [`super::primitive_defaults`] and wire in as the bottom cascade layer
+//! ([`super::presentation`]) plus the planner layout defaulting
+//! ([`plan_button`]).
 
 use super::OwnerHitState;
 use super::diagnostics::{DiagnosticKind, RenderDiagnostic, RenderDiagnostics, join_node_path};
@@ -83,9 +90,10 @@ use super::eval_nodes::Visibility;
 use super::presentation::{
     Background, BorderLineStyle, ResolvedGradient, ResolvedStyle, ScrollbarVisibility,
 };
+use super::primitive_defaults::{self, PrimitiveLayoutDefaults};
 use crate::primitives::{
-    Align, ContainerProps, GridTrack, Justify, Layout, Measure, Number, Scroll, Size, Sizing,
-    Spacing, StackPosition, Token,
+    Align, ButtonProps, ContainerProps, GridTrack, Justify, Layout, Measure, Number, Scroll, Size,
+    Sizing, Spacing, StackPosition, Token,
 };
 use crate::primitives::{PrimitiveProps, Props};
 use crate::{Node, NodeType, Prop};
@@ -371,12 +379,16 @@ pub struct NodeRender {
     pub children: Vec<NodePlan>,
 }
 
-/// The renderable node kinds of Wave 9.
+/// The renderable node kinds. `Button` plans as a box (background /
+/// border / radius / opacity) plus its convenience label text child or
+/// its free children — the conversion in `custom_canvas` maps it through
+/// the existing box/text arms, so no new paint-tree shapes exist.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RenderKind {
     Page,
     Container,
     Text,
+    Button,
 }
 
 /// The plan of one node position: either a renderable node, an identified
@@ -631,14 +643,27 @@ fn plan_node_once(
             id_prefix,
             diags,
         ),
+        NodeType::Button => plan_button(
+            ctx,
+            node,
+            scope,
+            path,
+            &element_id,
+            parent,
+            scale,
+            &style,
+            paint,
+            id_prefix,
+            diags,
+        ),
         _ => {
             diags.push(RenderDiagnostic::new(
                 path,
                 Some(node.kind.clone()),
                 DiagnosticKind::UnsupportedNodeType,
                 format!(
-                    "`{}` has no renderer yet (interactive primitives, image and overlay are \
-                     Waves 12-13)",
+                    "`{}` has no renderer yet (the interactive primitives other than button, \
+                     image and overlay are Waves 12-13)",
                     node.kind
                 ),
             ));
@@ -960,6 +985,92 @@ fn empty_container_props() -> ContainerProps {
     serde_json::from_str("{}").expect("all container props fields are optional")
 }
 
+/// The shared box prop block (layout/scroll/spacing/grid + sizing) as
+/// field references, so `page`/`container` and the box interactive
+/// primitives (`button` today) plan through ONE code path
+/// ([`plan_box_like`]). Both prop structs generate these fields from the
+/// same `props_struct!` blocks (`box` + `sizing`), so the references are
+/// identical in name and type.
+struct BoxPropRefs<'a> {
+    layout: &'a Option<Prop<Layout>>,
+    scroll: &'a Option<Prop<Scroll>>,
+    gap: &'a Option<Prop<Token>>,
+    padding: &'a Option<Prop<Spacing>>,
+    margin: &'a Option<Prop<Spacing>>,
+    align: &'a Option<Prop<Align>>,
+    justify: &'a Option<Prop<Justify>>,
+    position: &'a Option<Prop<StackPosition>>,
+    columns: &'a Option<Prop<Vec<GridTrack>>>,
+    row_gap: &'a Option<Prop<Token>>,
+    col_gap: &'a Option<Prop<Token>>,
+    wrap: &'a Option<Prop<bool>>,
+    width: &'a Option<Prop<Size>>,
+    height: &'a Option<Prop<Size>>,
+    min_width: &'a Option<Prop<Measure>>,
+    max_width: &'a Option<Prop<Measure>>,
+    min_height: &'a Option<Prop<Measure>>,
+    max_height: &'a Option<Prop<Measure>>,
+}
+
+impl<'a> BoxPropRefs<'a> {
+    fn of_container(props: &'a ContainerProps) -> Self {
+        Self {
+            layout: &props.layout,
+            scroll: &props.scroll,
+            gap: &props.gap,
+            padding: &props.padding,
+            margin: &props.margin,
+            align: &props.align,
+            justify: &props.justify,
+            position: &props.position,
+            columns: &props.columns,
+            row_gap: &props.row_gap,
+            col_gap: &props.col_gap,
+            wrap: &props.wrap,
+            width: &props.width,
+            height: &props.height,
+            min_width: &props.min_width,
+            max_width: &props.max_width,
+            min_height: &props.min_height,
+            max_height: &props.max_height,
+        }
+    }
+
+    fn of_button(props: &'a ButtonProps) -> Self {
+        Self {
+            layout: &props.layout,
+            scroll: &props.scroll,
+            gap: &props.gap,
+            padding: &props.padding,
+            margin: &props.margin,
+            align: &props.align,
+            justify: &props.justify,
+            position: &props.position,
+            columns: &props.columns,
+            row_gap: &props.row_gap,
+            col_gap: &props.col_gap,
+            wrap: &props.wrap,
+            width: &props.width,
+            height: &props.height,
+            min_width: &props.min_width,
+            max_width: &props.max_width,
+            min_height: &props.min_height,
+            max_height: &props.max_height,
+        }
+    }
+}
+
+/// The documented `page`/`container` box defaults
+/// (docs/ir-primitives.md): column layout, stretch align, start justify,
+/// zero padding. Interactive primitives bring their own built-in
+/// defaults from [`super::primitive_defaults`].
+const CONTAINER_LAYOUT_DEFAULTS: PrimitiveLayoutDefaults = PrimitiveLayoutDefaults {
+    layout: Layout::Column,
+    align: Align::Stretch,
+    justify: Justify::Start,
+    padding: [0.0; 4],
+};
+
 /// Plan a `page`/`container` box node.
 #[allow(clippy::too_many_arguments)]
 fn plan_box(
@@ -999,26 +1110,70 @@ fn plan_box(
             };
         }
     };
+    let kind = match node_type {
+        NodeType::Page => RenderKind::Page,
+        _ => RenderKind::Container,
+    };
+    plan_box_like(
+        ctx,
+        node,
+        scope,
+        path,
+        element_id,
+        parent,
+        scale,
+        kind,
+        style,
+        paint,
+        BoxPropRefs::of_container(container),
+        CONTAINER_LAYOUT_DEFAULTS,
+        id_prefix,
+        diags,
+    )
+}
 
-    let layout =
-        eval_opt_prop(ctx, &container.layout, scope, path, diags).unwrap_or(Layout::Column);
-    let scroll = eval_opt_prop(ctx, &container.scroll, scope, path, diags).unwrap_or(Scroll::None);
-    let wrap = eval_opt_prop(ctx, &container.wrap, scope, path, diags).unwrap_or(false);
+/// The shared box planner: one node with the box prop block plans as a
+/// [`RenderKind`] box — layout/scroll/spacing/grid/sizing resolved from
+/// the props, the style cascade and the per-primitive layout defaults
+/// (`defaults` sit below the node props; a declared prop always wins,
+/// and `style.align`/`style.justify` still sit above the props). Children
+/// plan through [`plan_node_multi`] under the layout-derived parent
+/// context.
+#[allow(clippy::too_many_arguments)]
+fn plan_box_like(
+    ctx: &EvalContext,
+    node: &Node,
+    scope: &EvalScope,
+    path: &str,
+    element_id: &str,
+    parent: &ParentCtx,
+    scale: f32,
+    kind: RenderKind,
+    style: &ResolvedStyle,
+    paint: PaintPlan,
+    props: BoxPropRefs,
+    defaults: PrimitiveLayoutDefaults,
+    id_prefix: &str,
+    diags: &mut RenderDiagnostics,
+) -> NodePlan {
+    let layout = eval_opt_prop(ctx, props.layout, scope, path, diags).unwrap_or(defaults.layout);
+    let scroll = eval_opt_prop(ctx, props.scroll, scope, path, diags).unwrap_or(Scroll::None);
+    let wrap = eval_opt_prop(ctx, props.wrap, scope, path, diags).unwrap_or(false);
     // `style.align`/`style.justify` override the box props (the style
     // cascade is the later paint layer, docs/ir-styles.md §2). On a grid
     // they are identified below instead of silently ignoring them.
     let align_prop = style
         .align
-        .or(eval_opt_prop(ctx, &container.align, scope, path, diags));
+        .or(eval_opt_prop(ctx, props.align, scope, path, diags));
     let justify_prop = style
         .justify
-        .or(eval_opt_prop(ctx, &container.justify, scope, path, diags));
-    let align = align_prop.unwrap_or(Align::Stretch);
-    let justify = justify_prop.unwrap_or(Justify::Start);
+        .or(eval_opt_prop(ctx, props.justify, scope, path, diags));
+    let align = align_prop.unwrap_or(defaults.align);
+    let justify = justify_prop.unwrap_or(defaults.justify);
 
     // `position` is only meaningful inside a stack parent (validation
     // enforces this); outside one it is identified and ignored.
-    let position = eval_opt_prop(ctx, &container.position, scope, path, diags);
+    let position = eval_opt_prop(ctx, props.position, scope, path, diags);
     let stack = match parent {
         ParentCtx::Stack { stack_id } => {
             // Maintainer decision: only the stack node itself (Parent
@@ -1053,12 +1208,19 @@ fn plan_box(
         }
     };
 
-    let gap = plan_token_dimension(ctx, &container.gap, scope, path, scale, diags);
-    let padding = plan_spacing(ctx, &container.padding, scope, path, scale, diags);
-    let margin = plan_spacing(ctx, &container.margin, scope, path, scale, diags);
-    let columns = plan_tracks(ctx, &container.columns, scope, path, scale, diags);
-    let mut row_gap = plan_token_dimension(ctx, &container.row_gap, scope, path, scale, diags);
-    let mut col_gap = plan_token_dimension(ctx, &container.col_gap, scope, path, scale, diags);
+    let gap = plan_token_dimension(ctx, props.gap, scope, path, scale, diags);
+    // The built-in default padding applies only when the node declares
+    // NO padding prop; a declared-but-unresolvable ref keeps its
+    // diagnostic and zero edges, like every box.
+    let padding = if props.padding.is_some() {
+        plan_spacing(ctx, props.padding, scope, path, scale, diags)
+    } else {
+        defaults.padding.map(|v| scaled(v, scale))
+    };
+    let margin = plan_spacing(ctx, props.margin, scope, path, scale, diags);
+    let columns = plan_tracks(ctx, props.columns, scope, path, scale, diags);
+    let mut row_gap = plan_token_dimension(ctx, props.row_gap, scope, path, scale, diags);
+    let mut col_gap = plan_token_dimension(ctx, props.col_gap, scope, path, scale, diags);
 
     let mut layout = layout;
     if layout == Layout::Grid {
@@ -1081,7 +1243,7 @@ fn plan_box(
                 None,
                 DiagnosticKind::UnsupportedLayoutProp,
                 "`align`/`justify` are flex cross/main-axis props; on a `layout: \"grid\"` \
-                 container they are identified rather than silently ignored",
+                 box they are identified rather than silently ignored",
             ));
         }
     }
@@ -1096,12 +1258,12 @@ fn plan_box(
     }
 
     let fill_root = matches!(parent, ParentCtx::Viewport);
-    let width = plan_size(ctx, &container.width, scope, path, scale, fill_root, diags);
-    let height = plan_size(ctx, &container.height, scope, path, scale, fill_root, diags);
-    let min_width = plan_measure(ctx, &container.min_width, scope, path, scale, diags);
-    let max_width = plan_measure(ctx, &container.max_width, scope, path, scale, diags);
-    let min_height = plan_measure(ctx, &container.min_height, scope, path, scale, diags);
-    let max_height = plan_measure(ctx, &container.max_height, scope, path, scale, diags);
+    let width = plan_size(ctx, props.width, scope, path, scale, fill_root, diags);
+    let height = plan_size(ctx, props.height, scope, path, scale, fill_root, diags);
+    let min_width = plan_measure(ctx, props.min_width, scope, path, scale, diags);
+    let max_width = plan_measure(ctx, props.max_width, scope, path, scale, diags);
+    let min_height = plan_measure(ctx, props.min_height, scope, path, scale, diags);
+    let max_height = plan_measure(ctx, props.max_height, scope, path, scale, diags);
 
     let child_parent = match layout {
         Layout::Row => ParentCtx::Flex {
@@ -1142,10 +1304,7 @@ fn plan_box(
     NodePlan::Node(NodeRender {
         node_path: path.to_string(),
         element_id: element_id.to_string(),
-        kind: match node_type {
-            NodeType::Page => RenderKind::Page,
-            _ => RenderKind::Container,
-        },
+        kind,
         paint,
         width,
         height,
@@ -1169,6 +1328,179 @@ fn plan_box(
         }),
         stack,
         children,
+    })
+}
+
+/// A button props struct with every field absent (the empty-map
+/// sentinel case): a button node with no `props` key is all-defaults.
+fn empty_button_props() -> ButtonProps {
+    serde_json::from_str("{}").expect("all button props fields are optional")
+}
+
+/// Plan a `button` node: a box — background/border/radius/opacity from
+/// the resolved cascade, whose base layer is the built-in button
+/// defaults of [`super::primitive_defaults`] — plus its convenience
+/// label text child or its free children. Layout defaulting (row,
+/// align/justify center, 8px/16px padding) comes from
+/// [`primitive_defaults::BUTTON_LAYOUT_DEFAULTS`] below the node props;
+/// the node sizing props still apply (width hugs by default, `fill`
+/// stretches).
+///
+/// **Label-vs-children semantics (recorded decision — the normative
+/// spec, docs/ir-primitives.md `button`, leaves it open):** when the
+/// node declares children they paint (free composition) and the `label`
+/// prop is ignored — not even evaluated, so a broken ref in an ignored
+/// label stays silent; when it declares no children, `label` paints as
+/// a synthetic centered text child at `<button path>/label` carrying
+/// the button's resolved color and typography over the built-in label
+/// defaults; when neither is present the button paints an empty box
+/// with a [`DiagnosticKind::MissingPrimitiveContent`] diagnostic. A
+/// declared-but-unresolvable label ref keeps its own reference
+/// diagnostic and paints no label child. Declared children that all
+/// render hidden still count as declared children (no label fallback) —
+/// the author declared custom composition.
+#[allow(clippy::too_many_arguments)]
+fn plan_button(
+    ctx: &EvalContext,
+    node: &Node,
+    scope: &EvalScope,
+    path: &str,
+    element_id: &str,
+    parent: &ParentCtx,
+    scale: f32,
+    style: &ResolvedStyle,
+    paint: PaintPlan,
+    id_prefix: &str,
+    diags: &mut RenderDiagnostics,
+) -> NodePlan {
+    // Absent props parse as the empty-map sentinel (`Props::Component({})`,
+    // docs/ir.md §3); a button with no props is all-defaults.
+    let default_button: ButtonProps;
+    let button: &ButtonProps = match &node.props {
+        Props::Primitive(PrimitiveProps::Button(p)) => p,
+        Props::Component(map) if map.is_empty() => {
+            default_button = empty_button_props();
+            &default_button
+        }
+        _ => {
+            diags.push(RenderDiagnostic::new(
+                path,
+                Some(node.kind.clone()),
+                DiagnosticKind::UnsupportedNodeType,
+                format!("`{}` carries mismatched props", node.kind),
+            ));
+            return NodePlan::Placeholder {
+                element_id: element_id.to_string(),
+                label: format!("unsupported: {}", node.kind),
+            };
+        }
+    };
+
+    // The convenience label is decided up front (label-vs-children
+    // semantics above). The synthetic child reads the button's planned
+    // paint (post-cascade, scaled), so it is built before the paint
+    // moves into the box planner.
+    let label_child = if node.children.is_empty() {
+        match &button.label {
+            Some(prop) => ctx
+                .eval_prop(scope, prop, path, diags)
+                .map(|content| plan_button_label(ctx, content, path, scale, &paint, id_prefix)),
+            None => {
+                diags.push(RenderDiagnostic::new(
+                    path,
+                    Some(node.kind.clone()),
+                    DiagnosticKind::MissingPrimitiveContent,
+                    "button declares neither children nor a `label` prop; painting an empty box",
+                ));
+                None
+            }
+        }
+    } else {
+        // Children win: the label prop is ignored (not evaluated).
+        None
+    };
+
+    let mut plan = plan_box_like(
+        ctx,
+        node,
+        scope,
+        path,
+        element_id,
+        parent,
+        scale,
+        RenderKind::Button,
+        style,
+        paint,
+        BoxPropRefs::of_button(button),
+        primitive_defaults::BUTTON_LAYOUT_DEFAULTS,
+        id_prefix,
+        diags,
+    );
+    if let NodePlan::Node(render) = &mut plan
+        && let Some(child) = label_child
+    {
+        render.children.push(child);
+    }
+    plan
+}
+
+/// Build the synthetic convenience-label child of a button: a text leaf
+/// at `<button path>/label` carrying the button's resolved (post-
+/// cascade, scaled) color and typography, with the built-in label
+/// typography ([`primitive_defaults::BUTTON_LABEL_TYPOGRAPHY`]) as the
+/// per-key fallback — a class/local `typography` composite or
+/// `line-height` key always wins. The label hugs its content and the
+/// button's row/center/center layout centers it. No font family is
+/// defaulted: the system font applies unless the cascade set one (the
+/// `typography` composite requires a family, so the defaults do not
+/// fabricate one).
+fn plan_button_label(
+    ctx: &EvalContext,
+    content: String,
+    button_path: &str,
+    scale: f32,
+    button_paint: &PaintPlan,
+    id_prefix: &str,
+) -> NodePlan {
+    let label_path = join_node_path(button_path, "label");
+    let typo = button_paint.typography.clone().unwrap_or_default();
+    let defaults = primitive_defaults::BUTTON_LABEL_TYPOGRAPHY;
+    let font_size = typo.font_size.or(Some(scaled(defaults.font_size, scale)));
+    let font_weight = typo.font_weight.or(Some(defaults.font_weight));
+    let line_height = button_paint
+        .line_height
+        .or(typo.line_height)
+        .or(Some(scaled(defaults.line_height, scale)));
+    // The button cascade always resolves a label color (the built-in
+    // defaults set one per variant); the neutral text fallback is
+    // defense in depth only.
+    let color = button_paint
+        .color
+        .unwrap_or_else(|| ctx.default_text_color());
+    NodePlan::Node(NodeRender {
+        node_path: label_path.clone(),
+        element_id: namespaced_element_id(id_prefix, &label_path),
+        kind: RenderKind::Text,
+        paint: PaintPlan {
+            color: Some(color),
+            ..Default::default()
+        },
+        width: SizeSpec::Hug,
+        height: SizeSpec::Hug,
+        min_width: None,
+        max_width: None,
+        min_height: None,
+        max_height: None,
+        text: Some(TextRender {
+            content,
+            font_size,
+            font_weight,
+            line_height,
+            font_family: typo.font_family,
+        }),
+        layout: None,
+        stack: None,
+        children: Vec::new(),
     })
 }
 
@@ -1630,9 +1962,11 @@ mod tests {
         let (workspace, themes) = example_project("hello_tabs_proto");
         let mut frame = constructed_frame();
         let mut root = frame.root.clone();
+        // `text_input` is still unsupported (button paints since the
+        // primitive-defaults step).
         root.children = vec![parse_node(
-            r#"{ "id": "save", "type": "button",
-                 "props": { "button": { "label": "Save" } } }"#,
+            r#"{ "id": "email", "type": "text_input",
+                 "props": { "text_input": { "placeholder": "Email" } } }"#,
         )];
         frame.root = root;
         let ctx = EvalContext::new(&workspace, &themes, "constructed.frame.json", &frame, None);
@@ -1644,7 +1978,7 @@ mod tests {
         let NodePlan::Placeholder { label, .. } = &root.children[0] else {
             panic!("expected a placeholder, got {:?}", root.children[0]);
         };
-        assert_eq!(label, "unsupported: button");
+        assert_eq!(label, "unsupported: text_input");
         assert_eq!(diags.items()[0].kind(), DiagnosticKind::UnsupportedNodeType);
     }
 
@@ -3083,7 +3417,7 @@ mod tests {
         let (workspace, themes) = example_project("hello_tabs_proto");
         let frame = constructed_frame();
         let ctx = constructed_ctx(&workspace, &themes, &frame);
-        let node: Node = parse_node(r#"{ "id": "bad", "type": "button" }"#);
+        let node: Node = parse_node(r#"{ "id": "bad", "type": "text_input" }"#);
         let mut diags = RenderDiagnostics::new();
         let scope = EvalScope::new();
         let prefix = placement_id_prefix(0, "hello.board.json", "hello-mobile");
@@ -3359,6 +3693,511 @@ mod tests {
         assert_eq!(light.color, Some(FALLBACK_TEXT_COLOR));
         assert_eq!(dark.color, Some(FALLBACK_TEXT_COLOR));
         assert_eq!(light.color, dark.color);
+    }
+
+    // -- Buttons: built-in primitive defaults + label painting ---------------
+
+    #[test]
+    fn button_plans_a_box_with_its_convenience_label() {
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let frame = component_frame(
+            &[],
+            &[],
+            &[parse_node(
+                r#"{ "id": "save", "type": "button",
+                     "props": { "button": { "label": "Save", "variant": "primary" } } }"#,
+            )],
+        );
+        let ctx = constructed_ctx(&workspace, &themes, &frame);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "p", &mut diags);
+        let button = find_render(&plan, "root/save").expect("button plans");
+        // Layout defaults: row, center/center, 8px/16px padding; hug sizing.
+        assert_eq!(button.kind, RenderKind::Button);
+        let layout = button.layout.as_ref().expect("box layout");
+        assert_eq!(layout.layout, Layout::Row);
+        assert_eq!(layout.align, Align::Center);
+        assert_eq!(layout.justify, Justify::Center);
+        assert_eq!(layout.padding, [8.0, 16.0, 8.0, 16.0]);
+        assert_eq!(button.width, SizeSpec::Hug);
+        assert_eq!(button.height, SizeSpec::Hug);
+        // Variant colors resolve through the frame theme when the token
+        // exists: the hello_tabs brand theme defines $color.primary as
+        // #4f46e5 — NOT the #2f6fed literal fallback.
+        assert_eq!(
+            button.paint.background,
+            Some(Background::Color(rgb(0x4f46e5)))
+        );
+        let border = button.paint.border.as_ref().expect("border");
+        assert_eq!(border.color, rgb(0x4f46e5));
+        assert_eq!(border.width, 1.0);
+        assert_eq!(border.style, BorderLineStyle::Solid);
+        // Absent optional default tokens take the literal fallbacks
+        // silently: this theme defines neither $color.on-accent nor
+        // $radius.sm.
+        assert_eq!(button.paint.color, Some(rgb(0xffffff)));
+        assert_eq!(button.paint.radius, Some(5.0));
+        assert_eq!(button.paint.opacity, None);
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+        // The label paints as a synthetic centered text child carrying
+        // the button's resolved color and the built-in typography.
+        assert_eq!(button.children.len(), 1);
+        let NodePlan::Node(label) = &button.children[0] else {
+            panic!("expected the label child, got {:?}", button.children[0]);
+        };
+        assert_eq!(label.node_path, "root/save/label");
+        assert_eq!(label.kind, RenderKind::Text);
+        let text = label.text.as_ref().expect("label text");
+        assert_eq!(text.content, "Save");
+        assert_eq!(text.font_size, Some(13.5));
+        assert_eq!(text.font_weight, Some(600.0));
+        assert_eq!(text.line_height, Some(18.9));
+        assert_eq!(label.paint.color, Some(rgb(0xffffff)));
+    }
+
+    #[test]
+    fn button_without_matching_theme_tokens_uses_the_literal_fallbacks() {
+        // No variant = the CSS .btn default look. The hello_tabs brand
+        // theme defines none of $color.surface-alt / $border.strong /
+        // $color.text, so every key takes its literal fallback — silently.
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let frame = component_frame(
+            &[],
+            &[],
+            &[parse_node(
+                r#"{ "id": "b", "type": "button",
+                     "props": { "button": { "label": "Default" } } }"#,
+            )],
+        );
+        let ctx = constructed_ctx(&workspace, &themes, &frame);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "p", &mut diags);
+        let button = find_render(&plan, "root/b").expect("button plans");
+        assert_eq!(
+            button.paint.background,
+            Some(Background::Color(rgb(0xeef1f5)))
+        );
+        let border = button.paint.border.as_ref().expect("border");
+        assert_eq!(border.color, rgb(0xb9c2cd));
+        assert_eq!(border.width, 1.0);
+        assert_eq!(button.paint.color, Some(rgb(0x1d2733)));
+        assert_eq!(button.paint.radius, Some(5.0));
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+    }
+
+    #[test]
+    fn button_variant_colors_map_per_variant() {
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let frame = component_frame(
+            &[],
+            &[],
+            &[
+                parse_node(
+                    r#"{ "id": "sec", "type": "button",
+                         "props": { "button": { "label": "S", "variant": "secondary" } } }"#,
+                ),
+                parse_node(
+                    r#"{ "id": "ghost", "type": "button",
+                         "props": { "button": { "label": "G", "variant": "ghost" } } }"#,
+                ),
+            ],
+        );
+        let ctx = constructed_ctx(&workspace, &themes, &frame);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "p", &mut diags);
+        // Secondary: $color.surface EXISTS in this theme (#ffffff);
+        // $border.strong and $color.text are absent → literal fallbacks.
+        let secondary = find_render(&plan, "root/sec").expect("secondary plans");
+        assert_eq!(
+            secondary.paint.background,
+            Some(Background::Color(rgb(0xffffff)))
+        );
+        assert_eq!(
+            secondary.paint.border.as_ref().expect("border").color,
+            rgb(0xb9c2cd)
+        );
+        assert_eq!(secondary.paint.color, Some(rgb(0x1d2733)));
+        // Ghost: literal transparent background and border (no token
+        // refs); the label color follows $color.primary (#4f46e5 here).
+        let ghost = find_render(&plan, "root/ghost").expect("ghost plans");
+        assert_eq!(
+            ghost.paint.background,
+            Some(Background::Color(rgba(0x00000000)))
+        );
+        let ghost_border = ghost.paint.border.as_ref().expect("border");
+        assert_eq!(ghost_border.color, rgba(0x00000000));
+        assert_eq!(ghost_border.width, 1.0);
+        assert_eq!(ghost.paint.color, Some(rgb(0x4f46e5)));
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+    }
+
+    #[test]
+    fn disabled_button_paints_group_opacity() {
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let mut frame = component_frame(
+            &[],
+            &[],
+            &[
+                // Prop path.
+                parse_node(
+                    r#"{ "id": "prop", "type": "button",
+                         "props": { "button": { "label": "P", "disabled": true } } }"#,
+                ),
+                // Binding path, resolving true.
+                parse_node(
+                    r#"{ "id": "bound-true", "type": "button",
+                         "props": { "button": { "label": "T" } },
+                         "bindings": { "disabled": "@ui.open" } }"#,
+                ),
+                // Binding path, resolving false.
+                parse_node(
+                    r#"{ "id": "bound-false", "type": "button",
+                         "props": { "button": { "label": "F" } },
+                         "bindings": { "disabled": "@ui.closed" } }"#,
+                ),
+                // Bindings win over prop literals: prop true, binding false.
+                parse_node(
+                    r#"{ "id": "binding-wins", "type": "button",
+                         "props": { "button": { "label": "W", "disabled": true } },
+                         "bindings": { "disabled": "@ui.closed" } }"#,
+                ),
+            ],
+        );
+        frame.state.insert(
+            "ui.closed".to_string(),
+            crate::StateVar {
+                kind: "bool".into(),
+                default: IrValue::Bool(false),
+            },
+        );
+        let ctx = constructed_ctx(&workspace, &themes, &frame);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "p", &mut diags);
+        assert_eq!(
+            find_render(&plan, "root/prop")
+                .expect("prop plans")
+                .paint
+                .opacity,
+            Some(0.55)
+        );
+        assert_eq!(
+            find_render(&plan, "root/bound-true")
+                .expect("bound-true plans")
+                .paint
+                .opacity,
+            Some(0.55)
+        );
+        assert_eq!(
+            find_render(&plan, "root/bound-false")
+                .expect("bound-false plans")
+                .paint
+                .opacity,
+            None
+        );
+        assert_eq!(
+            find_render(&plan, "root/binding-wins")
+                .expect("binding-wins plans")
+                .paint
+                .opacity,
+            None,
+            "the disabled binding wins over the prop literal"
+        );
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+    }
+
+    #[test]
+    fn button_children_win_over_the_label() {
+        // Free composition: the declared child paints and the label prop
+        // is ignored — NOT evaluated, so its broken ref stays silent.
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let frame = component_frame(
+            &[],
+            &[],
+            &[parse_node(
+                r#"{ "id": "b", "type": "button",
+                     "props": { "button": { "label": "@nope.label" } },
+                     "children": [
+                       { "id": "icon", "type": "text",
+                         "props": { "text": { "content": "X" } } }
+                     ] }"#,
+            )],
+        );
+        let ctx = constructed_ctx(&workspace, &themes, &frame);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "p", &mut diags);
+        let button = find_render(&plan, "root/b").expect("button plans");
+        assert_eq!(button.kind, RenderKind::Button);
+        assert_eq!(button.children.len(), 1, "only the declared child paints");
+        let NodePlan::Node(child) = &button.children[0] else {
+            panic!();
+        };
+        assert_eq!(child.node_path, "root/b/icon");
+        assert_eq!(child.text.as_ref().expect("text").content, "X");
+        assert!(
+            diags.is_empty(),
+            "the ignored label ref is never evaluated: {:?}",
+            diags.items()
+        );
+    }
+
+    #[test]
+    fn button_without_children_or_label_paints_an_empty_box_with_a_diagnostic() {
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let frame = component_frame(
+            &[],
+            &[],
+            &[
+                // No props key at all (the empty-map sentinel).
+                parse_node(r#"{ "id": "empty", "type": "button" }"#),
+                // A declared-but-unresolvable label ref: its own reference
+                // diagnostic, no MissingPrimitiveContent.
+                parse_node(
+                    r#"{ "id": "broken", "type": "button",
+                         "props": { "button": { "label": "@nope.label" } } }"#,
+                ),
+            ],
+        );
+        let ctx = constructed_ctx(&workspace, &themes, &frame);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "p", &mut diags);
+        let empty = find_render(&plan, "root/empty").expect("empty button plans");
+        assert_eq!(empty.kind, RenderKind::Button);
+        assert!(empty.children.is_empty());
+        let broken = find_render(&plan, "root/broken").expect("broken button plans");
+        assert!(broken.children.is_empty());
+        let missing = diags.of_kind(DiagnosticKind::MissingPrimitiveContent);
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].node_path(), "root/empty");
+        assert_eq!(
+            diags.of_kind(DiagnosticKind::UnresolvedReference).len(),
+            1,
+            "only the broken label ref: {:?}",
+            diags.items()
+        );
+    }
+
+    #[test]
+    fn button_class_overrides_the_built_in_defaults_per_key() {
+        // A class merges ABOVE the built-in defaults per key: the
+        // btn-danger class repaints background/border/color, while the
+        // radius (the class sets none) keeps the built-in default.
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let frame = component_frame(
+            &[],
+            &[(
+                "btn-danger",
+                r##"{"style": {"background": "#d64545",
+                              "border": {"color": "#d64545", "width": "1px", "style": "solid"},
+                              "color": "#ffffff"}}"##,
+            )],
+            &[parse_node(
+                r#"{ "id": "del", "type": "button", "class": ["btn-danger"],
+                     "props": { "button": { "label": "Delete", "variant": "primary" } } }"#,
+            )],
+        );
+        let ctx = constructed_ctx(&workspace, &themes, &frame);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "p", &mut diags);
+        let button = find_render(&plan, "root/del").expect("button plans");
+        assert_eq!(
+            button.paint.background,
+            Some(Background::Color(rgb(0xd64545))),
+            "the class beats the primary default (#4f46e5 in this theme)"
+        );
+        assert_eq!(
+            button.paint.border.as_ref().expect("border").color,
+            rgb(0xd64545)
+        );
+        assert_eq!(button.paint.color, Some(rgb(0xffffff)));
+        assert_eq!(
+            button.paint.radius,
+            Some(5.0),
+            "keys the class does not set keep the built-in default"
+        );
+        let NodePlan::Node(label) = &button.children[0] else {
+            panic!();
+        };
+        assert_eq!(label.paint.color, Some(rgb(0xffffff)));
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+    }
+
+    #[test]
+    fn button_padding_default_vs_explicit_node_padding() {
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let frame = component_frame(
+            &[],
+            &[],
+            &[
+                parse_node(
+                    r#"{ "id": "default", "type": "button",
+                         "props": { "button": { "label": "D" } } }"#,
+                ),
+                parse_node(
+                    r#"{ "id": "all", "type": "button",
+                         "props": { "button": { "label": "A", "padding": "$space.4" } } }"#,
+                ),
+                parse_node(
+                    r#"{ "id": "edges", "type": "button",
+                         "props": { "button": { "label": "E",
+                                "padding": ["$space.2", "$space.4"] } } }"#,
+                ),
+            ],
+        );
+        let ctx = constructed_ctx(&workspace, &themes, &frame);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "p", &mut diags);
+        let padding_of = |path: &str| {
+            find_render(&plan, path)
+                .and_then(|render| render.layout.as_ref())
+                .map(|layout| layout.padding)
+        };
+        assert_eq!(padding_of("root/default"), Some([8.0, 16.0, 8.0, 16.0]));
+        // $space.4 = 16px and $space.2 = 8px in the hello_tabs brand theme.
+        assert_eq!(padding_of("root/all"), Some([16.0; 4]));
+        assert_eq!(padding_of("root/edges"), Some([8.0, 16.0, 8.0, 16.0]));
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+    }
+
+    #[test]
+    fn button_sizing_props_still_apply() {
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let frame = component_frame(
+            &[],
+            &[],
+            &[parse_node(
+                r#"{ "id": "block", "type": "button",
+                     "props": { "button": { "label": "Full",
+                                "width": { "mode": "fill" },
+                                "height": { "mode": "fixed", "value": 40 } } } }"#,
+            )],
+        );
+        let ctx = constructed_ctx(&workspace, &themes, &frame);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "p", &mut diags);
+        let button = find_render(&plan, "root/block").expect("button plans");
+        assert_eq!(button.width, SizeSpec::Fill);
+        assert_eq!(button.height, SizeSpec::Fixed(40.0));
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+    }
+
+    #[test]
+    fn catalog_fixture_buttons_plan_with_variant_colors_and_disabled_opacity() {
+        // Proof over the real fixture: the sec-buttons demo buttons plan
+        // as boxes with their variant colors (theme-resolved) and the
+        // disabled buttons carry the 0.55 group opacity.
+        let (workspace, themes) = example_project("component_catalog_proto");
+        let frame = frame_of(&workspace, "catalog.frame.json");
+        let ctx = EvalContext::new(&workspace, &themes, "catalog.frame.json", frame, None);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "catalog", &mut diags);
+
+        // No button may stay an unsupported placeholder.
+        let unsupported = diags.of_kind(DiagnosticKind::UnsupportedNodeType);
+        assert!(
+            unsupported
+                .iter()
+                .all(|d| !d.message().contains("`button`")),
+            "buttons must plan: {:?}",
+            unsupported.iter().map(|d| d.message()).collect::<Vec<_>>()
+        );
+
+        let variants = "root/main/content/sec-buttons/d-variants/d-variants-body";
+        // Primary: background and border $color.primary (#2f6fed), label
+        // $color.on-accent (#ffffff), radius $radius.sm (5px).
+        let primary = find_render(&plan, &format!("{variants}/d-variants-b1")).expect("primary");
+        assert_eq!(
+            primary.paint.background,
+            Some(Background::Color(rgb(0x2f6fed)))
+        );
+        let border = primary.paint.border.as_ref().expect("border");
+        assert_eq!(border.color, rgb(0x2f6fed));
+        assert_eq!(border.width, 1.0);
+        assert_eq!(primary.paint.color, Some(rgb(0xffffff)));
+        assert_eq!(primary.paint.radius, Some(5.0));
+        assert_eq!(primary.paint.opacity, None);
+        assert_eq!(primary.kind, RenderKind::Button);
+        let NodePlan::Node(label) = &primary.children[0] else {
+            panic!("expected the label child");
+        };
+        assert_eq!(label.text.as_ref().expect("text").content, "Primary");
+        assert_eq!(label.text.as_ref().expect("text").font_size, Some(13.5));
+        assert_eq!(label.paint.color, Some(rgb(0xffffff)));
+
+        // Secondary: background $color.surface, border $border.strong,
+        // label $color.text.
+        let secondary =
+            find_render(&plan, &format!("{variants}/d-variants-b2")).expect("secondary");
+        assert_eq!(
+            secondary.paint.background,
+            Some(Background::Color(rgb(0xffffff)))
+        );
+        assert_eq!(
+            secondary.paint.border.as_ref().expect("border").color,
+            rgb(0xb9c2cd)
+        );
+        assert_eq!(secondary.paint.color, Some(rgb(0x1d2733)));
+
+        // Ghost: transparent background and border, label $color.primary.
+        let ghost = find_render(&plan, &format!("{variants}/d-variants-b3")).expect("ghost");
+        assert_eq!(
+            ghost.paint.background,
+            Some(Background::Color(rgba(0x00000000)))
+        );
+        assert_eq!(
+            ghost.paint.border.as_ref().expect("border").color,
+            rgba(0x00000000)
+        );
+        assert_eq!(ghost.paint.color, Some(rgb(0x2f6fed)));
+
+        // No variant (the CSS .btn default): background $color.surface-alt,
+        // border $border.strong, label $color.text.
+        let default = find_render(&plan, &format!("{variants}/d-variants-b6")).expect("default");
+        assert_eq!(
+            default.paint.background,
+            Some(Background::Color(rgb(0xeef1f5)))
+        );
+        assert_eq!(
+            default.paint.border.as_ref().expect("border").color,
+            rgb(0xb9c2cd)
+        );
+        assert_eq!(default.paint.color, Some(rgb(0x1d2733)));
+
+        // The btn-danger CLASS merges above the no-variant defaults.
+        let danger = find_render(&plan, &format!("{variants}/d-variants-b4")).expect("danger");
+        assert_eq!(
+            danger.paint.background,
+            Some(Background::Color(rgb(0xd64545)))
+        );
+        assert_eq!(danger.paint.color, Some(rgb(0xffffff)));
+
+        // The btn-sm CLASS typography ($type.caption: 12px/600/16px) beats
+        // the built-in 13.5px/18.9px label defaults on the label child.
+        let small = find_render(
+            &plan,
+            "root/main/content/sec-buttons/d-sizes/d-sizes-body/d-sizes-b1",
+        )
+        .expect("small button");
+        let NodePlan::Node(small_label) = &small.children[0] else {
+            panic!("expected the label child");
+        };
+        let small_text = small_label.text.as_ref().expect("text");
+        assert_eq!(small_text.font_size, Some(12.0));
+        assert_eq!(small_text.line_height, Some(16.0));
+
+        // Disabled buttons (prop path) carry the 0.55 group opacity.
+        let states = "root/main/content/sec-buttons/d-states/d-states-body";
+        let disabled_primary =
+            find_render(&plan, &format!("{states}/row/d-states-b1")).expect("disabled primary");
+        assert_eq!(disabled_primary.paint.opacity, Some(0.55));
+        let disabled_secondary =
+            find_render(&plan, &format!("{states}/row/d-states-b2")).expect("disabled secondary");
+        assert_eq!(disabled_secondary.paint.opacity, Some(0.55));
+        let ghost_disabled = find_render(
+            &plan,
+            "root/main/content/sec-forms/d-form/d-form-body/form-actions/ghost-disabled",
+        )
+        .expect("ghost disabled");
+        assert_eq!(ghost_disabled.paint.opacity, Some(0.55));
     }
 
     // -- Item 5: canvas scroll metrics override (Wave A2 router) --

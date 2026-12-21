@@ -45,8 +45,10 @@
 //! [`super::eval_components`]: it resolves the instance props in the
 //! instance's scope and enters an expansion scope (props + chain) through
 //! [`EvalScope::enter_expansion`]. Frame states and breakpoints remain
-//! Wave 11 work; select option rendering and interactive primitives are
-//! Wave 12. This module does not claim them.
+//! Wave 11 work; select option rendering and the remaining interactive
+//! primitives are Wave 12 — `button` paints since the primitive-defaults
+//! step (built-in base measures in [`super::primitive_defaults`], planned
+//! in [`super::frame_plan`]). This module does not claim them.
 
 use super::board_canvas;
 use super::diagnostics::{

@@ -27,7 +27,9 @@
 //!
 //! Frame states and breakpoints remain Wave 11 work; component instance
 //! expansion (Wave 11) lives in [`super::eval_components`]; select option
-//! rendering and interactive primitives are Wave 12.
+//! rendering and the remaining interactive primitives are Wave 12 —
+//! `button` paints since the primitive-defaults step, and its disabled
+//! opacity reads the [`InitialControlState`] resolved here.
 
 use super::diagnostics::{DiagnosticKind, RenderDiagnostic, RenderDiagnostics};
 use super::eval::{EvalContext, EvalScope, RepeatItem};

@@ -99,6 +99,11 @@ pub enum DiagnosticKind {
     /// `justify` on a `grid` container): identified instead of silently
     /// ignored; the normative grid documentation is unchanged.
     UnsupportedLayoutProp,
+    /// An interactive primitive declares neither children nor its
+    /// convenience `label` prop: it paints an empty box (the label-vs-
+    /// children semantics are recorded at the planner, e.g.
+    /// `frame_plan::plan_button`).
+    MissingPrimitiveContent,
     /// DEFENSIVE totality guard of the custom canvas engine (the sole
     /// canvas content engine since the legacy Div emitter was removed):
     /// plan-to-canvas conversion is total — the only `None` conversion
@@ -145,6 +150,7 @@ impl DiagnosticKind {
             DiagnosticKind::UnsupportedBorderStyle => "unsupported-border-style",
             DiagnosticKind::UnsupportedGradientPaint => "unsupported-gradient-paint",
             DiagnosticKind::UnsupportedLayoutProp => "unsupported-layout-prop",
+            DiagnosticKind::MissingPrimitiveContent => "missing-primitive-content",
             DiagnosticKind::PrototypeUnsupported => "unsupported-placement-root",
         }
     }

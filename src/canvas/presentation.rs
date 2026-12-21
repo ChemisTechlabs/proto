@@ -40,8 +40,9 @@
 //! # Cascade and fallbacks
 //!
 //! [`EvalContext::resolve_style`] implements the documented cascade
-//! (docs/ir-styles.md §2): base (empty — primitive built-in defaults are
-//! Wave 9's per-primitive concern) < frame classes **in the node's listed
+//! (docs/ir-styles.md §2): **primitive built-in defaults**
+//! ([`super::primitive_defaults`] — the base layer, `button` today; empty
+//! for every other node type) < frame classes **in the node's listed
 //! order** < local `style` < the node's `style.<key>` data-driven paint
 //! bindings (docs/ir-data-events.md §1), merging optional fields per key.
 //! The binding layer sits on top because a binding drives the key at
@@ -69,15 +70,18 @@
 //! scope. Component instance expansion (Wave 11) lives in
 //! [`super::eval_components`] and feeds this cascade the merged root node;
 //! frame states/breakpoints remain Wave 11 work; select option rendering
-//! and interactive primitives are Wave 12.
+//! and the remaining interactive primitives (text_input, select,
+//! checkbox, radio, switch, slider) are Wave 12 — `button` now paints
+//! through the built-in defaults of [`super::primitive_defaults`].
 
 use super::board_canvas::parse_hex_color;
 use super::diagnostics::{DiagnosticKind, RenderDiagnostic, RenderDiagnostics};
 use super::eval::EvalContext;
 use super::eval_nodes::{InitialControlState, Visibility};
-use crate::primitives::{Align, Justify};
+use super::primitive_defaults;
+use crate::primitives::{Align, Justify, PrimitiveProps, Props};
 use crate::style::Style;
-use crate::{IrValue, Node};
+use crate::{IrValue, Node, NodeType};
 use gpui_kit::Rgba;
 use std::collections::BTreeMap;
 
@@ -223,6 +227,10 @@ impl<'a> EvalContext<'a> {
     /// and [`InitialControlState`] in one pass. Wave 9 calls this per node
     /// and renders the result (or an identified placeholder) without ever
     /// hitting a panic on malformed or unresolved IR.
+    ///
+    /// The initial control state is computed FIRST and feeds the style
+    /// cascade: the primitive built-in defaults base layer reads it (the
+    /// disabled button opacity), so no binding is evaluated twice.
     pub fn present_node(
         &self,
         node: &Node,
@@ -230,19 +238,29 @@ impl<'a> EvalContext<'a> {
         node_path: &str,
         diags: &mut RenderDiagnostics,
     ) -> NodePresentation {
+        let visibility = self.eval_visibility(node, scope, node_path, diags);
+        let control = self.initial_control_state(node, scope, node_path, diags);
+        let style = self.resolve_style_with_control(node, scope, node_path, &control, diags);
         NodePresentation {
-            visibility: self.eval_visibility(node, scope, node_path, diags),
-            style: self.resolve_style(node, scope, node_path, diags),
-            control: self.initial_control_state(node, scope, node_path, diags),
+            visibility,
+            style,
+            control,
         }
     }
 
-    /// Resolve `node.style` through the documented cascade: frame classes
-    /// in the node's listed order, then the local style, then the node's
-    /// `style.<key>` data-driven paint bindings, merging optional fields
-    /// per key. A layer value that fails to resolve records a diagnostic
-    /// and leaves the previous cascade value in place. Unknown class names
-    /// record [`DiagnosticKind::UnknownClass`] and are skipped.
+    /// Resolve `node.style` through the documented cascade: the primitive
+    /// built-in defaults base layer ([`super::primitive_defaults`], empty
+    /// for non-interactive nodes), then frame classes in the node's listed
+    /// order, then the local style, then the node's `style.<key>`
+    /// data-driven paint bindings, merging optional fields per key. A
+    /// layer value that fails to resolve records a diagnostic and leaves
+    /// the previous cascade value in place. Unknown class names record
+    /// [`DiagnosticKind::UnknownClass`] and are skipped.
+    ///
+    /// This entry point resolves the initial control state itself (the
+    /// defaults base reads it); [`present_node`](Self::present_node) uses
+    /// [`resolve_style_with_control`](Self::resolve_style_with_control)
+    /// directly so the control state is evaluated exactly once per node.
     ///
     /// Cascade position of the `style.*` bindings (recorded decision):
     /// docs/ir-styles.md §2 fixes the static cascade "theme defaults <
@@ -266,7 +284,22 @@ impl<'a> EvalContext<'a> {
         node_path: &str,
         diags: &mut RenderDiagnostics,
     ) -> ResolvedStyle {
-        let mut out = ResolvedStyle::default();
+        let control = self.initial_control_state(node, scope, node_path, diags);
+        self.resolve_style_with_control(node, scope, node_path, &control, diags)
+    }
+
+    /// The cascade with an already-resolved [`InitialControlState`] (see
+    /// [`resolve_style`](Self::resolve_style)). The first layer is the
+    /// primitive built-in defaults base.
+    pub(crate) fn resolve_style_with_control(
+        &self,
+        node: &Node,
+        scope: &super::eval::EvalScope,
+        node_path: &str,
+        control: &InitialControlState,
+        diags: &mut RenderDiagnostics,
+    ) -> ResolvedStyle {
+        let mut out = self.primitive_defaults_base(node, scope, node_path, control, diags);
         for class_name in &node.class {
             match self.frame.classes.get(class_name) {
                 Some(class) => {
@@ -283,6 +316,48 @@ impl<'a> EvalContext<'a> {
         self.apply_style_layer(&mut out, &node.style, scope, node_path, diags);
         self.apply_style_bindings(&mut out, node, scope, node_path, diags);
         out
+    }
+
+    /// The bottom cascade layer: the built-in defaults of the node's
+    /// primitive ([`super::primitive_defaults`]). `button` is the first
+    /// interactive primitive with built-in defaults; every other node
+    /// type gets an empty base (the pre-existing behavior). The button
+    /// base reads the resolved `variant` prop and the initial control
+    /// state (disabled → group opacity); its token refs resolve through
+    /// the effective theme with literal fallbacks — absent optional
+    /// default tokens stay silent, genuinely broken refs record a
+    /// diagnostic (see [`primitive_defaults::resolve_button_style_defaults`]).
+    /// A button node whose props do not match the typed button shape gets
+    /// no base — the planner identifies that node separately.
+    fn primitive_defaults_base(
+        &self,
+        node: &Node,
+        scope: &super::eval::EvalScope,
+        node_path: &str,
+        control: &InitialControlState,
+        diags: &mut RenderDiagnostics,
+    ) -> ResolvedStyle {
+        if NodeType::try_from(node.kind.as_str()) != Ok(NodeType::Button) {
+            return ResolvedStyle::default();
+        }
+        let variant = match &node.props {
+            Props::Primitive(PrimitiveProps::Button(props)) => props
+                .variant
+                .as_ref()
+                .and_then(|prop| self.eval_prop(scope, prop, node_path, diags)),
+            // Absent props parse as the empty-map sentinel (docs/ir.md §3):
+            // a button with no props key is all-defaults.
+            Props::Component(map) if map.is_empty() => None,
+            _ => return ResolvedStyle::default(),
+        };
+        let disabled = control.disabled().unwrap_or(false);
+        primitive_defaults::resolve_button_style_defaults(
+            variant,
+            disabled,
+            &|token| self.themes.resolve_token(&self.theme_ref, token),
+            node_path,
+            diags,
+        )
     }
 
     /// Apply the node's `style.<key>` data-driven paint bindings

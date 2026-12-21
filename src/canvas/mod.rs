@@ -135,9 +135,19 @@
 //! scroll none/vertical/horizontal/both with clipping and resolved
 //! `style.scrollbar` presentation) and `text` leaves with real content and
 //! resolved paint. All IR geometry scales with the canvas zoom; app chrome
-//! does not. Unsupported node types (interactive primitives, image,
-//! overlay — Waves 12-13) render identified placeholders with diagnostics.
-//! Unresolved placements keep the wave-3 rectangle/label/indicator behavior.
+//! does not. Unsupported node types (the interactive primitives other than
+//! `button`, image, overlay — Waves 12-13) render identified placeholders
+//! with diagnostics. Unresolved placements keep the wave-3
+//! rectangle/label/indicator behavior.
+//!
+//! The primitive-defaults step paints `button`: a button plans as a box
+//! (background/border/radius/opacity) plus its convenience label text
+//! child or its free children. The built-in base measures live in
+//! [`primitive_defaults`] (pure, per primitive type) and wire in as the
+//! bottom cascade layer (built-in defaults < frame classes < local style
+//! < `style.*` bindings) and as planner layout defaulting; a disabled
+//! button paints with group opacity 0.55. Dynamic behavior (events,
+//! hover/focus/pressed states) remains out of scope.
 //!
 //! Wave 11 adds component instance expansion ([`eval_components`]): a node
 //! whose `type` names a registered component plans as the component's
@@ -146,8 +156,9 @@
 //! instance props (resolved in the instance's scope), instance children
 //! append, and nested instances expand recursively with cycle detection.
 //! Unknown component names keep the identified placeholder. Frame
-//! states/breakpoints remain Wave 11 work; select options/interactive
-//! primitives are Wave 12.
+//! states/breakpoints remain Wave 11 work; select options and the
+//! remaining interactive primitives are Wave 12 (`button` paints since
+//! the primitive-defaults step).
 //!
 //! Canvas-engine migration (phases 1-3, final): the pure, unit-tested
 //! planner, plan types, element-id helpers and the view-owned inner scroll
@@ -216,6 +227,7 @@ pub mod eval_nodes;
 pub mod frame_plan;
 mod live_bridge;
 pub mod presentation;
+pub mod primitive_defaults;
 pub mod scroll_router;
 pub mod viewport;
 
