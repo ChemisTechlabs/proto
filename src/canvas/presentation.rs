@@ -41,10 +41,10 @@
 //!
 //! [`EvalContext::resolve_style`] implements the documented cascade
 //! (docs/ir-styles.md §2): **primitive built-in defaults**
-//! ([`super::primitive_defaults`] — the base layer, `button` today; empty
-//! for every other node type) < frame classes **in the node's listed
-//! order** < local `style` < the node's `style.<key>` data-driven paint
-//! bindings (docs/ir-data-events.md §1), merging optional fields per key.
+//! ([`super::primitive_defaults`] — the base layer, `button`,
+//! `text_input` and `select` today; empty for every other node type) <
+//! frame classes **in the node's listed order** < local `style` < the
+//! node's `style.<key>` data-driven paint bindings (docs/ir-data-events.md §1), merging optional fields per key.
 //! The binding layer sits on top because a binding drives the key at
 //! runtime — the same rule the control bindings follow ("bindings win
 //! over prop literals", [`super::eval_nodes`]); the spec fixes only the
@@ -69,10 +69,11 @@
 //! Runtime hover/pressed/focus layers and two-way interaction are out of
 //! scope. Component instance expansion (Wave 11) lives in
 //! [`super::eval_components`] and feeds this cascade the merged root node;
-//! frame states/breakpoints remain Wave 11 work; select option rendering
-//! and the remaining interactive primitives (text_input, select,
-//! checkbox, radio, switch, slider) are Wave 12 — `button` now paints
-//! through the built-in defaults of [`super::primitive_defaults`].
+//! frame states/breakpoints remain Wave 11 work; the remaining
+//! interactive primitives (checkbox, radio, switch, slider) are Wave 12 —
+//! `button` paints through the built-in defaults of
+//! [`super::primitive_defaults`], and `text_input`/`select` paint since
+//! the leaf-controls step (static initial values only).
 
 use super::board_canvas::parse_hex_color;
 use super::diagnostics::{DiagnosticKind, RenderDiagnostic, RenderDiagnostics};
@@ -319,16 +320,19 @@ impl<'a> EvalContext<'a> {
     }
 
     /// The bottom cascade layer: the built-in defaults of the node's
-    /// primitive ([`super::primitive_defaults`]). `button` is the first
-    /// interactive primitive with built-in defaults; every other node
-    /// type gets an empty base (the pre-existing behavior). The button
-    /// base reads the resolved `variant` prop and the initial control
-    /// state (disabled → group opacity); its token refs resolve through
+    /// primitive ([`super::primitive_defaults`]). `button`, `text_input`
+    /// and `select` are the interactive primitives with built-in
+    /// defaults; every other node type gets an empty base (the
+    /// pre-existing behavior). Each base reads the resolved props it
+    /// needs (the button `variant`, the text_input `readonly`) and the
+    /// initial control state (disabled → group opacity; readonly or
+    /// disabled → the alt input chrome); its token refs resolve through
     /// the effective theme with literal fallbacks — absent optional
     /// default tokens stay silent, genuinely broken refs record a
-    /// diagnostic (see [`primitive_defaults::resolve_button_style_defaults`]).
-    /// A button node whose props do not match the typed button shape gets
-    /// no base — the planner identifies that node separately.
+    /// diagnostic (see [`primitive_defaults::resolve_button_style_defaults`]
+    /// and [`primitive_defaults::resolve_text_input_style_defaults`]).
+    /// A node whose props do not match its typed shape gets no base —
+    /// the planner identifies that node separately.
     fn primitive_defaults_base(
         &self,
         node: &Node,
@@ -337,27 +341,67 @@ impl<'a> EvalContext<'a> {
         control: &InitialControlState,
         diags: &mut RenderDiagnostics,
     ) -> ResolvedStyle {
-        if NodeType::try_from(node.kind.as_str()) != Ok(NodeType::Button) {
-            return ResolvedStyle::default();
+        let resolve_token = |token: &str| self.themes.resolve_token(&self.theme_ref, token);
+        match NodeType::try_from(node.kind.as_str()) {
+            Ok(NodeType::Button) => {
+                let variant = match &node.props {
+                    Props::Primitive(PrimitiveProps::Button(props)) => props
+                        .variant
+                        .as_ref()
+                        .and_then(|prop| self.eval_prop(scope, prop, node_path, diags)),
+                    // Absent props parse as the empty-map sentinel
+                    // (docs/ir.md §3): a button with no props key is
+                    // all-defaults.
+                    Props::Component(map) if map.is_empty() => None,
+                    _ => return ResolvedStyle::default(),
+                };
+                let disabled = control.disabled().unwrap_or(false);
+                primitive_defaults::resolve_button_style_defaults(
+                    variant,
+                    disabled,
+                    &resolve_token,
+                    node_path,
+                    diags,
+                )
+            }
+            Ok(NodeType::TextInput) => {
+                let readonly = match &node.props {
+                    Props::Primitive(PrimitiveProps::TextInput(props)) => props
+                        .readonly
+                        .as_ref()
+                        .and_then(|prop| self.eval_prop(scope, prop, node_path, diags))
+                        .unwrap_or(false),
+                    Props::Component(map) if map.is_empty() => false,
+                    _ => return ResolvedStyle::default(),
+                };
+                let disabled = control.disabled().unwrap_or(false);
+                primitive_defaults::resolve_text_input_style_defaults(
+                    readonly,
+                    disabled,
+                    &resolve_token,
+                    node_path,
+                    diags,
+                )
+            }
+            Ok(NodeType::Select) => {
+                // No prop feeds the select base (disabled arrives via
+                // the control state), but a mismatched props shape gets
+                // no base either.
+                match &node.props {
+                    Props::Primitive(PrimitiveProps::Select(_)) => {}
+                    Props::Component(map) if map.is_empty() => {}
+                    _ => return ResolvedStyle::default(),
+                }
+                let disabled = control.disabled().unwrap_or(false);
+                primitive_defaults::resolve_select_style_defaults(
+                    disabled,
+                    &resolve_token,
+                    node_path,
+                    diags,
+                )
+            }
+            _ => ResolvedStyle::default(),
         }
-        let variant = match &node.props {
-            Props::Primitive(PrimitiveProps::Button(props)) => props
-                .variant
-                .as_ref()
-                .and_then(|prop| self.eval_prop(scope, prop, node_path, diags)),
-            // Absent props parse as the empty-map sentinel (docs/ir.md §3):
-            // a button with no props key is all-defaults.
-            Props::Component(map) if map.is_empty() => None,
-            _ => return ResolvedStyle::default(),
-        };
-        let disabled = control.disabled().unwrap_or(false);
-        primitive_defaults::resolve_button_style_defaults(
-            variant,
-            disabled,
-            &|token| self.themes.resolve_token(&self.theme_ref, token),
-            node_path,
-            diags,
-        )
     }
 
     /// Apply the node's `style.<key>` data-driven paint bindings
@@ -2173,6 +2217,59 @@ mod tests {
             diags.items().last().unwrap().kind(),
             DiagnosticKind::FnVisibilityPlaceholder
         );
+    }
+
+    #[test]
+    fn primitive_defaults_base_covers_the_leaf_controls_only() {
+        // The cascade base of `text_input`/`select` is the shared `.input`
+        // chrome; every other node type keeps an empty base.
+        let themes = constructed_themes();
+        let workspace = workspace();
+        let frame = constructed_frame();
+        let ctx = ctx(&workspace, &themes, &frame);
+        let mut diags = RenderDiagnostics::new();
+
+        // text_input: $color.surface and $color.text resolve through the
+        // test theme (#ffffff / #1a1a1a — NOT the literal fallbacks);
+        // $border.strong and $radius.sm are absent → silent literals.
+        let input = parse_node(r#"{ "id": "i", "type": "text_input" }"#);
+        let style = ctx.resolve_style(&input, &Default::default(), "root/i", &mut diags);
+        assert_eq!(style.background, Some(Background::Color(rgb(0xffffff))));
+        assert_eq!(style.border.expect("border").color, rgb(0xb9c2cd));
+        assert_eq!(style.color, Some(rgb(0x1a1a1a)));
+        assert_eq!(style.radius, Some(5.0));
+        assert_eq!(style.opacity, None);
+
+        // readonly paints the alt chrome: $color.surface-alt and
+        // $color.muted are absent from the test theme → silent literals.
+        let readonly = parse_node(
+            r#"{ "id": "r", "type": "text_input",
+                 "props": { "text_input": { "readonly": true } } }"#,
+        );
+        let style = ctx.resolve_style(&readonly, &Default::default(), "root/r", &mut diags);
+        assert_eq!(style.background, Some(Background::Color(rgb(0xeef1f5))));
+        assert_eq!(style.color, Some(rgb(0x5d6a78)));
+        assert_eq!(style.opacity, None);
+
+        // select with a disabled prop: alt chrome + group opacity.
+        let select = parse_node(
+            r#"{ "id": "s", "type": "select",
+                 "props": { "select": { "disabled": true } } }"#,
+        );
+        let style = ctx.resolve_style(&select, &Default::default(), "root/s", &mut diags);
+        assert_eq!(style.background, Some(Background::Color(rgb(0xeef1f5))));
+        assert_eq!(style.color, Some(rgb(0x5d6a78)));
+        assert_eq!(style.opacity, Some(0.55));
+
+        // A container keeps an empty base (no built-in defaults leak).
+        let container = parse_node(r#"{ "id": "c", "type": "container" }"#);
+        let style = ctx.resolve_style(&container, &Default::default(), "root/c", &mut diags);
+        assert_eq!(style.background, None);
+        assert_eq!(style.border, None);
+        assert_eq!(style.color, None);
+        assert_eq!(style.radius, None);
+
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
     }
 
     #[test]

@@ -26,10 +26,13 @@
 //!   writes.
 //!
 //! Frame states and breakpoints remain Wave 11 work; component instance
-//! expansion (Wave 11) lives in [`super::eval_components`]; select option
-//! rendering and the remaining interactive primitives are Wave 12 —
-//! `button` paints since the primitive-defaults step, and its disabled
-//! opacity reads the [`InitialControlState`] resolved here.
+//! expansion (Wave 11) lives in [`super::eval_components`]; the remaining
+//! interactive primitives (checkbox, radio, switch, slider) are Wave 12 —
+//! `button` paints since the primitive-defaults step, and `text_input` /
+//! `select` paint since the leaf-controls step: their disabled opacity,
+//! alt chrome and initial content read the [`InitialControlState`]
+//! resolved here (select options resolve in the planner,
+//! [`super::frame_plan`]).
 
 use super::diagnostics::{DiagnosticKind, RenderDiagnostic, RenderDiagnostics};
 use super::eval::{EvalContext, EvalScope, RepeatItem};

@@ -77,8 +77,9 @@ pub enum DiagnosticKind {
     TypeMismatch,
     /// A style value of the wrong shape for its key (bad enum literal).
     InvalidEnumValue,
-    /// A node type with no renderer (interactive primitives, image,
-    /// overlay — Waves 12-13 — or an unknown component name).
+    /// A node type with no renderer (the interactive primitives other
+    /// than button/text_input/select, image, overlay — Waves 12-13 — or
+    /// an unknown component name).
     UnsupportedNodeType,
     /// A stack child `position.anchor` naming anything other than the
     /// stack node itself: identified and the default center anchor applies

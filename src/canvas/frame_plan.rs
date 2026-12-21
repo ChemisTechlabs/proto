@@ -47,11 +47,14 @@
 //! supported structural content into a rect-only label:
 //!
 //! - unsupported node types (the interactive primitives other than
-//!   `button` — `text_input`, `select`, `checkbox`, `radio`, `switch`,
+//!   `button`, `text_input` and `select` — `checkbox`, `radio`, `switch`,
 //!   `slider` — plus `image` and `overlay`, Waves 12-13) render an
 //!   identified placeholder and record
 //!   [`DiagnosticKind::UnsupportedNodeType`]; `button` plans as a real
 //!   box plus its label text or free children (see [`plan_button`]);
+//!   `text_input` and `select` plan as a chrome box plus a synthetic
+//!   content text child — the bound initial value or the placeholder
+//!   (see [`plan_text_input`], [`plan_select`]);
 //! - component instances (Wave 11) expand into their component subtree
 //!   ([`super::eval_components`]); an UNKNOWN component name keeps the
 //!   identified placeholder with [`DiagnosticKind::UnsupportedNodeType`],
@@ -75,28 +78,34 @@
 //!   declared positions are never clamped.
 //!
 //! Wave A2 (single-owner scroll routing) landed; Wave 11 frame
-//! states/breakpoints, Wave 12 (the remaining interactive
-//! primitives/select options) and Wave 13 (images/overlay/assets) are out
-//! of scope; the fallbacks above identify exactly that. `button` paints
-//! since the primitive-defaults step: its built-in base measures live in
+//! states/breakpoints, the remaining interactive primitives
+//! (`checkbox`, `radio`, `switch`, `slider` — Wave 12) and Wave 13
+//! (images/overlay/assets) are out of scope; the fallbacks above
+//! identify exactly that. `button` paints since the primitive-defaults
+//! step: its built-in base measures live in
 //! [`super::primitive_defaults`] and wire in as the bottom cascade layer
 //! ([`super::presentation`]) plus the planner layout defaulting
-//! ([`plan_button`]).
+//! ([`plan_button`]). `text_input` and `select` paint since the
+//! leaf-controls step — static only: the two-way bindings paint their
+//! INITIAL values ([`super::eval_nodes::InitialControlState`]), no
+//! events and no hover/focus states; their built-in chrome is the shared
+//! `.input` rule of [`super::primitive_defaults`], planned through
+//! [`plan_leaf_control`].
 
 use super::OwnerHitState;
 use super::diagnostics::{DiagnosticKind, RenderDiagnostic, RenderDiagnostics, join_node_path};
 use super::eval::{EvalContext, EvalScope, child_path, repeat_item_path};
-use super::eval_nodes::Visibility;
+use super::eval_nodes::{InitialControlState, Visibility};
 use super::presentation::{
     Background, BorderLineStyle, ResolvedGradient, ResolvedStyle, ScrollbarVisibility,
 };
 use super::primitive_defaults::{self, PrimitiveLayoutDefaults};
 use crate::primitives::{
-    Align, ButtonProps, ContainerProps, GridTrack, Justify, Layout, Measure, Number, Scroll, Size,
-    Sizing, Spacing, StackPosition, Token,
+    Align, ButtonProps, ContainerProps, GridTrack, InputType, Justify, Layout, Measure, Number,
+    Scroll, SelectProps, Size, Sizing, Spacing, StackPosition, TextInputProps, Token,
 };
 use crate::primitives::{PrimitiveProps, Props};
-use crate::{Node, NodeType, Prop};
+use crate::{IrValue, Node, NodeType, Prop, SelectItem, SelectOptions};
 use gpui_kit::base::ScrollbarMode;
 use gpui_kit::{BorderStyle, Rgba, ScrollHandle, rgb};
 
@@ -381,14 +390,18 @@ pub struct NodeRender {
 
 /// The renderable node kinds. `Button` plans as a box (background /
 /// border / radius / opacity) plus its convenience label text child or
-/// its free children — the conversion in `custom_canvas` maps it through
-/// the existing box/text arms, so no new paint-tree shapes exist.
+/// its free children; `TextInput` and `Select` plan as a chrome box plus
+/// a synthetic content text child (the bound initial value or the
+/// placeholder) — the conversion in `custom_canvas` maps all of them
+/// through the existing box/text arms, so no new paint-tree shapes exist.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RenderKind {
     Page,
     Container,
     Text,
     Button,
+    TextInput,
+    Select,
 }
 
 /// The plan of one node position: either a renderable node, an identified
@@ -656,6 +669,34 @@ fn plan_node_once(
             id_prefix,
             diags,
         ),
+        NodeType::TextInput => plan_text_input(
+            ctx,
+            node,
+            scope,
+            path,
+            &element_id,
+            parent,
+            scale,
+            &style,
+            paint,
+            presentation.control(),
+            id_prefix,
+            diags,
+        ),
+        NodeType::Select => plan_select(
+            ctx,
+            node,
+            scope,
+            path,
+            &element_id,
+            parent,
+            scale,
+            &style,
+            paint,
+            presentation.control(),
+            id_prefix,
+            diags,
+        ),
         _ => {
             diags.push(RenderDiagnostic::new(
                 path,
@@ -663,7 +704,7 @@ fn plan_node_once(
                 DiagnosticKind::UnsupportedNodeType,
                 format!(
                     "`{}` has no renderer yet (the interactive primitives other than button, \
-                     image and overlay are Waves 12-13)",
+                     text_input and select, image and overlay are Waves 12-13)",
                     node.kind
                 ),
             ));
@@ -896,20 +937,23 @@ fn plan_token_dimension(
         .map(|v| scaled(v, scale))
 }
 
-/// Resolve an own-sizing prop (`width`/`height`) to a [`SizeSpec`]. The
-/// frame root (a viewport child) defaults to fill when no sizing prop is
-/// declared — a page fills its viewport.
+/// Resolve an own-sizing prop (`width`/`height`) to a [`SizeSpec`].
+/// `fill_by_default` selects the fallback when NO sizing prop is
+/// declared: the frame root (a viewport child) defaults to fill — a page
+/// fills its viewport — and so does the width of the leaf controls (the
+/// `.input` rule's `width: 100%`, see [`plan_leaf_control`]); everything
+/// else defaults to hug.
 fn plan_size(
     ctx: &EvalContext,
     prop: &Option<Prop<Size>>,
     scope: &EvalScope,
     path: &str,
     scale: f32,
-    fill_root: bool,
+    fill_by_default: bool,
     diags: &mut RenderDiagnostics,
 ) -> SizeSpec {
     let Some(size) = eval_opt_prop(ctx, prop, scope, path, diags) else {
-        return if fill_root {
+        return if fill_by_default {
             SizeSpec::Fill
         } else {
             SizeSpec::Hug
@@ -1257,9 +1301,17 @@ fn plan_box_like(
         layout = Layout::Column;
     }
 
-    let fill_root = matches!(parent, ParentCtx::Viewport);
-    let width = plan_size(ctx, props.width, scope, path, scale, fill_root, diags);
-    let height = plan_size(ctx, props.height, scope, path, scale, fill_root, diags);
+    let fill_by_default = matches!(parent, ParentCtx::Viewport);
+    let width = plan_size(ctx, props.width, scope, path, scale, fill_by_default, diags);
+    let height = plan_size(
+        ctx,
+        props.height,
+        scope,
+        path,
+        scale,
+        fill_by_default,
+        diags,
+    );
     let min_width = plan_measure(ctx, props.min_width, scope, path, scale, diags);
     let max_width = plan_measure(ctx, props.max_width, scope, path, scale, diags);
     let min_height = plan_measure(ctx, props.min_height, scope, path, scale, diags);
@@ -1548,9 +1600,25 @@ fn plan_text(
     let line_height = paint.line_height.or(typo.line_height);
     let _ = style;
 
-    let fill_root = matches!(parent, ParentCtx::Viewport);
-    let width = plan_size(ctx, &props.width, scope, path, scale, fill_root, diags);
-    let height = plan_size(ctx, &props.height, scope, path, scale, fill_root, diags);
+    let fill_by_default = matches!(parent, ParentCtx::Viewport);
+    let width = plan_size(
+        ctx,
+        &props.width,
+        scope,
+        path,
+        scale,
+        fill_by_default,
+        diags,
+    );
+    let height = plan_size(
+        ctx,
+        &props.height,
+        scope,
+        path,
+        scale,
+        fill_by_default,
+        diags,
+    );
     let min_width = plan_measure(ctx, &props.min_width, scope, path, scale, diags);
     let max_width = plan_measure(ctx, &props.max_width, scope, path, scale, diags);
     let min_height = plan_measure(ctx, &props.min_height, scope, path, scale, diags);
@@ -1604,6 +1672,675 @@ fn plan_text(
         stack,
         children,
     })
+}
+
+// ------------------------------------------------------------------
+// Leaf controls: text_input + select (static initial paint)
+// ------------------------------------------------------------------
+
+/// The sizing prop block of a leaf control as field references (the
+/// `sizing` block every primitive carries). `text_input`/`select` are
+/// LEAF primitives — their props carry ONLY this block (no box block),
+/// which is why they plan through [`plan_leaf_control`] rather than
+/// [`plan_box_like`].
+struct SizingPropRefs<'a> {
+    width: &'a Option<Prop<Size>>,
+    height: &'a Option<Prop<Size>>,
+    min_width: &'a Option<Prop<Measure>>,
+    max_width: &'a Option<Prop<Measure>>,
+    min_height: &'a Option<Prop<Measure>>,
+    max_height: &'a Option<Prop<Measure>>,
+}
+
+impl<'a> SizingPropRefs<'a> {
+    fn of_text_input(props: &'a TextInputProps) -> Self {
+        Self {
+            width: &props.width,
+            height: &props.height,
+            min_width: &props.min_width,
+            max_width: &props.max_width,
+            min_height: &props.min_height,
+            max_height: &props.max_height,
+        }
+    }
+
+    fn of_select(props: &'a SelectProps) -> Self {
+        Self {
+            width: &props.width,
+            height: &props.height,
+            min_width: &props.min_width,
+            max_width: &props.max_width,
+            min_height: &props.min_height,
+            max_height: &props.max_height,
+        }
+    }
+}
+
+/// A text_input props struct with every field absent (the empty-map
+/// sentinel case): a text_input node with no `props` key is all-defaults.
+fn empty_text_input_props() -> TextInputProps {
+    serde_json::from_str("{}").expect("all text_input props fields are optional")
+}
+
+/// A select props struct with every field absent (the empty-map
+/// sentinel case): a select node with no `props` key is all-defaults.
+fn empty_select_props() -> SelectProps {
+    serde_json::from_str("{}").expect("all select props fields are optional")
+}
+
+/// The painted string of a bound control value: a string paints raw;
+/// the other scalars paint their JSON literal (`60`, `1.5`, `true`); a
+/// composite (map/list) is not paintable content (`None`). Non-finite
+/// floats cannot arrive from JSON and are treated as unpaintable here —
+/// defense in depth, never a panic.
+fn control_value_string(value: &IrValue) -> Option<String> {
+    match value {
+        IrValue::Str(text) => Some(text.clone()),
+        IrValue::Float(f) if !f.is_finite() => None,
+        IrValue::Map(_) | IrValue::List(_) => None,
+        other => serde_json::to_string(other).ok(),
+    }
+}
+
+/// Mask a password value for painting: one U+2022 BULLET per character
+/// (recorded decision — chars, not bytes, so a multi-byte character
+/// still masks to exactly one bullet; the static paint never reveals
+/// more than the character count, matching native secure fields).
+fn mask_password(value: &str) -> String {
+    "\u{2022}".repeat(value.chars().count())
+}
+
+/// Build the synthetic content child of a leaf control (`text_input` /
+/// `select`): a text leaf at `<control path>/content` carrying the given
+/// content color, with the control's resolved (post-cascade, scaled)
+/// typography over the built-in content font size
+/// ([`primitive_defaults::INPUT_CONTENT_FONT_SIZE`]) as the per-key
+/// fallback — a class/local `typography` composite or `line-height` key
+/// always wins. No weight/line-height is defaulted (the design
+/// reference's `.input` rule sets neither). The child hugs its content;
+/// the control's box layout positions it.
+fn plan_control_content(
+    content: String,
+    color: Rgba,
+    control_path: &str,
+    scale: f32,
+    control_paint: &PaintPlan,
+    id_prefix: &str,
+) -> NodePlan {
+    let content_path = join_node_path(control_path, "content");
+    let typo = control_paint.typography.clone().unwrap_or_default();
+    NodePlan::Node(NodeRender {
+        node_path: content_path.clone(),
+        element_id: namespaced_element_id(id_prefix, &content_path),
+        kind: RenderKind::Text,
+        paint: PaintPlan {
+            color: Some(color),
+            ..Default::default()
+        },
+        width: SizeSpec::Hug,
+        height: SizeSpec::Hug,
+        min_width: None,
+        max_width: None,
+        min_height: None,
+        max_height: None,
+        text: Some(TextRender {
+            content,
+            font_size: typo.font_size.or(Some(scaled(
+                primitive_defaults::INPUT_CONTENT_FONT_SIZE,
+                scale,
+            ))),
+            font_weight: typo.font_weight,
+            line_height: control_paint.line_height.or(typo.line_height),
+            font_family: typo.font_family,
+        }),
+        layout: None,
+        stack: None,
+        children: Vec::new(),
+    })
+}
+
+/// Build the placeholder content child of a leaf control: the
+/// `placeholder` prop evaluated in scope, painted in the built-in
+/// placeholder color ([`primitive_defaults::resolve_placeholder_color`]
+/// — `$color.muted`, not a cascade key). An absent prop yields no
+/// content child (an empty control paints its chrome only — not a
+/// finding); an unresolvable prop ref keeps its own reference diagnostic
+/// and paints no child; an empty placeholder string paints nothing.
+#[allow(clippy::too_many_arguments)]
+fn plan_placeholder_content(
+    ctx: &EvalContext,
+    placeholder: &Option<Prop<String>>,
+    scope: &EvalScope,
+    path: &str,
+    scale: f32,
+    control_paint: &PaintPlan,
+    id_prefix: &str,
+    diags: &mut RenderDiagnostics,
+) -> Option<NodePlan> {
+    let text = ctx.eval_prop(scope, placeholder.as_ref()?, path, diags)?;
+    if text.is_empty() {
+        return None;
+    }
+    let color = primitive_defaults::resolve_placeholder_color(
+        &|token| ctx.themes().resolve_token(ctx.theme_ref(), token),
+        path,
+        diags,
+    );
+    Some(plan_control_content(
+        text,
+        color,
+        path,
+        scale,
+        control_paint,
+        id_prefix,
+    ))
+}
+
+/// The shared leaf-control planner: a chrome box (the post-cascade
+/// paint, whose base layer is the built-in defaults of
+/// [`super::primitive_defaults`]) plus the synthetic content child.
+///
+/// `text_input`/`select` carry no box prop block, so the box render is
+/// built here from the per-primitive layout defaults: `style.align` /
+/// `style.justify` sit above the defaults (the same cascade position
+/// [`plan_box_like`] gives them), the padding default applies (leaves
+/// declare no padding prop), and the sizing props resolve through the
+/// shared helpers. **Width defaults to FILL when unspecified** (recorded
+/// decision: the design reference's `.input` rule is `display: block;
+/// width: 100%` — inputs are block-level fill controls, not hug-content
+/// widgets, and the fixture inputs carry no width prop inside column
+/// field parents where fill stretches to the field width); height hugs.
+/// A declared sizing prop always wins. `min_height_default` (the
+/// multiline 96px) applies only when the node declares NO `min_height`
+/// prop — a declared-but-unresolvable ref keeps its diagnostic and no
+/// default, like every box default.
+#[allow(clippy::too_many_arguments)]
+fn plan_leaf_control(
+    ctx: &EvalContext,
+    node: &Node,
+    scope: &EvalScope,
+    path: &str,
+    element_id: &str,
+    parent: &ParentCtx,
+    scale: f32,
+    kind: RenderKind,
+    style: &ResolvedStyle,
+    paint: PaintPlan,
+    sizing: SizingPropRefs,
+    defaults: PrimitiveLayoutDefaults,
+    min_height_default: Option<f32>,
+    content_child: Option<NodePlan>,
+    id_prefix: &str,
+    diags: &mut RenderDiagnostics,
+) -> NodePlan {
+    let align = style.align.unwrap_or(defaults.align);
+    let justify = style.justify.unwrap_or(defaults.justify);
+
+    let width = plan_size(ctx, sizing.width, scope, path, scale, true, diags);
+    let height = plan_size(ctx, sizing.height, scope, path, scale, false, diags);
+    let min_width = plan_measure(ctx, sizing.min_width, scope, path, scale, diags);
+    let max_width = plan_measure(ctx, sizing.max_width, scope, path, scale, diags);
+    let min_height = if sizing.min_height.is_some() {
+        plan_measure(ctx, sizing.min_height, scope, path, scale, diags)
+    } else {
+        min_height_default.map(|v| scaled(v, scale))
+    };
+    let max_height = plan_measure(ctx, sizing.max_height, scope, path, scale, diags);
+
+    // Leaf controls carry no `position` prop: inside a stack parent they
+    // take the default center anchor, like a text leaf.
+    let stack = match parent {
+        ParentCtx::Stack { stack_id } => Some(resolve_stack_placement(None, stack_id, scale)),
+        _ => None,
+    };
+
+    // Invalid IR can attach children to a leaf control (validation
+    // rejects them); the renderer stays total and plans them under a
+    // leaf parent context, below the control's own content. Hidden plans
+    // are filtered like on every box.
+    let mut children: Vec<NodePlan> = Vec::new();
+    if let Some(content) = content_child {
+        children.push(content);
+    }
+    children.extend(
+        node.children
+            .iter()
+            .flat_map(|child| {
+                let child_path = child_path(path, child);
+                plan_node_multi(
+                    ctx,
+                    child,
+                    scope,
+                    &child_path,
+                    &ParentCtx::Leaf,
+                    scale,
+                    id_prefix,
+                    diags,
+                )
+            })
+            .filter(|plan| !matches!(plan, NodePlan::Hidden)),
+    );
+
+    NodePlan::Node(NodeRender {
+        node_path: path.to_string(),
+        element_id: element_id.to_string(),
+        kind,
+        paint,
+        width,
+        height,
+        min_width,
+        max_width,
+        min_height,
+        max_height,
+        text: None,
+        layout: Some(BoxRender {
+            layout: defaults.layout,
+            scroll: Scroll::None,
+            gap: None,
+            padding: defaults.padding.map(|v| scaled(v, scale)),
+            margin: [0.0; 4],
+            align,
+            justify,
+            wrap: false,
+            columns: Vec::new(),
+            row_gap: None,
+            col_gap: None,
+        }),
+        stack,
+        children,
+    })
+}
+
+/// Plan a `text_input` node (static initial paint): a chrome box —
+/// background/border/radius/opacity from the resolved cascade, whose
+/// base layer is the built-in `.input` defaults of
+/// [`super::primitive_defaults`] — plus a synthetic content text child.
+///
+/// **Content decision (recorded decisions):** the two-way `value`
+/// binding's initial value ([`InitialControlState`]) paints as the
+/// content — `password` input_types masked ([`mask_password`]), every
+/// other type the raw scalar string. An EMPTY string value paints the
+/// placeholder (empty means no content, matching every native input;
+/// unlike a `select`, whose value is a key into the option list and can
+/// legitimately be the empty string). Unbound or unresolvable values
+/// paint the placeholder too — the binding-read diagnostics were already
+/// recorded upstream in `initial_control_state`. A bound value resolving
+/// to a composite (map/list) records a [`DiagnosticKind::TypeMismatch`]
+/// and paints the placeholder. The `validator` prop is NOT executed
+/// (Rhai is out of scope): the invalid state is not painted and the mere
+/// presence of a validator records no diagnostic. `readonly`/`disabled`
+/// paint through the cascade base (alt chrome; disabled + opacity), so
+/// the content child simply carries the resolved paint color.
+#[allow(clippy::too_many_arguments)]
+fn plan_text_input(
+    ctx: &EvalContext,
+    node: &Node,
+    scope: &EvalScope,
+    path: &str,
+    element_id: &str,
+    parent: &ParentCtx,
+    scale: f32,
+    style: &ResolvedStyle,
+    paint: PaintPlan,
+    control: &InitialControlState,
+    id_prefix: &str,
+    diags: &mut RenderDiagnostics,
+) -> NodePlan {
+    // Absent props parse as the empty-map sentinel (`Props::Component({})`,
+    // docs/ir.md §3); a text_input with no props is all-defaults.
+    let default_input: TextInputProps;
+    let input: &TextInputProps = match &node.props {
+        Props::Primitive(PrimitiveProps::TextInput(p)) => p,
+        Props::Component(map) if map.is_empty() => {
+            default_input = empty_text_input_props();
+            &default_input
+        }
+        _ => {
+            diags.push(RenderDiagnostic::new(
+                path,
+                Some(node.kind.clone()),
+                DiagnosticKind::UnsupportedNodeType,
+                format!("`{}` carries mismatched props", node.kind),
+            ));
+            return NodePlan::Placeholder {
+                element_id: element_id.to_string(),
+                label: format!("unsupported: {}", node.kind),
+            };
+        }
+    };
+
+    let multiline = eval_opt_prop(ctx, &input.multiline, scope, path, diags).unwrap_or(false);
+    let input_type =
+        eval_opt_prop(ctx, &input.input_type, scope, path, diags).unwrap_or(InputType::Text);
+
+    let placeholder_child = |diags: &mut RenderDiagnostics| {
+        plan_placeholder_content(
+            ctx,
+            &input.placeholder,
+            scope,
+            path,
+            scale,
+            &paint,
+            id_prefix,
+            diags,
+        )
+    };
+    let content_child = match control.value() {
+        Some(value) => match control_value_string(value) {
+            Some(text) if !text.is_empty() => {
+                let painted = if input_type == InputType::Password {
+                    mask_password(&text)
+                } else {
+                    text
+                };
+                // The cascade always resolves a content color (the
+                // built-in defaults set one; readonly/disabled paint
+                // muted); the neutral fallback is defense in depth only.
+                let color = paint.color.unwrap_or_else(|| ctx.default_text_color());
+                Some(plan_control_content(
+                    painted, color, path, scale, &paint, id_prefix,
+                ))
+            }
+            Some(_) => placeholder_child(diags),
+            None => {
+                diags.push(RenderDiagnostic::new(
+                    path,
+                    node.bindings.get("value").cloned(),
+                    DiagnosticKind::TypeMismatch,
+                    "the bound `value` resolved to a composite (map/list); a text_input paints \
+                     scalar content — painting the placeholder",
+                ));
+                placeholder_child(diags)
+            }
+        },
+        None => placeholder_child(diags),
+    };
+
+    let (defaults, min_height_default) = if multiline {
+        (
+            primitive_defaults::TEXT_INPUT_MULTILINE_LAYOUT_DEFAULTS,
+            Some(primitive_defaults::TEXT_INPUT_MULTILINE_MIN_HEIGHT),
+        )
+    } else {
+        (primitive_defaults::TEXT_INPUT_LAYOUT_DEFAULTS, None)
+    };
+    plan_leaf_control(
+        ctx,
+        node,
+        scope,
+        path,
+        element_id,
+        parent,
+        scale,
+        RenderKind::TextInput,
+        style,
+        paint,
+        SizingPropRefs::of_text_input(input),
+        defaults,
+        min_height_default,
+        content_child,
+        id_prefix,
+        diags,
+    )
+}
+
+/// Resolve the closed control's option list to `(value, label)` pairs
+/// (docs/ir-primitives.md `select`; [`SelectOptions`]): inline items, a
+/// plain data ref of `{value, label}` records, or the
+/// over/as/value/label mapping (over a data ref or over inline items).
+///
+/// The option LIST itself is not painted (closed control; the open state
+/// is dynamic future work) — the list resolves only to find the bound
+/// value's label. Unresolvable refs keep the diagnostics
+/// [`EvalContext::eval_reference`] records; shape failures record
+/// [`DiagnosticKind::TypeMismatch`] and skip the offending item, and a
+/// broken source yields an empty list (so the placeholder paints). The
+/// mapped `template` is never evaluated (`@option.*` template refs remain
+/// unsupported per the existing diagnostic) and the `disabled` mapping is
+/// not read (open-list state).
+fn resolve_select_options(
+    ctx: &EvalContext,
+    node: &Node,
+    scope: &EvalScope,
+    path: &str,
+    diags: &mut RenderDiagnostics,
+) -> Vec<(IrValue, String)> {
+    let Some(options) = &node.options else {
+        return Vec::new();
+    };
+    match options {
+        SelectOptions::Inline { items } => items
+            .iter()
+            .map(|item| (item.value.clone(), item.label.clone()))
+            .collect(),
+        SelectOptions::Ref(reference) => {
+            let Some(source) = ctx.eval_reference(scope, reference, path, diags) else {
+                return Vec::new();
+            };
+            let IrValue::List(items) = source else {
+                diags.push(RenderDiagnostic::new(
+                    path,
+                    Some(reference.clone()),
+                    DiagnosticKind::TypeMismatch,
+                    format!("select options `{reference}` resolved to a non-list value"),
+                ));
+                return Vec::new();
+            };
+            items
+                .iter()
+                .filter_map(|item| ref_form_option(item, reference, path, diags))
+                .collect()
+        }
+        SelectOptions::Mapped {
+            over,
+            items,
+            alias,
+            value,
+            label,
+            ..
+        } => {
+            let source: Vec<IrValue> = if let Some(over) = over {
+                match ctx.eval_reference(scope, over, path, diags) {
+                    Some(IrValue::List(list)) => list,
+                    Some(_) => {
+                        diags.push(RenderDiagnostic::new(
+                            path,
+                            Some(over.clone()),
+                            DiagnosticKind::TypeMismatch,
+                            format!("select options `over` `{over}` resolved to a non-list value"),
+                        ));
+                        return Vec::new();
+                    }
+                    None => return Vec::new(),
+                }
+            } else if let Some(items) = items {
+                items.iter().map(select_item_record).collect()
+            } else {
+                diags.push(RenderDiagnostic::new(
+                    path,
+                    None,
+                    DiagnosticKind::InvalidComposite,
+                    "mapped select options declare neither `over` nor `items`; no options resolve",
+                ));
+                return Vec::new();
+            };
+            source
+                .iter()
+                .filter_map(|item| {
+                    let mut item_scope = scope.clone();
+                    item_scope.push_alias(alias.clone(), item.clone());
+                    let option_value = ctx.eval_reference(&item_scope, value, path, diags)?;
+                    let option_label = ctx.eval_reference(&item_scope, label, path, diags)?;
+                    match option_label {
+                        IrValue::Str(text) => Some((option_value, text)),
+                        other => {
+                            diags.push(RenderDiagnostic::new(
+                                path,
+                                Some(label.clone()),
+                                DiagnosticKind::TypeMismatch,
+                                format!(
+                                    "select option label `{label}` resolved to a non-string value ({})",
+                                    super::eval::shape(&other)
+                                ),
+                            ));
+                            None
+                        }
+                    }
+                })
+                .collect()
+        }
+    }
+}
+
+/// One `{value, label}` record of the plain-ref options form; a record
+/// missing either field (or holding a non-string label) is skipped with
+/// a [`DiagnosticKind::TypeMismatch`].
+fn ref_form_option(
+    item: &IrValue,
+    reference: &str,
+    path: &str,
+    diags: &mut RenderDiagnostics,
+) -> Option<(IrValue, String)> {
+    let IrValue::Map(record) = item else {
+        diags.push(RenderDiagnostic::new(
+            path,
+            Some(reference.to_string()),
+            DiagnosticKind::TypeMismatch,
+            "a select options record is not a {value, label} map; skipping the item",
+        ));
+        return None;
+    };
+    let value = record.get("value").cloned();
+    let label = record.get("label").cloned();
+    match (value, label) {
+        (Some(value), Some(IrValue::Str(label))) => Some((value, label)),
+        _ => {
+            diags.push(RenderDiagnostic::new(
+                path,
+                Some(reference.to_string()),
+                DiagnosticKind::TypeMismatch,
+                "a select options record is missing its `value`/`label` fields (label must be \
+                 a string); skipping the item",
+            ));
+            None
+        }
+    }
+}
+
+/// The record form of one inline [`SelectItem`], so the mapped form can
+/// run its value/label expressions over inline items exactly like over a
+/// data ref.
+fn select_item_record(item: &SelectItem) -> IrValue {
+    let mut record = std::collections::BTreeMap::from([
+        ("value".to_string(), item.value.clone()),
+        ("label".to_string(), IrValue::Str(item.label.clone())),
+    ]);
+    if let Some(disabled) = item.disabled {
+        record.insert("disabled".to_string(), IrValue::Bool(disabled));
+    }
+    IrValue::Map(record)
+}
+
+/// Plan a `select` node (closed static control): the same chrome box as
+/// a `text_input` plus a synthetic content text child.
+///
+/// **Content decision (recorded decisions):** the option whose value
+/// EQUALS the bound initial value ([`InitialControlState`], typed
+/// equality — `Int(1)` and `Str("1")` are distinct, like repeat keys)
+/// paints its label in the resolved content color; no value or no match
+/// paints the placeholder in the built-in muted color (a no-match is a
+/// legitimate empty selection, not a finding). Unlike a `text_input`,
+/// the empty string IS a matchable value here — a select's value is a
+/// key into the option list, and the fixture's mapped options carry an
+/// explicit `{value: "", label: "Select a role…"}` prompt option. The
+/// option list itself is not painted (closed control).
+#[allow(clippy::too_many_arguments)]
+fn plan_select(
+    ctx: &EvalContext,
+    node: &Node,
+    scope: &EvalScope,
+    path: &str,
+    element_id: &str,
+    parent: &ParentCtx,
+    scale: f32,
+    style: &ResolvedStyle,
+    paint: PaintPlan,
+    control: &InitialControlState,
+    id_prefix: &str,
+    diags: &mut RenderDiagnostics,
+) -> NodePlan {
+    // Absent props parse as the empty-map sentinel (`Props::Component({})`,
+    // docs/ir.md §3); a select with no props is all-defaults.
+    let default_select: SelectProps;
+    let select: &SelectProps = match &node.props {
+        Props::Primitive(PrimitiveProps::Select(p)) => p,
+        Props::Component(map) if map.is_empty() => {
+            default_select = empty_select_props();
+            &default_select
+        }
+        _ => {
+            diags.push(RenderDiagnostic::new(
+                path,
+                Some(node.kind.clone()),
+                DiagnosticKind::UnsupportedNodeType,
+                format!("`{}` carries mismatched props", node.kind),
+            ));
+            return NodePlan::Placeholder {
+                element_id: element_id.to_string(),
+                label: format!("unsupported: {}", node.kind),
+            };
+        }
+    };
+
+    let options = resolve_select_options(ctx, node, scope, path, diags);
+    let placeholder_child = |diags: &mut RenderDiagnostics| {
+        plan_placeholder_content(
+            ctx,
+            &select.placeholder,
+            scope,
+            path,
+            scale,
+            &paint,
+            id_prefix,
+            diags,
+        )
+    };
+    let content_child = match control.value() {
+        Some(bound) => match options.iter().find(|(value, _)| value == bound) {
+            Some((_, label)) => {
+                let color = paint.color.unwrap_or_else(|| ctx.default_text_color());
+                Some(plan_control_content(
+                    label.clone(),
+                    color,
+                    path,
+                    scale,
+                    &paint,
+                    id_prefix,
+                ))
+            }
+            None => placeholder_child(diags),
+        },
+        None => placeholder_child(diags),
+    };
+
+    plan_leaf_control(
+        ctx,
+        node,
+        scope,
+        path,
+        element_id,
+        parent,
+        scale,
+        RenderKind::Select,
+        style,
+        paint,
+        SizingPropRefs::of_select(select),
+        primitive_defaults::SELECT_LAYOUT_DEFAULTS,
+        None,
+        content_child,
+        id_prefix,
+        diags,
+    )
 }
 
 // ------------------------------------------------------------------
@@ -1962,11 +2699,12 @@ mod tests {
         let (workspace, themes) = example_project("hello_tabs_proto");
         let mut frame = constructed_frame();
         let mut root = frame.root.clone();
-        // `text_input` is still unsupported (button paints since the
-        // primitive-defaults step).
+        // `checkbox` is still unsupported (button paints since the
+        // primitive-defaults step; text_input/select since the
+        // leaf-controls step).
         root.children = vec![parse_node(
-            r#"{ "id": "email", "type": "text_input",
-                 "props": { "text_input": { "placeholder": "Email" } } }"#,
+            r#"{ "id": "accept", "type": "checkbox",
+                 "props": { "checkbox": { "label": "Accept" } } }"#,
         )];
         frame.root = root;
         let ctx = EvalContext::new(&workspace, &themes, "constructed.frame.json", &frame, None);
@@ -1978,7 +2716,7 @@ mod tests {
         let NodePlan::Placeholder { label, .. } = &root.children[0] else {
             panic!("expected a placeholder, got {:?}", root.children[0]);
         };
-        assert_eq!(label, "unsupported: text_input");
+        assert_eq!(label, "unsupported: checkbox");
         assert_eq!(diags.items()[0].kind(), DiagnosticKind::UnsupportedNodeType);
     }
 
@@ -2526,8 +3264,8 @@ mod tests {
         assert_eq!(alert_title.text.as_ref().unwrap().content, "Heads up");
 
         // field instance: the component's label child first, then the
-        // instance's appended children (the text_input keeps its Wave 12
-        // placeholder).
+        // instance's appended children (the text_input paints since the
+        // leaf-controls step: a chrome box plus its placeholder content).
         let field = find_render(
             &plan,
             "root/main/content/sec-forms/d-form/d-form-body/f-name",
@@ -2538,10 +3276,14 @@ mod tests {
             panic!();
         };
         assert_eq!(field_label.text.as_ref().unwrap().content, "Full name *");
-        let NodePlan::Placeholder { label, .. } = &field.children[1] else {
-            panic!("expected the text_input placeholder");
+        let NodePlan::Node(input) = &field.children[1] else {
+            panic!("expected the text_input node, got {:?}", field.children[1]);
         };
-        assert_eq!(label, "unsupported: text_input");
+        assert_eq!(input.kind, RenderKind::TextInput);
+        assert_eq!(
+            input.node_path,
+            "root/main/content/sec-forms/d-form/d-form-body/f-name/name"
+        );
         let NodePlan::Node(help) = &field.children[2] else {
             panic!();
         };
@@ -3417,7 +4159,9 @@ mod tests {
         let (workspace, themes) = example_project("hello_tabs_proto");
         let frame = constructed_frame();
         let ctx = constructed_ctx(&workspace, &themes, &frame);
-        let node: Node = parse_node(r#"{ "id": "bad", "type": "text_input" }"#);
+        // A still-unsupported type (checkbox; button/text_input/select
+        // paint) plans an identified placeholder.
+        let node: Node = parse_node(r#"{ "id": "bad", "type": "checkbox" }"#);
         let mut diags = RenderDiagnostics::new();
         let scope = EvalScope::new();
         let prefix = placement_id_prefix(0, "hello.board.json", "hello-mobile");
@@ -4198,6 +4942,815 @@ mod tests {
         )
         .expect("ghost disabled");
         assert_eq!(ghost_disabled.paint.opacity, Some(0.55));
+    }
+
+    // -- Leaf controls: text_input + select (static initial paint) ----------
+
+    #[test]
+    fn control_value_strings_and_password_masks_are_pure() {
+        // Scalars paint their raw/JSON-literal form; composites are not
+        // paintable content.
+        assert_eq!(
+            control_value_string(&IrValue::Str("ada".into())),
+            Some("ada".to_string())
+        );
+        assert_eq!(
+            control_value_string(&IrValue::Int(60)),
+            Some("60".to_string())
+        );
+        assert_eq!(
+            control_value_string(&IrValue::Float(1.5)),
+            Some("1.5".to_string())
+        );
+        assert_eq!(
+            control_value_string(&IrValue::Bool(true)),
+            Some("true".to_string())
+        );
+        assert_eq!(
+            control_value_string(&IrValue::Map(std::collections::BTreeMap::new())),
+            None
+        );
+        assert_eq!(control_value_string(&IrValue::List(Vec::new())), None);
+        // One bullet per CHARACTER (not byte): a multi-byte character
+        // still masks to exactly one bullet.
+        assert_eq!(mask_password("hunter2"), "\u{2022}".repeat(7));
+        assert_eq!(mask_password("é✓"), "\u{2022}".repeat(2));
+        assert_eq!(mask_password(""), "");
+    }
+
+    #[test]
+    fn text_input_plans_the_chrome_box_with_placeholder_when_unbound() {
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let frame = component_frame(
+            &[],
+            &[],
+            &[parse_node(
+                r#"{ "id": "email", "type": "text_input",
+                     "props": { "text_input": { "placeholder": "Email" } } }"#,
+            )],
+        );
+        let ctx = constructed_ctx(&workspace, &themes, &frame);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "p", &mut diags);
+        let input = find_render(&plan, "root/email").expect("text_input plans");
+        assert_eq!(input.kind, RenderKind::TextInput);
+        // Layout defaults: row, align center, justify start, 8px/11px
+        // padding; width defaults to FILL (the .input rule's width:100%),
+        // height hugs.
+        let layout = input.layout.as_ref().expect("box layout");
+        assert_eq!(layout.layout, Layout::Row);
+        assert_eq!(layout.align, Align::Center);
+        assert_eq!(layout.justify, Justify::Start);
+        assert_eq!(layout.padding, [8.0, 11.0, 8.0, 11.0]);
+        assert_eq!(input.width, SizeSpec::Fill);
+        assert_eq!(input.height, SizeSpec::Hug);
+        assert_eq!(input.min_height, None);
+        // Chrome: $color.surface resolves in the hello_tabs theme
+        // (#ffffff); $border.strong / $color.text / $radius.sm are absent
+        // → silent literal fallbacks.
+        assert_eq!(
+            input.paint.background,
+            Some(Background::Color(rgb(0xffffff)))
+        );
+        let border = input.paint.border.as_ref().expect("border");
+        assert_eq!(border.color, rgb(0xb9c2cd));
+        assert_eq!(border.width, 1.0);
+        assert_eq!(border.style, BorderLineStyle::Solid);
+        assert_eq!(input.paint.color, Some(rgb(0x1d2733)));
+        assert_eq!(input.paint.radius, Some(5.0));
+        assert_eq!(input.paint.opacity, None);
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+        // The placeholder paints as the synthetic content child in the
+        // built-in muted color, at the built-in 13.8px content size.
+        assert_eq!(input.children.len(), 1);
+        let NodePlan::Node(content) = &input.children[0] else {
+            panic!("expected the content child");
+        };
+        assert_eq!(content.node_path, "root/email/content");
+        assert_eq!(content.kind, RenderKind::Text);
+        let text = content.text.as_ref().expect("content text");
+        assert_eq!(text.content, "Email");
+        assert_eq!(text.font_size, Some(13.8));
+        assert_eq!(text.font_weight, None);
+        assert_eq!(text.line_height, None);
+        assert_eq!(content.paint.color, Some(rgb(0x5d6a78)));
+    }
+
+    #[test]
+    fn text_input_value_binding_paints_the_initial_value() {
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        // constructed_frame() declares form.email = "ada@example.com".
+        let frame = component_frame(
+            &[],
+            &[],
+            &[parse_node(
+                r#"{ "id": "email", "type": "text_input",
+                     "props": { "text_input": { "placeholder": "Email" } },
+                     "bindings": { "value": "@form.email" } }"#,
+            )],
+        );
+        let ctx = constructed_ctx(&workspace, &themes, &frame);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "p", &mut diags);
+        let input = find_render(&plan, "root/email").expect("text_input plans");
+        // The bound initial value paints as the content in the resolved
+        // content color (NOT the placeholder muted).
+        assert_eq!(first_child_content(input), "ada@example.com");
+        let NodePlan::Node(content) = &input.children[0] else {
+            panic!();
+        };
+        assert_eq!(content.paint.color, Some(rgb(0x1d2733)));
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+    }
+
+    #[test]
+    fn text_input_empty_string_value_paints_the_placeholder() {
+        // Recorded decision: an empty string value means no content, so
+        // the placeholder paints (matching every native input).
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let mut frame = component_frame(
+            &[],
+            &[],
+            &[parse_node(
+                r#"{ "id": "name", "type": "text_input",
+                     "props": { "text_input": { "placeholder": "e.g. Ada Lovelace" } },
+                     "bindings": { "value": "@form.name" } }"#,
+            )],
+        );
+        frame.state.insert(
+            "form.name".to_string(),
+            crate::StateVar {
+                kind: "string".into(),
+                default: IrValue::Str(String::new()),
+            },
+        );
+        let ctx = constructed_ctx(&workspace, &themes, &frame);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "p", &mut diags);
+        let input = find_render(&plan, "root/name").expect("text_input plans");
+        assert_eq!(first_child_content(input), "e.g. Ada Lovelace");
+        let NodePlan::Node(content) = &input.children[0] else {
+            panic!();
+        };
+        assert_eq!(content.paint.color, Some(rgb(0x5d6a78)));
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+    }
+
+    #[test]
+    fn password_input_masks_the_value_and_number_paints_the_raw_string() {
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let mut frame = component_frame(
+            &[],
+            &[],
+            &[
+                parse_node(
+                    r#"{ "id": "pass", "type": "text_input",
+                         "props": { "text_input": { "input_type": "password",
+                                    "validator": "fn:validate_password" } },
+                         "bindings": { "value": "@form.password" } }"#,
+                ),
+                parse_node(
+                    r#"{ "id": "age", "type": "text_input",
+                         "props": { "text_input": { "input_type": "number" } },
+                         "bindings": { "value": "@form.age" } }"#,
+                ),
+            ],
+        );
+        frame.state.insert(
+            "form.password".to_string(),
+            crate::StateVar {
+                kind: "string".into(),
+                default: IrValue::Str("hunter2".into()),
+            },
+        );
+        frame.state.insert(
+            "form.age".to_string(),
+            crate::StateVar {
+                kind: "number".into(),
+                default: IrValue::Int(0),
+            },
+        );
+        let ctx = constructed_ctx(&workspace, &themes, &frame);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "p", &mut diags);
+        // Password: one bullet per character; the validator fn is NOT
+        // executed and records no diagnostic.
+        let pass = find_render(&plan, "root/pass").expect("password plans");
+        assert_eq!(first_child_content(pass), "\u{2022}".repeat(7));
+        // Number: the raw scalar string.
+        let age = find_render(&plan, "root/age").expect("number plans");
+        assert_eq!(first_child_content(age), "0");
+        assert!(
+            diags.items().iter().all(|d| d.node_path() != "root/pass"),
+            "the validator presence records no diagnostic: {:?}",
+            diags.items()
+        );
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+    }
+
+    #[test]
+    fn multiline_text_input_gets_the_textarea_defaults() {
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let frame = component_frame(
+            &[],
+            &[],
+            &[
+                parse_node(
+                    r#"{ "id": "bio", "type": "text_input",
+                         "props": { "text_input": { "multiline": true,
+                                    "placeholder": "A short description…" } } }"#,
+                ),
+                // A declared min_height wins over the 96px default.
+                parse_node(
+                    r#"{ "id": "tall", "type": "text_input",
+                         "props": { "text_input": { "multiline": true,
+                                    "min_height": 120 } } }"#,
+                ),
+            ],
+        );
+        let ctx = constructed_ctx(&workspace, &themes, &frame);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "p", &mut diags);
+        let bio = find_render(&plan, "root/bio").expect("multiline plans");
+        let layout = bio.layout.as_ref().expect("box layout");
+        // Top-aligned text stretched across the inner width.
+        assert_eq!(layout.layout, Layout::Column);
+        assert_eq!(layout.align, Align::Stretch);
+        assert_eq!(layout.justify, Justify::Start);
+        assert_eq!(layout.padding, [8.0, 11.0, 8.0, 11.0]);
+        assert_eq!(bio.min_height, Some(96.0));
+        let tall = find_render(&plan, "root/tall").expect("tall plans");
+        assert_eq!(tall.min_height, Some(120.0));
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+    }
+
+    #[test]
+    fn readonly_and_disabled_text_inputs_paint_the_alt_chrome() {
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let frame = component_frame(
+            &[],
+            &[],
+            &[
+                parse_node(
+                    r#"{ "id": "site", "type": "text_input",
+                         "props": { "text_input": { "readonly": true } },
+                         "bindings": { "value": "@form.email" } }"#,
+                ),
+                parse_node(
+                    r#"{ "id": "off", "type": "text_input",
+                         "props": { "text_input": { "disabled": true,
+                                    "placeholder": "Disabled" } } }"#,
+                ),
+            ],
+        );
+        let ctx = constructed_ctx(&workspace, &themes, &frame);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "p", &mut diags);
+        // readonly: alt background + muted content color, NO opacity;
+        // the bound value paints in the muted cascade color.
+        let site = find_render(&plan, "root/site").expect("readonly plans");
+        assert_eq!(
+            site.paint.background,
+            Some(Background::Color(rgb(0xeef1f5)))
+        );
+        assert_eq!(site.paint.color, Some(rgb(0x5d6a78)));
+        assert_eq!(site.paint.opacity, None);
+        assert_eq!(first_child_content(site), "ada@example.com");
+        let NodePlan::Node(site_content) = &site.children[0] else {
+            panic!();
+        };
+        assert_eq!(site_content.paint.color, Some(rgb(0x5d6a78)));
+        // disabled: the same alt chrome PLUS the 0.55 group opacity.
+        let off = find_render(&plan, "root/off").expect("disabled plans");
+        assert_eq!(off.paint.background, Some(Background::Color(rgb(0xeef1f5))));
+        assert_eq!(off.paint.color, Some(rgb(0x5d6a78)));
+        assert_eq!(off.paint.opacity, Some(0.55));
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+    }
+
+    #[test]
+    fn text_input_width_defaults_to_fill_and_declared_sizing_wins() {
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let frame = component_frame(
+            &[],
+            &[],
+            &[
+                parse_node(r#"{ "id": "default", "type": "text_input" }"#),
+                parse_node(
+                    r#"{ "id": "fixed", "type": "text_input",
+                         "props": { "text_input": { "width": { "mode": "fixed", "value": 200 },
+                                    "height": { "mode": "fill" } } } }"#,
+                ),
+                parse_node(
+                    r#"{ "id": "hug", "type": "text_input",
+                         "props": { "text_input": { "width": { "mode": "hug" } } } }"#,
+                ),
+            ],
+        );
+        let ctx = constructed_ctx(&workspace, &themes, &frame);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "p", &mut diags);
+        let default = find_render(&plan, "root/default").expect("default plans");
+        assert_eq!(default.width, SizeSpec::Fill);
+        assert_eq!(default.height, SizeSpec::Hug);
+        let fixed = find_render(&plan, "root/fixed").expect("fixed plans");
+        assert_eq!(fixed.width, SizeSpec::Fixed(200.0));
+        assert_eq!(fixed.height, SizeSpec::Fill);
+        let hug = find_render(&plan, "root/hug").expect("hug plans");
+        assert_eq!(hug.width, SizeSpec::Hug);
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+    }
+
+    #[test]
+    fn text_input_local_style_overrides_the_builtin_chrome_per_key() {
+        // The built-in chrome is the BOTTOM cascade layer: a local style
+        // key wins, the untouched keys keep their defaults.
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let frame = component_frame(
+            &[],
+            &[],
+            &[parse_node(
+                r##"{ "id": "i", "type": "text_input",
+                     "style": { "background": "#123456" } }"##,
+            )],
+        );
+        let ctx = constructed_ctx(&workspace, &themes, &frame);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "p", &mut diags);
+        let input = find_render(&plan, "root/i").expect("text_input plans");
+        assert_eq!(
+            input.paint.background,
+            Some(Background::Color(rgb(0x123456)))
+        );
+        assert_eq!(
+            input.paint.border.as_ref().expect("border").color,
+            rgb(0xb9c2cd)
+        );
+        assert_eq!(input.paint.radius, Some(5.0));
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+    }
+
+    #[test]
+    fn text_input_composite_bound_value_diagnoses_and_paints_the_placeholder() {
+        // Defense in depth for unvalidated IR: a value binding resolving
+        // to a map/list is not paintable content.
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let mut frame = component_frame(
+            &[],
+            &[],
+            &[parse_node(
+                r#"{ "id": "i", "type": "text_input",
+                     "props": { "text_input": { "placeholder": "P" } },
+                     "bindings": { "value": "@data.settings" } }"#,
+            )],
+        );
+        frame.state.insert(
+            "form.unused".to_string(),
+            crate::StateVar {
+                kind: "string".into(),
+                default: IrValue::Str(String::new()),
+            },
+        );
+        let ctx = constructed_ctx(&workspace, &themes, &frame);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "p", &mut diags);
+        let input = find_render(&plan, "root/i").expect("text_input plans");
+        assert_eq!(first_child_content(input), "P");
+        let mismatch = diags.of_kind(DiagnosticKind::TypeMismatch);
+        assert_eq!(mismatch.len(), 1);
+        assert_eq!(mismatch[0].node_path(), "root/i");
+    }
+
+    #[test]
+    fn select_paints_the_matched_option_label_inline_items() {
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let mut frame = component_frame(
+            &[],
+            &[],
+            &[parse_node(
+                r#"{ "id": "country", "type": "select",
+                     "props": { "select": { "placeholder": "Pick one" } },
+                     "bindings": { "value": "@form.country" },
+                     "options": { "items": [
+                        { "value": "br", "label": "Brazil" },
+                        { "value": "pt", "label": "Portugal" } ] } }"#,
+            )],
+        );
+        frame.state.insert(
+            "form.country".to_string(),
+            crate::StateVar {
+                kind: "string".into(),
+                default: IrValue::Str("pt".into()),
+            },
+        );
+        let ctx = constructed_ctx(&workspace, &themes, &frame);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "p", &mut diags);
+        let select = find_render(&plan, "root/country").expect("select plans");
+        assert_eq!(select.kind, RenderKind::Select);
+        // The matched option's label paints in the content color.
+        assert_eq!(first_child_content(select), "Portugal");
+        let NodePlan::Node(content) = &select.children[0] else {
+            panic!();
+        };
+        assert_eq!(content.paint.color, Some(rgb(0x1d2733)));
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+
+        // No match → the placeholder paints muted (a legitimate empty
+        // selection, no diagnostic).
+        let mut frame = component_frame(
+            &[],
+            &[],
+            &[parse_node(
+                r#"{ "id": "country", "type": "select",
+                     "props": { "select": { "placeholder": "Pick one" } },
+                     "bindings": { "value": "@form.country" },
+                     "options": { "items": [
+                        { "value": "br", "label": "Brazil" } ] } }"#,
+            )],
+        );
+        frame.state.insert(
+            "form.country".to_string(),
+            crate::StateVar {
+                kind: "string".into(),
+                default: IrValue::Str("ar".into()),
+            },
+        );
+        let ctx = constructed_ctx(&workspace, &themes, &frame);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "p", &mut diags);
+        let select = find_render(&plan, "root/country").expect("select plans");
+        assert_eq!(first_child_content(select), "Pick one");
+        let NodePlan::Node(content) = &select.children[0] else {
+            panic!();
+        };
+        assert_eq!(content.paint.color, Some(rgb(0x5d6a78)));
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+    }
+
+    #[test]
+    fn select_paints_the_matched_option_label_mapped_over_data() {
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let mut frame = component_frame(
+            &[],
+            &[],
+            &[parse_node(
+                r#"{ "id": "role", "type": "select",
+                     "props": { "select": { "placeholder": "Select a role…" } },
+                     "bindings": { "value": "@form.role" },
+                     "options": { "over": "@data.roles", "as": "r",
+                                  "value": "@r.value", "label": "@r.label" } }"#,
+            )],
+        );
+        frame.data = Some(crate::FrameData {
+            source: "inline".into(),
+            fixtures: None,
+            schema: None,
+            value: Some(ir(r#"{ "roles": [
+                    { "value": "", "label": "Select a role…" },
+                    { "value": "designer", "label": "Designer" },
+                    { "value": "engineer", "label": "Engineer" } ] }"#)),
+            endpoint: None,
+        });
+        frame.state.insert(
+            "form.role".to_string(),
+            crate::StateVar {
+                kind: "string".into(),
+                default: IrValue::Str("designer".into()),
+            },
+        );
+        let ctx = constructed_ctx(&workspace, &themes, &frame);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "p", &mut diags);
+        let select = find_render(&plan, "root/role").expect("select plans");
+        assert_eq!(first_child_content(select), "Designer");
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+
+        // Recorded decision: the empty string IS a matchable select value
+        // (a key into the option list) — it matches the explicit prompt
+        // option and paints its label as VALUE content, not the placeholder.
+        let mut frame = component_frame(
+            &[],
+            &[],
+            &[parse_node(
+                r#"{ "id": "role", "type": "select",
+                     "props": { "select": { "placeholder": "Pick one" } },
+                     "bindings": { "value": "@form.role" },
+                     "options": { "over": "@data.roles", "as": "r",
+                                  "value": "@r.value", "label": "@r.label" } }"#,
+            )],
+        );
+        frame.data = Some(crate::FrameData {
+            source: "inline".into(),
+            fixtures: None,
+            schema: None,
+            value: Some(ir(r#"{ "roles": [
+                    { "value": "", "label": "Select a role…" },
+                    { "value": "designer", "label": "Designer" } ] }"#)),
+            endpoint: None,
+        });
+        frame.state.insert(
+            "form.role".to_string(),
+            crate::StateVar {
+                kind: "string".into(),
+                default: IrValue::Str(String::new()),
+            },
+        );
+        let ctx = constructed_ctx(&workspace, &themes, &frame);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "p", &mut diags);
+        let select = find_render(&plan, "root/role").expect("select plans");
+        assert_eq!(first_child_content(select), "Select a role…");
+        let NodePlan::Node(content) = &select.children[0] else {
+            panic!();
+        };
+        assert_eq!(
+            content.paint.color,
+            Some(rgb(0x1d2733)),
+            "a matched label paints in the content color, not the placeholder muted"
+        );
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+    }
+
+    #[test]
+    fn select_unresolvable_options_ref_diagnoses_and_paints_the_placeholder() {
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let frame = component_frame(
+            &[],
+            &[],
+            &[parse_node(
+                r#"{ "id": "role", "type": "select",
+                     "props": { "select": { "placeholder": "Pick one" } },
+                     "options": { "over": "@data.nope", "as": "r",
+                                  "value": "@r.value", "label": "@r.label" } }"#,
+            )],
+        );
+        let ctx = constructed_ctx(&workspace, &themes, &frame);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "p", &mut diags);
+        let select = find_render(&plan, "root/role").expect("select plans");
+        assert_eq!(first_child_content(select), "Pick one");
+        assert_eq!(
+            diags.of_kind(DiagnosticKind::UnresolvedReference).len(),
+            1,
+            "diags: {:?}",
+            diags.items()
+        );
+    }
+
+    #[test]
+    fn select_paints_the_matched_option_label_plain_ref_form() {
+        // "options": "@data.plans" — items are {value, label} records.
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let mut frame = component_frame(
+            &[],
+            &[],
+            &[parse_node(
+                r#"{ "id": "plan", "type": "select",
+                     "props": { "select": { "placeholder": "Pick a plan" } },
+                     "bindings": { "value": "@form.plan" },
+                     "options": "@data.plans" }"#,
+            )],
+        );
+        frame.data = Some(crate::FrameData {
+            source: "inline".into(),
+            fixtures: None,
+            schema: None,
+            value: Some(ir(r#"{ "plans": [
+                    { "value": "free", "label": "Free" },
+                    { "value": "pro", "label": "Pro" } ] }"#)),
+            endpoint: None,
+        });
+        frame.state.insert(
+            "form.plan".to_string(),
+            crate::StateVar {
+                kind: "string".into(),
+                default: IrValue::Str("pro".into()),
+            },
+        );
+        let ctx = constructed_ctx(&workspace, &themes, &frame);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "p", &mut diags);
+        let select = find_render(&plan, "root/plan").expect("select plans");
+        assert_eq!(first_child_content(select), "Pro");
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+    }
+
+    #[test]
+    fn select_option_shape_failures_are_diagnosed_and_skipped() {
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let mut frame = component_frame(
+            &[],
+            &[],
+            &[
+                // A mapped label resolving to a non-string skips the item.
+                parse_node(
+                    r#"{ "id": "bad-label", "type": "select",
+                         "props": { "select": { "placeholder": "P" } },
+                         "bindings": { "value": "@form.role" },
+                         "options": { "over": "@data.roles", "as": "r",
+                                      "value": "@r.value", "label": "@r.num" } }"#,
+                ),
+                // A plain ref resolving to a non-list yields no options.
+                parse_node(
+                    r#"{ "id": "bad-source", "type": "select",
+                         "props": { "select": { "placeholder": "P" } },
+                         "options": "@data.settings" }"#,
+                ),
+            ],
+        );
+        frame.data = Some(crate::FrameData {
+            source: "inline".into(),
+            fixtures: None,
+            schema: None,
+            value: Some(ir(r#"{ "roles": [ { "value": "designer", "num": 42 } ],
+                    "settings": { "theme": "dark" } }"#)),
+            endpoint: None,
+        });
+        frame.state.insert(
+            "form.role".to_string(),
+            crate::StateVar {
+                kind: "string".into(),
+                default: IrValue::Str("designer".into()),
+            },
+        );
+        let ctx = constructed_ctx(&workspace, &themes, &frame);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "p", &mut diags);
+        // The bad-label item is skipped, so the bound value matches
+        // nothing and the placeholder paints.
+        let bad_label = find_render(&plan, "root/bad-label").expect("select plans");
+        assert_eq!(first_child_content(bad_label), "P");
+        let bad_source = find_render(&plan, "root/bad-source").expect("select plans");
+        assert_eq!(first_child_content(bad_source), "P");
+        assert_eq!(
+            diags.of_kind(DiagnosticKind::TypeMismatch).len(),
+            2,
+            "diags: {:?}",
+            diags.items()
+        );
+    }
+
+    #[test]
+    fn select_disabled_paints_the_alt_chrome_with_opacity() {
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let frame = component_frame(
+            &[],
+            &[],
+            &[parse_node(
+                r#"{ "id": "s", "type": "select",
+                     "props": { "select": { "disabled": true,
+                                "placeholder": "Pick one" } },
+                     "options": { "items": [ { "value": "a", "label": "A" } ] } }"#,
+            )],
+        );
+        let ctx = constructed_ctx(&workspace, &themes, &frame);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "p", &mut diags);
+        let select = find_render(&plan, "root/s").expect("select plans");
+        assert_eq!(
+            select.paint.background,
+            Some(Background::Color(rgb(0xeef1f5)))
+        );
+        assert_eq!(select.paint.color, Some(rgb(0x5d6a78)));
+        assert_eq!(select.paint.opacity, Some(0.55));
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+    }
+
+    #[test]
+    fn catalog_fixture_text_inputs_and_selects_plan_with_expected_chrome() {
+        // Proof over the real fixture: the sec-forms inputs/selects plan
+        // as chrome boxes with their content children, and no
+        // text_input/select stays an unsupported placeholder.
+        let (workspace, themes) = example_project("component_catalog_proto");
+        let frame = frame_of(&workspace, "catalog.frame.json");
+        let ctx = EvalContext::new(&workspace, &themes, "catalog.frame.json", frame, None);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "catalog", &mut diags);
+
+        let unsupported = diags.of_kind(DiagnosticKind::UnsupportedNodeType);
+        assert!(
+            unsupported.iter().all(|d| {
+                !d.message().contains("`text_input`") && !d.message().contains("`select`")
+            }),
+            "text_input/select must plan: {:?}",
+            unsupported.iter().map(|d| d.message()).collect::<Vec<_>>()
+        );
+
+        let forms = "root/main/content/sec-forms/d-form/d-form-body";
+        let inline = "root/main/content/sec-forms/d-inline-form/d-inline-form-body";
+
+        // The shared `.input` chrome holds on every control (the catalog
+        // theme resolves every token to the design-reference literal).
+        for path in [
+            format!("{forms}/f-name/name"),
+            format!("{forms}/row-ep/f-email/email"),
+            format!("{forms}/row-pa/f-pass/pass"),
+            format!("{forms}/f-role/role"),
+            format!("{inline}/f-cat/cat"),
+        ] {
+            let control = find_render(&plan, &path).unwrap_or_else(|| panic!("{path} plans"));
+            assert_eq!(
+                control.paint.background,
+                Some(Background::Color(rgb(0xffffff))),
+                "{path}"
+            );
+            let border = control.paint.border.as_ref().expect("border");
+            assert_eq!(border.color, rgb(0xb9c2cd), "{path}");
+            assert_eq!(border.width, 1.0, "{path}");
+            assert_eq!(control.paint.radius, Some(5.0), "{path}");
+            let layout = control.layout.as_ref().expect("box layout");
+            assert_eq!(layout.padding, [8.0, 11.0, 8.0, 11.0], "{path}");
+        }
+
+        // Unbound/empty-value inputs paint their placeholders muted.
+        let name = find_render(&plan, &format!("{forms}/f-name/name")).expect("name");
+        assert_eq!(name.kind, RenderKind::TextInput);
+        assert_eq!(
+            name.width,
+            SizeSpec::Fill,
+            "unspecified width defaults to fill"
+        );
+        assert_eq!(first_child_content(name), "e.g. Ada Lovelace");
+        let NodePlan::Node(name_content) = &name.children[0] else {
+            panic!();
+        };
+        assert_eq!(name_content.paint.color, Some(rgb(0x5d6a78)));
+        assert_eq!(
+            name_content.text.as_ref().expect("text").font_size,
+            Some(13.8)
+        );
+
+        let start = find_render(&plan, &format!("{forms}/f-start/start")).expect("start");
+        assert_eq!(first_child_content(start), "YYYY-MM-DD");
+
+        // Password: the bound initial value masks to one bullet per
+        // character; the validator fn records no diagnostic.
+        let pass_path = format!("{forms}/row-pa/f-pass/pass");
+        let pass = find_render(&plan, &pass_path).expect("pass");
+        assert_eq!(first_child_content(pass), "\u{2022}".repeat(7));
+        let NodePlan::Node(pass_content) = &pass.children[0] else {
+            panic!();
+        };
+        assert_eq!(pass_content.paint.color, Some(rgb(0x1d2733)));
+        assert!(
+            diags.items().iter().all(|d| d.node_path() != pass_path),
+            "the validator presence records no diagnostic: {:?}",
+            diags.items()
+        );
+
+        // Number: the raw scalar string of the bound initial value.
+        let age = find_render(&plan, &format!("{forms}/row-pa/f-age/age")).expect("age");
+        assert_eq!(first_child_content(age), "0");
+
+        // Multiline: the textarea defaults (96px min-height, top-aligned
+        // column) and the placeholder for the empty bound value.
+        let bio = find_render(&plan, &format!("{forms}/f-bio/bio")).expect("bio");
+        assert_eq!(bio.min_height, Some(96.0));
+        let bio_layout = bio.layout.as_ref().expect("box layout");
+        assert_eq!(bio_layout.layout, Layout::Column);
+        assert_eq!(bio_layout.justify, Justify::Start);
+        assert_eq!(first_child_content(bio), "A short description…");
+
+        // Readonly: alt chrome, the bound value painting muted.
+        let site = find_render(&plan, &format!("{forms}/f-site/site")).expect("site");
+        assert_eq!(
+            site.paint.background,
+            Some(Background::Color(rgb(0xeef1f5)))
+        );
+        assert_eq!(site.paint.opacity, None);
+        assert_eq!(first_child_content(site), "https://example.dev");
+        let NodePlan::Node(site_content) = &site.children[0] else {
+            panic!();
+        };
+        assert_eq!(site_content.paint.color, Some(rgb(0x5d6a78)));
+
+        // Select (mapped options): the bound "" matches the explicit
+        // prompt option and paints its label as value content.
+        let role = find_render(&plan, &format!("{forms}/f-role/role")).expect("role");
+        assert_eq!(role.kind, RenderKind::Select);
+        assert_eq!(role.width, SizeSpec::Fill);
+        assert_eq!(first_child_content(role), "Select a role…");
+        let NodePlan::Node(role_content) = &role.children[0] else {
+            panic!();
+        };
+        assert_eq!(role_content.paint.color, Some(rgb(0x1d2733)));
+
+        // Select (inline items): "" matches nothing → placeholder muted;
+        // the declared fixed width wins over the fill default.
+        let cat = find_render(&plan, &format!("{inline}/f-cat/cat")).expect("cat");
+        assert_eq!(cat.kind, RenderKind::Select);
+        assert_eq!(cat.width, SizeSpec::Fixed(160.0));
+        assert_eq!(first_child_content(cat), "All");
+        let NodePlan::Node(cat_content) = &cat.children[0] else {
+            panic!();
+        };
+        assert_eq!(cat_content.paint.color, Some(rgb(0x5d6a78)));
+
+        // The inline-form search input keeps its declared fixed width.
+        let search = find_render(&plan, &format!("{inline}/f-q/f-q-q")).expect("search");
+        assert_eq!(search.width, SizeSpec::Fixed(200.0));
+        assert_eq!(first_child_content(search), "Search the catalog…");
     }
 
     // -- Item 5: canvas scroll metrics override (Wave A2 router) --

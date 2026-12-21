@@ -78,13 +78,15 @@
 //! INNER SCROLLING with native gpui-base scrollbars routed through the
 //! Wave A2 scroll router; text leaves support multiline
 //! content and font weight/family. No images or SVG; the interactive
-//! primitives other than `button` (text_input, select, checkbox, radio,
-//! switch, slider) and overlays render as identified placeholders.
+//! primitives other than `button`, `text_input` and `select` (checkbox,
+//! radio, switch, slider) and overlays render as identified placeholders.
 //! Component instances expand in the shared planner (Wave 11) BEFORE
 //! conversion, and `button` plans as a box render plus its label text
-//! child or free children — both convert through the existing box/text
-//! arms below, so no new [`ProtoNode`] shapes or walker arms exist for
-//! them. `NodePlan::Placeholder` converts to
+//! child or free children while `text_input`/`select` plan as a chrome
+//! box render plus a synthetic content text child (the bound initial
+//! value or the placeholder) — all of them convert through the existing
+//! box/text arms below, so no new [`ProtoNode`] shapes or walker arms
+//! exist for them. `NodePlan::Placeholder` converts to
 //! identified content (never a silent skip), and a hidden root renders
 //! an empty placement. Conversion is TOTAL: the only `None` conversion
 //! result is `NodePlan::Hidden`, which the planner filters out of child

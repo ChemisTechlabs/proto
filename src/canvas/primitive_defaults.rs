@@ -13,15 +13,18 @@
 //! # Structure
 //!
 //! Defaults are structured **per primitive type** so the remaining
-//! primitives (`text_input`, `select`, `checkbox`, `radio`, `switch`,
-//! `slider`, `overlay`) plug in in later steps with the same shape:
+//! primitives (`checkbox`, `radio`, `switch`, `slider`, `overlay`) plug
+//! in in later steps with the same shape:
 //!
 //! - theme-**independent** measures (layout direction, alignment,
 //!   padding, convenience-label typography) are plain constants —
-//!   [`BUTTON_LAYOUT_DEFAULTS`], [`BUTTON_LABEL_TYPOGRAPHY`];
+//!   [`BUTTON_LAYOUT_DEFAULTS`], [`BUTTON_LABEL_TYPOGRAPHY`],
+//!   [`TEXT_INPUT_LAYOUT_DEFAULTS`], [`SELECT_LAYOUT_DEFAULTS`];
 //! - theme-**resolved** style keys (background, border, radius, label
 //!   color, disabled opacity) go through
-//!   [`resolve_button_style_defaults`], which takes a token-resolver
+//!   [`resolve_button_style_defaults`],
+//!   [`resolve_text_input_style_defaults`] and
+//!   [`resolve_select_style_defaults`], which take a token-resolver
 //!   closure so the module stays pure and unit-testable without a
 //!   window. `presentation.rs` wires the closure to
 //!   `ThemeSet::resolve_token` bound to the effective theme ref and uses
@@ -53,15 +56,29 @@
 //!   line-height 1.4 is carried as px — the IR never does unit algebra
 //!   (docs/ir-styles.md §3) — so the default is 13.5 × 1.4 = 18.9px.
 //! - **Disabled opacity sits in the cascade base** (the `opacity` key,
-//!   [`BUTTON_DISABLED_OPACITY`]), driven by the resolved
+//!   [`CONTROL_DISABLED_OPACITY`]), driven by the resolved
 //!   `InitialControlState` (a `disabled` binding wins over the prop
 //!   literal, [`super::eval_nodes`]). Classes/local style/bindings sit
-//!   above it per key, like every other default.
+//!   above it per key, like every other default. The constant is shared
+//!   by every primitive that paints a disabled state (`button`,
+//!   `text_input`, `select`).
 //! - **Border defaults come in three shapes** (see [`DefaultBorder`]):
 //!   the primary variant's border color follows the `$color.primary`
 //!   color token with a literal 1px solid width/style; the
 //!   secondary/no-variant border follows the `$border.strong` composite
 //!   token whole; the ghost border is literal transparent 1px solid.
+//! - **`text_input`/`select` share one chrome** (the design reference's
+//!   single `.input, select.input, textarea.input` rule): background
+//!   `$color.surface`, border `$border.strong` whole, radius `$radius.sm`,
+//!   content color `$color.text`, padding 8px vertical / 11px horizontal.
+//!   `readonly` or `disabled` paint the alt chrome (background
+//!   `$color.surface-alt`, content `$color.muted` — the `.input[readonly]`
+//!   / `.input:disabled` rules); `disabled` additionally paints the group
+//!   opacity. The **placeholder color is not a cascade key** (the style
+//!   vocabulary has no placeholder key): it is the fixed built-in
+//!   `$color.muted` default, resolved directly by the planner through
+//!   [`resolve_placeholder_color`], so classes/local style never repaint
+//!   it.
 
 use super::board_canvas::parse_hex_color;
 use super::diagnostics::{DiagnosticKind, RenderDiagnostic, RenderDiagnostics};
@@ -130,10 +147,51 @@ pub const BUTTON_LABEL_TYPOGRAPHY: LabelTypographyDefaults = LabelTypographyDefa
     line_height: 18.9,
 };
 
-/// The group opacity of a disabled button (the `.btn:disabled` rule of
-/// the design reference): the whole button — background, border and
-/// label — paints at 0.55.
-pub const BUTTON_DISABLED_OPACITY: f32 = 0.55;
+/// The group opacity of a disabled control (the `.btn:disabled` rule of
+/// the design reference, applied to every primitive that paints a
+/// disabled state): the whole control — background, border and
+/// content — paints at 0.55.
+pub const CONTROL_DISABLED_OPACITY: f32 = 0.55;
+
+/// The built-in layout defaults of a single-line `text_input` (the
+/// `.input` rule of the design reference): a row box, content
+/// vertically centered (align center) and left-aligned (justify start),
+/// padding 8px vertical / 11px horizontal. Width defaults to FILL
+/// through the planner (the rule's `display: block; width: 100%` — see
+/// `frame_plan::plan_leaf_control`); height hugs.
+pub const TEXT_INPUT_LAYOUT_DEFAULTS: PrimitiveLayoutDefaults = PrimitiveLayoutDefaults {
+    layout: Layout::Row,
+    align: Align::Center,
+    justify: Justify::Start,
+    padding: [8.0, 11.0, 8.0, 11.0],
+};
+
+/// The built-in layout defaults of a multiline `text_input` (the
+/// `textarea.input` rule of the design reference): a column box, content
+/// stretched across the inner width (align stretch) and top-aligned
+/// (justify start), same 8px/11px padding.
+pub const TEXT_INPUT_MULTILINE_LAYOUT_DEFAULTS: PrimitiveLayoutDefaults = PrimitiveLayoutDefaults {
+    layout: Layout::Column,
+    align: Align::Stretch,
+    justify: Justify::Start,
+    padding: [8.0, 11.0, 8.0, 11.0],
+};
+
+/// The built-in layout defaults of a `select`: the closed control paints
+/// the same `.input` chrome as a single-line `text_input`.
+pub const SELECT_LAYOUT_DEFAULTS: PrimitiveLayoutDefaults = TEXT_INPUT_LAYOUT_DEFAULTS;
+
+/// The built-in min-height of a multiline `text_input` (the
+/// `textarea.input` rule's `min-height: 96px`), applied by the planner
+/// when the node declares no `min_height` prop.
+pub const TEXT_INPUT_MULTILINE_MIN_HEIGHT: f32 = 96.0;
+
+/// The built-in content font size of a `text_input`/`select`: 13.8px
+/// (the `.input` rule's `font-size: 0.92rem` at the 15px root em). No
+/// font weight or line-height is defaulted — the rule sets neither, so
+/// the text system defaults apply unless the cascade sets them (the
+/// engine never approximates a near-miss value; see the module docs).
+pub const INPUT_CONTENT_FONT_SIZE: f32 = 13.8;
 
 // ------------------------------------------------------------------
 // Default value descriptors: a token ref plus a literal fallback
@@ -250,12 +308,62 @@ fn button_variant_defaults(variant: Option<ButtonVariant>) -> ButtonVariantDefau
     }
 }
 
-/// The built-in corner radius default of a button: `$radius.sm` when it
-/// resolves, else the literal 5px.
-const BUTTON_RADIUS: DefaultDimension = DefaultDimension {
+/// The built-in corner radius default of the primitives that paint the
+/// design reference's small-radius chrome (`button`, `text_input`,
+/// `select`): `$radius.sm` when it resolves, else the literal 5px.
+const RADIUS_SM_DEFAULT: DefaultDimension = DefaultDimension {
     token: Some("$radius.sm"),
     fallback: 5.0,
 };
+
+/// The per-state built-in chrome colors of the shared `.input` rule
+/// (`.input, select.input, textarea.input` in the design reference):
+/// the normal chrome and the readonly/disabled alt chrome.
+#[derive(Debug, Clone)]
+struct InputChromeDefaults {
+    /// Normal background: `$color.surface`.
+    background: DefaultColor,
+    /// Readonly/disabled background: `$color.surface-alt`.
+    background_alt: DefaultColor,
+    /// Border: the `$border.strong` composite whole.
+    border: DefaultBorder,
+    /// Normal content color: `$color.text`.
+    color: DefaultColor,
+    /// Placeholder color and readonly/disabled content color:
+    /// `$color.muted`.
+    color_muted: DefaultColor,
+}
+
+/// The built-in chrome color defaults of the shared `.input` rule.
+/// Fallbacks are the design-reference literals.
+fn input_chrome_defaults() -> InputChromeDefaults {
+    InputChromeDefaults {
+        background: DefaultColor {
+            token: Some("$color.surface"),
+            fallback: rgb(0xffffff),
+        },
+        background_alt: DefaultColor {
+            token: Some("$color.surface-alt"),
+            fallback: rgb(0xeef1f5),
+        },
+        border: DefaultBorder::Composite {
+            token: "$border.strong",
+            fallback: ResolvedBorder {
+                color: rgb(0xb9c2cd),
+                width: 1.0,
+                style: BorderLineStyle::Solid,
+            },
+        },
+        color: DefaultColor {
+            token: Some("$color.text"),
+            fallback: rgb(0x1d2733),
+        },
+        color_muted: DefaultColor {
+            token: Some("$color.muted"),
+            fallback: rgb(0x5d6a78),
+        },
+    }
+}
 
 // ------------------------------------------------------------------
 // Resolution (pure: the token resolver arrives as a closure)
@@ -306,16 +414,131 @@ pub fn resolve_button_style_defaults(
         )),
         radius: Some(resolve_dimension_default(
             resolve_token,
-            &BUTTON_RADIUS,
+            &RADIUS_SM_DEFAULT,
             node_path,
             diags,
         )),
         ..Default::default()
     };
     if disabled {
-        out.opacity = Some(BUTTON_DISABLED_OPACITY);
+        out.opacity = Some(CONTROL_DISABLED_OPACITY);
     }
     out
+}
+
+/// Resolve the built-in style defaults of the shared `.input` chrome —
+/// the **bottom cascade layer** for `text_input` and `select` nodes.
+///
+/// `muted` selects the readonly/disabled alt chrome (alt background +
+/// muted content color — the `.input[readonly]`/`.input:disabled` rules
+/// of the design reference); `disabled` additionally sets the group
+/// opacity ([`CONTROL_DISABLED_OPACITY`]). Every key the defaults set
+/// can be overridden per key by the layers above (classes, local style,
+/// `style.*` bindings). Absent optional default tokens fall back
+/// silently; genuinely broken refs record a diagnostic and fall back.
+fn resolve_input_chrome_style_defaults(
+    muted: bool,
+    disabled: bool,
+    resolve_token: &TokenResolver,
+    node_path: &str,
+    diags: &mut RenderDiagnostics,
+) -> ResolvedStyle {
+    let defaults = input_chrome_defaults();
+    let mut out = ResolvedStyle {
+        background: Some(Background::Color(resolve_color_default(
+            resolve_token,
+            if muted {
+                &defaults.background_alt
+            } else {
+                &defaults.background
+            },
+            node_path,
+            diags,
+        ))),
+        border: Some(resolve_border_default(
+            resolve_token,
+            &defaults.border,
+            node_path,
+            diags,
+        )),
+        color: Some(resolve_color_default(
+            resolve_token,
+            if muted {
+                &defaults.color_muted
+            } else {
+                &defaults.color
+            },
+            node_path,
+            diags,
+        )),
+        radius: Some(resolve_dimension_default(
+            resolve_token,
+            &RADIUS_SM_DEFAULT,
+            node_path,
+            diags,
+        )),
+        ..Default::default()
+    };
+    if disabled {
+        out.opacity = Some(CONTROL_DISABLED_OPACITY);
+    }
+    out
+}
+
+/// Resolve the built-in `text_input` style defaults — the **bottom
+/// cascade layer** for a text_input node.
+///
+/// `readonly` is the node's resolved `readonly` prop; `disabled` is the
+/// resolved initial control state (a `disabled` binding wins over the
+/// prop literal upstream, in [`super::eval_nodes`]). Either paints the
+/// alt chrome; disabled additionally paints the group opacity.
+pub fn resolve_text_input_style_defaults(
+    readonly: bool,
+    disabled: bool,
+    resolve_token: &TokenResolver,
+    node_path: &str,
+    diags: &mut RenderDiagnostics,
+) -> ResolvedStyle {
+    resolve_input_chrome_style_defaults(
+        readonly || disabled,
+        disabled,
+        resolve_token,
+        node_path,
+        diags,
+    )
+}
+
+/// Resolve the built-in `select` style defaults — the **bottom cascade
+/// layer** for a select node (the same `.input` chrome; a select has no
+/// readonly state). `disabled` is the resolved initial control state.
+pub fn resolve_select_style_defaults(
+    disabled: bool,
+    resolve_token: &TokenResolver,
+    node_path: &str,
+    diags: &mut RenderDiagnostics,
+) -> ResolvedStyle {
+    resolve_input_chrome_style_defaults(disabled, disabled, resolve_token, node_path, diags)
+}
+
+/// Resolve the built-in placeholder color of a leaf control:
+/// `$color.muted` when it resolves, else the literal #5d6a78.
+///
+/// The placeholder color is **not a cascade key** (the style vocabulary
+/// has no placeholder key): it is a fixed built-in default the planner
+/// reads directly, so classes/local style/`style.*` bindings never
+/// repaint it. Absent optional tokens fall back silently; genuinely
+/// broken refs record a diagnostic and fall back.
+pub fn resolve_placeholder_color(
+    resolve_token: &TokenResolver,
+    node_path: &str,
+    diags: &mut RenderDiagnostics,
+) -> Rgba {
+    resolve_color_default(
+        resolve_token,
+        &input_chrome_defaults().color_muted,
+        node_path,
+        diags,
+    )
 }
 
 /// Whether a token-resolution error means the optional default token is
@@ -821,6 +1044,178 @@ mod tests {
         assert_eq!(BUTTON_LABEL_TYPOGRAPHY.font_size, 13.5);
         assert_eq!(BUTTON_LABEL_TYPOGRAPHY.font_weight, 600.0);
         assert_eq!(BUTTON_LABEL_TYPOGRAPHY.line_height, 18.9);
-        assert_eq!(BUTTON_DISABLED_OPACITY, 0.55);
+        assert_eq!(CONTROL_DISABLED_OPACITY, 0.55);
+        // The shared `.input` chrome (design reference styles.css).
+        assert_eq!(TEXT_INPUT_LAYOUT_DEFAULTS.layout, Layout::Row);
+        assert_eq!(TEXT_INPUT_LAYOUT_DEFAULTS.align, Align::Center);
+        assert_eq!(TEXT_INPUT_LAYOUT_DEFAULTS.justify, Justify::Start);
+        assert_eq!(TEXT_INPUT_LAYOUT_DEFAULTS.padding, [8.0, 11.0, 8.0, 11.0]);
+        assert_eq!(TEXT_INPUT_MULTILINE_LAYOUT_DEFAULTS.layout, Layout::Column);
+        assert_eq!(TEXT_INPUT_MULTILINE_LAYOUT_DEFAULTS.align, Align::Stretch);
+        assert_eq!(TEXT_INPUT_MULTILINE_LAYOUT_DEFAULTS.justify, Justify::Start);
+        assert_eq!(
+            TEXT_INPUT_MULTILINE_LAYOUT_DEFAULTS.padding,
+            [8.0, 11.0, 8.0, 11.0]
+        );
+        assert_eq!(SELECT_LAYOUT_DEFAULTS, TEXT_INPUT_LAYOUT_DEFAULTS);
+        assert_eq!(TEXT_INPUT_MULTILINE_MIN_HEIGHT, 96.0);
+        assert_eq!(INPUT_CONTENT_FONT_SIZE, 13.8);
+    }
+
+    // -- text_input / select: the shared `.input` chrome --------------------
+
+    #[test]
+    fn input_chrome_falls_back_silently_without_tokens() {
+        // No theme tokens at all: every default takes its literal
+        // fallback and NOT ONE diagnostic is recorded.
+        let mut diags = RenderDiagnostics::new();
+        let input = resolve_text_input_style_defaults(
+            false,
+            false,
+            &absent_resolver(),
+            "root/i",
+            &mut diags,
+        );
+        assert_eq!(input.background, Some(Background::Color(rgb(0xffffff))));
+        let border = input.border.expect("border default");
+        assert_eq!(border.color, rgb(0xb9c2cd));
+        assert_eq!(border.width, 1.0);
+        assert_eq!(border.style, BorderLineStyle::Solid);
+        assert_eq!(input.color, Some(rgb(0x1d2733)));
+        assert_eq!(input.radius, Some(5.0));
+        assert_eq!(input.opacity, None);
+
+        let select = resolve_select_style_defaults(false, &absent_resolver(), "root/s", &mut diags);
+        assert_eq!(select.background, Some(Background::Color(rgb(0xffffff))));
+        assert_eq!(select.color, Some(rgb(0x1d2733)));
+        assert_eq!(select.radius, Some(5.0));
+        assert_eq!(select.opacity, None);
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+    }
+
+    #[test]
+    fn input_chrome_resolves_through_the_theme() {
+        // The token refs win over the literals when the theme defines
+        // them.
+        let resolver = resolver_with(&[
+            ("$color.surface", str_value("#ff0000")),
+            ("$color.text", str_value("#00ff00")),
+            ("$color.muted", str_value("#0000ff")),
+            ("$radius.sm", str_value("7px")),
+            (
+                "$border.strong",
+                IrValue::Map(BTreeMap::from([
+                    ("color".into(), str_value("#112233")),
+                    ("width".into(), str_value("2px")),
+                    ("style".into(), str_value("dashed")),
+                ])),
+            ),
+        ]);
+        let mut diags = RenderDiagnostics::new();
+        let style =
+            resolve_text_input_style_defaults(false, false, &resolver, "root/i", &mut diags);
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+        assert_eq!(style.background, Some(Background::Color(rgb(0xff0000))));
+        let border = style.border.expect("border");
+        assert_eq!(border.color, rgb(0x112233));
+        assert_eq!(border.width, 2.0);
+        assert_eq!(border.style, BorderLineStyle::Dashed);
+        assert_eq!(style.color, Some(rgb(0x00ff00)));
+        assert_eq!(style.radius, Some(7.0));
+        // The placeholder color follows $color.muted too.
+        assert_eq!(
+            resolve_placeholder_color(&resolver, "root/i", &mut diags),
+            rgb(0x0000ff)
+        );
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+    }
+
+    #[test]
+    fn readonly_and_disabled_paint_the_alt_chrome() {
+        // Against an absent-token theme, so the literals show.
+        let mut diags = RenderDiagnostics::new();
+
+        // readonly: alt background + muted content, NO group opacity.
+        let readonly = resolve_text_input_style_defaults(
+            true,
+            false,
+            &absent_resolver(),
+            "root/i",
+            &mut diags,
+        );
+        assert_eq!(readonly.background, Some(Background::Color(rgb(0xeef1f5))));
+        assert_eq!(readonly.color, Some(rgb(0x5d6a78)));
+        assert_eq!(readonly.opacity, None);
+        // The border and radius are unchanged by the alt chrome.
+        assert_eq!(readonly.border.expect("border").color, rgb(0xb9c2cd));
+        assert_eq!(readonly.radius, Some(5.0));
+
+        // disabled: the same alt chrome PLUS the group opacity.
+        let disabled = resolve_text_input_style_defaults(
+            false,
+            true,
+            &absent_resolver(),
+            "root/i",
+            &mut diags,
+        );
+        assert_eq!(disabled.background, Some(Background::Color(rgb(0xeef1f5))));
+        assert_eq!(disabled.color, Some(rgb(0x5d6a78)));
+        assert_eq!(disabled.opacity, Some(CONTROL_DISABLED_OPACITY));
+
+        // A select has no readonly state: only disabled paints alt.
+        let select_enabled =
+            resolve_select_style_defaults(false, &absent_resolver(), "root/s", &mut diags);
+        assert_eq!(
+            select_enabled.background,
+            Some(Background::Color(rgb(0xffffff)))
+        );
+        assert_eq!(select_enabled.opacity, None);
+        let select_disabled =
+            resolve_select_style_defaults(true, &absent_resolver(), "root/s", &mut diags);
+        assert_eq!(
+            select_disabled.background,
+            Some(Background::Color(rgb(0xeef1f5)))
+        );
+        assert_eq!(select_disabled.color, Some(rgb(0x5d6a78)));
+        assert_eq!(select_disabled.opacity, Some(CONTROL_DISABLED_OPACITY));
+
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+    }
+
+    #[test]
+    fn placeholder_color_falls_back_to_the_muted_literal() {
+        let mut diags = RenderDiagnostics::new();
+        assert_eq!(
+            resolve_placeholder_color(&absent_resolver(), "root/i", &mut diags),
+            rgb(0x5d6a78)
+        );
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+    }
+
+    #[test]
+    fn input_chrome_broken_ref_diagnoses_and_falls_back() {
+        // An alias cycle is genuinely broken (not absent): diagnostic +
+        // literal fallback, for the chrome resolvers and the placeholder
+        // color alike.
+        let broken = |token: &str| -> Result<IrValue, TokenError> {
+            let _ = token;
+            Err(TokenError::AliasCycle("color.surface".into()))
+        };
+        let mut diags = RenderDiagnostics::new();
+        let style = resolve_text_input_style_defaults(false, false, &broken, "root/i", &mut diags);
+        assert_eq!(style.background, Some(Background::Color(rgb(0xffffff))));
+        assert_eq!(style.color, Some(rgb(0x1d2733)));
+        assert_eq!(style.radius, Some(5.0));
+        assert_eq!(
+            resolve_placeholder_color(&broken, "root/i", &mut diags),
+            rgb(0x5d6a78)
+        );
+        // background, border composite, color, radius, placeholder.
+        assert_eq!(
+            diags.of_kind(DiagnosticKind::UnknownToken).len(),
+            5,
+            "diags: {:?}",
+            diags.items()
+        );
     }
 }
