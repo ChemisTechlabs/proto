@@ -34,7 +34,8 @@ pub struct Style {
     /// Paint fill: color or gradient token ref (`$color.*`, `$gradient.*`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<IrValue>,
-    /// Border composite token ref (`$border.*`: color + width + style).
+    /// Border composite token ref (`$border.*`: color + width + style,
+    /// with optional per-side width overrides under `sides`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub border: Option<IrValue>,
     /// Border color token ref (`$color.*`).
@@ -228,5 +229,32 @@ mod tests {
         let text = serde_json::to_string(&s).unwrap();
         let back: Style = serde_json::from_str(&text).unwrap();
         assert_eq!(s, back);
+    }
+
+    #[test]
+    fn border_composite_with_per_side_sides_round_trips() {
+        // The border composite is an IrValue map (validated at
+        // presentation time, not by serde): a literal composite carrying
+        // the optional `sides` per-side width overrides parses and
+        // serializes unchanged.
+        let s: Style = json(
+            r##"{
+                "border": {
+                    "color": "#d8dee6",
+                    "width": "0px",
+                    "style": "solid",
+                    "sides": { "bottom": { "width": "1px" } }
+                }
+            }"##,
+        );
+        let border = s.border.as_ref().expect("border");
+        let IrValue::Map(map) = border else {
+            panic!("border must be a composite map");
+        };
+        assert!(map.contains_key("sides"));
+        let text = serde_json::to_string(&s).unwrap();
+        let back: Style = serde_json::from_str(&text).unwrap();
+        assert_eq!(s, back);
+        assert_eq!(back.names(), vec!["border"]);
     }
 }

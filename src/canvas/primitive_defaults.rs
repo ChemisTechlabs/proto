@@ -425,7 +425,7 @@ fn button_variant_defaults(variant: Option<ButtonVariant>) -> ButtonVariantDefau
         token: "$border.strong",
         fallback: ResolvedBorder {
             color: rgb(0xb9c2cd),
-            width: 1.0,
+            widths: [1.0; 4],
             style: BorderLineStyle::Solid,
         },
     };
@@ -462,7 +462,7 @@ fn button_variant_defaults(variant: Option<ButtonVariant>) -> ButtonVariantDefau
             },
             border: DefaultBorder::Literal(ResolvedBorder {
                 color: rgba(0x00000000),
-                width: 1.0,
+                widths: [1.0; 4],
                 style: BorderLineStyle::Solid,
             }),
             label_color: DefaultColor {
@@ -538,7 +538,7 @@ fn input_chrome_defaults() -> InputChromeDefaults {
             token: "$border.strong",
             fallback: ResolvedBorder {
                 color: rgb(0xb9c2cd),
-                width: 1.0,
+                widths: [1.0; 4],
                 style: BorderLineStyle::Solid,
             },
         },
@@ -594,7 +594,7 @@ fn strong_border_default() -> DefaultBorder {
         token: "$border.strong",
         fallback: ResolvedBorder {
             color: rgb(0xb9c2cd),
-            width: 1.0,
+            widths: [1.0; 4],
             style: BorderLineStyle::Solid,
         },
     }
@@ -1040,7 +1040,7 @@ pub fn resolve_slider_shape_defaults(
         ),
         thumb_border: ResolvedBorder {
             color: resolve_color_default(resolve_token, &primary_default(), node_path, diags),
-            width: SLIDER_THUMB_BORDER_WIDTH,
+            widths: [SLIDER_THUMB_BORDER_WIDTH; 4],
             style: BorderLineStyle::Solid,
         },
     }
@@ -1133,7 +1133,7 @@ fn resolve_border_default(
         DefaultBorder::Literal(border) => border.clone(),
         DefaultBorder::Color(color) => ResolvedBorder {
             color: resolve_color_default(resolve_token, color, node_path, diags),
-            width: 1.0,
+            widths: [1.0; 4],
             style: BorderLineStyle::Solid,
         },
         DefaultBorder::Composite { token, fallback } => {
@@ -1166,7 +1166,8 @@ fn resolve_border_color_default(
 // Shape parsing of resolved token values
 // ------------------------------------------------------------------
 // These mirror the per-key parsers of `super::presentation` (hex colors,
-// `Npx`/number dimensions, the `{color, width, style}` border composite)
+// `Npx`/number dimensions, the `{color, width, style, sides?}` border
+// composite)
 // operating on an already-resolved token value: the theme resolution has
 // already followed DTCG aliases, so no further dereference happens here.
 
@@ -1235,8 +1236,12 @@ fn parse_default_dimension(
 }
 
 /// Parse a resolved default border composite: `{color, width, style}`
-/// with every documented field (the same requiredness policy as
-/// `super::presentation`).
+/// with every documented all-sides field plus the optional `sides`
+/// per-side width overrides (the same requiredness policy as
+/// `super::presentation`). Unlike the presentation parser, the value is
+/// already token-resolved, so a side `width` must be a literal px
+/// dimension — a ref string inside a default composite is broken (the
+/// literal fallback), exactly like the all-sides `width` field today.
 fn parse_default_border(
     value: IrValue,
     node_path: &str,
@@ -1280,11 +1285,76 @@ fn parse_default_border(
             None
         }
     })?;
+    let widths = parse_default_border_sides(&map, width, node_path, diags)?;
     Some(ResolvedBorder {
         color,
-        width,
+        widths,
         style,
     })
+}
+
+/// The optional `sides` per-side width overrides of a resolved default
+/// border composite — the mirror of
+/// `super::presentation::EvalContext::parse_border_sides` operating on an
+/// already-resolved value (no token dereference; see
+/// [`parse_default_border`]). A malformed `sides` map fails the whole
+/// composite like a broken required field.
+fn parse_default_border_sides(
+    map: &BTreeMap<String, IrValue>,
+    base_width: f32,
+    node_path: &str,
+    diags: &mut RenderDiagnostics,
+) -> Option<[f32; 4]> {
+    let sides = match map.get("sides") {
+        None => return Some([base_width; 4]),
+        Some(IrValue::Map(sides)) => sides,
+        Some(_) => {
+            diags.push(RenderDiagnostic::new(
+                node_path,
+                None,
+                DiagnosticKind::InvalidComposite,
+                "built-in default border token has a non-map `sides` value; using the literal fallback",
+            ));
+            return None;
+        }
+    };
+    const SIDE_NAMES: [(&str, usize); 4] = [("top", 0), ("right", 1), ("bottom", 2), ("left", 3)];
+    let mut widths = [base_width; 4];
+    for (name, value) in sides {
+        let Some(&(_, index)) = SIDE_NAMES.iter().find(|(side, _)| side == name) else {
+            diags.push(RenderDiagnostic::new(
+                node_path,
+                Some(name.clone()),
+                DiagnosticKind::InvalidComposite,
+                "built-in default border token has an unknown side (expected top|right|bottom|left); using the literal fallback",
+            ));
+            return None;
+        };
+        let IrValue::Map(entry) = value else {
+            diags.push(RenderDiagnostic::new(
+                node_path,
+                Some(name.clone()),
+                DiagnosticKind::InvalidComposite,
+                "built-in default border token has a non-map side entry (expected {width}); using the literal fallback",
+            ));
+            return None;
+        };
+        for field in entry.keys() {
+            if field != "width" {
+                diags.push(RenderDiagnostic::new(
+                    node_path,
+                    Some(format!("{name}.{field}")),
+                    DiagnosticKind::InvalidComposite,
+                    "built-in default border token side entries support `width` only (per-side color/style are not supported); using the literal fallback",
+                ));
+                return None;
+            }
+        }
+        let width = required_default_field(entry, "width", node_path, diags)
+            .and_then(|v| parse_default_dimension(v, node_path, diags))?;
+        widths[index] = width;
+    }
+    Some(widths)
 }
 
 /// One required field of a default composite; a missing field is broken
@@ -1373,7 +1443,7 @@ mod tests {
         assert_eq!(style.background, Some(Background::Color(rgb(0xeef1f5))));
         let border = style.border.expect("border default");
         assert_eq!(border.color, rgb(0xb9c2cd));
-        assert_eq!(border.width, 1.0);
+        assert_eq!(border.widths, [1.0; 4]);
         assert_eq!(border.style, BorderLineStyle::Solid);
         assert_eq!(style.color, Some(rgb(0x1d2733)));
         assert_eq!(style.radius, Some(5.0));
@@ -1482,7 +1552,7 @@ mod tests {
         let ghost_border = ghost.border.expect("border");
         assert_eq!(ghost_border.color, rgba(0x00000000));
         assert_eq!(
-            ghost_border.width, 1.0,
+            ghost_border.widths, [1.0; 4],
             "a transparent border still takes its 1px of layout"
         );
         assert_eq!(ghost.color, Some(rgb(0x2f6fed)));
@@ -1517,7 +1587,7 @@ mod tests {
         assert!(diags.is_empty(), "diags: {:?}", diags.items());
         let border = style.border.expect("border");
         assert_eq!(border.color, rgb(0x112233));
-        assert_eq!(border.width, 2.0);
+        assert_eq!(border.widths, [2.0; 4]);
         assert_eq!(border.style, BorderLineStyle::Dashed);
     }
 
@@ -1634,7 +1704,7 @@ mod tests {
         assert_eq!(input.background, Some(Background::Color(rgb(0xffffff))));
         let border = input.border.expect("border default");
         assert_eq!(border.color, rgb(0xb9c2cd));
-        assert_eq!(border.width, 1.0);
+        assert_eq!(border.widths, [1.0; 4]);
         assert_eq!(border.style, BorderLineStyle::Solid);
         assert_eq!(input.color, Some(rgb(0x1d2733)));
         assert_eq!(input.radius, Some(5.0));
@@ -1673,7 +1743,7 @@ mod tests {
         assert_eq!(style.background, Some(Background::Color(rgb(0xff0000))));
         let border = style.border.expect("border");
         assert_eq!(border.color, rgb(0x112233));
-        assert_eq!(border.width, 2.0);
+        assert_eq!(border.widths, [2.0; 4]);
         assert_eq!(border.style, BorderLineStyle::Dashed);
         assert_eq!(style.color, Some(rgb(0x00ff00)));
         assert_eq!(style.radius, Some(7.0));
@@ -1815,7 +1885,7 @@ mod tests {
             resolve_checkbox_shape_defaults(false, &absent_resolver(), "root/c", &mut diags);
         assert_eq!(unchecked.box_background, rgb(0xffffff));
         assert_eq!(unchecked.box_border.color, rgb(0xb9c2cd));
-        assert_eq!(unchecked.box_border.width, 1.0);
+        assert_eq!(unchecked.box_border.widths, [1.0; 4]);
         assert_eq!(unchecked.box_border.style, BorderLineStyle::Solid);
         assert_eq!(unchecked.glyph_color, None);
 
@@ -1823,7 +1893,7 @@ mod tests {
             resolve_checkbox_shape_defaults(true, &absent_resolver(), "root/c", &mut diags);
         assert_eq!(checked.box_background, rgb(0x2f6fed));
         assert_eq!(checked.box_border.color, rgb(0x2f6fed));
-        assert_eq!(checked.box_border.width, 1.0);
+        assert_eq!(checked.box_border.widths, [1.0; 4]);
         assert_eq!(checked.glyph_color, Some(rgb(0xffffff)));
         assert!(diags.is_empty(), "diags: {:?}", diags.items());
 
@@ -1894,7 +1964,7 @@ mod tests {
         assert_eq!(shapes.fill_background, rgb(0x2f6fed));
         assert_eq!(shapes.thumb_background, rgb(0xffffff));
         assert_eq!(shapes.thumb_border.color, rgb(0x2f6fed));
-        assert_eq!(shapes.thumb_border.width, 2.0);
+        assert_eq!(shapes.thumb_border.widths, [2.0; 4]);
         assert_eq!(shapes.thumb_border.style, BorderLineStyle::Solid);
         assert!(diags.is_empty(), "diags: {:?}", diags.items());
 
@@ -1921,6 +1991,44 @@ mod tests {
         let mut diags = RenderDiagnostics::new();
         let off = resolve_switch_shape_defaults(false, &wrong_shape, "root/s", &mut diags);
         assert_eq!(off.track_background, rgb(0xb9c2cd));
+        assert_eq!(diags.of_kind(DiagnosticKind::InvalidComposite).len(), 1);
+    }
+
+    #[test]
+    fn a_default_border_composite_with_sides_resolves_per_side_widths() {
+        // The mirror parser honors the composite's optional `sides`
+        // per-side width overrides, exactly like the presentation parser.
+        let sides_border = |sides: &str| {
+            resolver_with(&[(
+                "$border.strong",
+                serde_json::from_str(&format!(
+                    r##"{{ "color": "#b9c2cd", "width": "0px", "style": "solid", "sides": {sides} }}"##
+                ))
+                .unwrap(),
+            )])
+        };
+        // The UNCHECKED box border is the `$border.strong` composite
+        // (the checked one is a plain primary color, not a composite).
+        let mut diags = RenderDiagnostics::new();
+        let resolver = sides_border(r##"{ "bottom": { "width": "2px" } }"##);
+        let unchecked = resolve_checkbox_shape_defaults(false, &resolver, "root/c", &mut diags);
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+        assert_eq!(unchecked.box_border.widths, [0.0, 0.0, 2.0, 0.0]);
+        assert_eq!(unchecked.box_border.color, rgb(0xb9c2cd));
+
+        // A malformed `sides` map is broken like a wrong-shaped composite:
+        // diagnostic + the literal fallback (uniform 1px).
+        let mut diags = RenderDiagnostics::new();
+        let resolver = sides_border(r##"{ "middle": { "width": "2px" } }"##);
+        let unchecked = resolve_checkbox_shape_defaults(false, &resolver, "root/c", &mut diags);
+        assert_eq!(unchecked.box_border.widths, [1.0; 4]);
+        assert_eq!(diags.of_kind(DiagnosticKind::InvalidComposite).len(), 1);
+
+        // Per-side color is not supported: diagnostic + fallback.
+        let mut diags = RenderDiagnostics::new();
+        let resolver = sides_border(r##"{ "bottom": { "width": "2px", "color": "#ff0000" } }"##);
+        let unchecked = resolve_checkbox_shape_defaults(false, &resolver, "root/c", &mut diags);
+        assert_eq!(unchecked.box_border.widths, [1.0; 4]);
         assert_eq!(diags.of_kind(DiagnosticKind::InvalidComposite).len(), 1);
     }
 

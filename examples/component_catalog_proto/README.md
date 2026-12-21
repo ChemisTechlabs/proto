@@ -105,7 +105,7 @@ legacy tokens kept at their original values (`$radius.lg`, `$type.body-lg`,
 | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `<div class="app">` with `grid-template-columns: 250px 1fr`                                                                                                                                                                                                                | root `page` → `sidebar` container (fixed 250 width) + `main` container (fill), row layout                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | `.sidebar { position: sticky; overflow-y: auto }`                                                                                                                                                                                                                          | container props `scroll: "vertical"` + fixed width (sticky is a board-placement concern, not a node prop)                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| `.sidebar .brand` border-bottom 1px `#333f4d`                                                                                                                                                                                                                              | local `style.border: $border.sidebar` on the `brand-box` wrapper (the wrapper carries the CSS padding) — the engine paints all four sides, per-side borders are inexpressible; documented deviation                                                                                                                                                                                                                                                                                                                                             |
+| `.sidebar .brand` border-bottom 1px `#333f4d`                                                                                                                                                                                                                              | local `style.border: $border.sidebar` on the `brand-box` wrapper (the wrapper carries the CSS padding); the token carries the per-side shape (`sides.bottom` 1px, all-sides width 0), so the border paints bottom-only like the CSS                                                                                                                                                                                                                                                                                                             |
 | `<a href="#x">` nav links                                                                                                                                                                                                                                                  | `button` `variant: "ghost"` + `events: { "on_press": "nav_go" }` — no link primitive; navigation is a Rhai handler. Repeated links → one node with `repeat` over `@data.nav`                                                                                                                                                                                                                                                                                                                                                                    |
 | `<table><thead><tr><th>` + `<tbody><tr><td>`                                                                                                                                                                                                                               | `table` component: `columns` prop drives the header (`repeat` over `@props.columns`); each `<tr>` block becomes ONE row node with `repeat` over `@data.members`. No table primitive — a table is a column of row containers. Row cell text nodes carry the exact `.table` 13.5px/400 composite (mono-classed cells keep the `mono` composite — documented delta; badge cells take the badge label typography)                                                                                                                                   |
 | `.table-wrap { overflow-x: auto }`                                                                                                                                                                                                                                         | `scroll: "horizontal"` on the table component root; canvas draws the scrollbar (`style.scrollbar`)                                                                                                                                                                                                                                                                                                                                                                                                                                              |
@@ -157,8 +157,8 @@ resolved the remaining expressible statics: progress-bar tone backgrounds,
 avatar sm/lg/square variants (plus card3's c5 tone), the `dl-horizontal` demo,
 badge label typography, table cell typography, the file-btn label, pagination
 item measures, crumb `/` separators, quote and accordion-summary text paint,
-fieldset legend padding, per-row list-group badge tones, and the brand border
-(all-sides deviation documented below).
+fieldset legend padding, per-row list-group badge tones, and the per-side border
+conversions (documented below).
 
 - **Percentage widths** (progress bars `style="width: 72%"`): the `Measure`
   vocabulary has no percentage mode; fixed px values are kept and documented.
@@ -169,13 +169,21 @@ fieldset legend padding, per-row list-group badge tones, and the brand border
 - **`mono` class**: the CSS size is context-dependent (`code` 0.86em vs
   family-only `.text-mono`/`td.text-mono` inheriting 15px/13.5px); one composite
   cannot match every context, so the 13px composite is retained.
-- **Per-side borders and per-corner radii** are inexpressible: `section-title`,
-  `demo-label`, `topbar`, `footer`, `card-header`/`card-footer`, `table-row` and
-  `brand` use full-perimeter border composites (CSS paints one side only; the IR
-  paints all four sides), `quote` paints its 4px left border on all four sides,
-  and `quote` keeps `$radius.md` (CSS `0 8px 8px 0`). The thead 2px bottom
-  border, tab strip border-bottom, list-group row separators and accordion item
-  separators stay unencoded.
+- **Per-side borders** (the composite's optional `sides` width overrides,
+  docs/ir-styles.md §2) now encode the CSS single-side rules: `demo-label`
+  bottom 1px (`$border.subtle-bottom`), `section-title` bottom 2px and the tab
+  strip bottom 2px (`$border.subtle-2px`), `brand` bottom 1px
+  (`$border.sidebar`), `quote` left 4px (`$border.accent`), the thead bottom 2px
+  (`$border.strong-2px-bottom` on the `table-head` class) and the list-group row
+  separators bottom 1px (`$border.subtle-bottom` on the repeated row). Remaining
+  deviations: `topbar`, `footer`, `card-header`/`card-footer` and `table-row`
+  still use full-perimeter composites (CSS paints one side only — not yet
+  converted), the CSS `:last-child` separator removal is inexpressible (the last
+  list-group row keeps its bottom separator, and `table-row` keeps its
+  full-perimeter border on every row), accordion item separators stay unencoded,
+  per-side border COLOR/STYLE is unsupported (GPUI paints one border color per
+  quad), and per-corner radii are inexpressible (`quote` keeps `$radius.md`, CSS
+  `0 8px 8px 0`).
 - **Remaining fidelity gaps** (later passes): `input[type=date]`/`[type=color]`
   (no `InputType` variants); table per-cell padding (the fixture pads rows, not
   cells — cell typography 13.5px is wired); the list-group active row label

@@ -15,6 +15,7 @@ Project base documents: [README.md](README.md) (what proto is and its architectu
 9. **README.md stays a concise project overview.** It covers only: what the project is, what it implements (current status at a high level), how to build and run, and how to contribute. Feature dumps, per-feature implementation detail, logs of executed tasks, wave/iteration references, and change history do not belong in README.md. Record those instead in `CHANGELOG.md` (history of changes), `docs/` (normative specification and architecture decisions), or the GitHub Project (task tracking). When updating README.md, delete detail that violates this rule rather than carrying it forward; keep it short and point to the documents that hold the detail.
 
 <!-- entire-agent:begin -->
+
 Read .entire/agent-guide.md for this repository's workflow, source inspection, and verification guidance.
 @.entire/agent-guide.md
 <!-- entire-agent:end -->

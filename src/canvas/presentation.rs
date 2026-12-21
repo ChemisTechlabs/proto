@@ -32,7 +32,9 @@
 //! - **numbers**: finite ints/floats (`opacity`, `line-height`,
 //!   `fontWeight`, gradient `angle`/`position`);
 //! - **composites** (field names exactly as in the fixtures/docs):
-//!   `border` `{color, width, style}`, `shadow` `{offsetX, offsetY, blur,
+//!   `border` `{color, width, style, sides?}` (`sides` an optional map of
+//!   `top`/`right`/`bottom`/`left` to a `{width}` per-side width override),
+//!   `shadow` `{offsetX, offsetY, blur,
 //!   spread, color}`, `typography` `{fontFamily, fontSize, fontWeight,
 //!   lineHeight}`, `gradient` `{type: "linear", angle, stops: [{color,
 //!   position}]}`, `scrollbar` `{thumb, track, width, radius, visibility}`.
@@ -60,7 +62,10 @@
 //!
 //! Composite requiredness policy (documented, since the docs fix field
 //! names but not requiredness): `border`/`shadow`/`typography`/`gradient`
-//! require every documented field — a partial composite is meaningless;
+//! require every documented all-sides field — a partial composite is
+//! meaningless; the border's optional `sides` map overrides the all-sides
+//! `width` per listed side (unlisted sides keep it), and a malformed
+//! `sides` map fails the whole composite like a broken required field;
 //! `scrollbar` fields are individually optional (a style may set only the
 //! thumb) with `visibility` defaulting to [`ScrollbarVisibility::Auto`],
 //! the documented default appearance. Gradient `type` other than `linear`
@@ -114,10 +119,16 @@ pub enum BorderLineStyle {
 }
 
 /// Resolved `border` composite. Record-like: crate-visible fields.
+///
+/// `widths` holds the EFFECTIVE per-side widths `[top, right, bottom,
+/// left]`: the all-sides `width` field with each `sides` entry's override
+/// applied (unlisted sides keep the all-sides width). A composite without
+/// `sides` resolves to a uniform `[width; 4]`, so every consumer reads
+/// per-side values without re-deriving the override math.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedBorder {
     pub(crate) color: Rgba,
-    pub(crate) width: f32,
+    pub(crate) widths: [f32; 4],
     pub(crate) style: BorderLineStyle,
 }
 
@@ -1028,7 +1039,9 @@ impl<'a> EvalContext<'a> {
     // Composites (field names exactly as in the fixtures/docs)
     // ------------------------------------------------------------------
 
-    /// `border`: `{color, width, style}` — every documented field required.
+    /// `border`: `{color, width, style}` plus an optional `sides` map of
+    /// per-side width overrides — every documented all-sides field
+    /// required, `sides` optional.
     fn resolve_border(
         &self,
         value: &IrValue,
@@ -1042,7 +1055,8 @@ impl<'a> EvalContext<'a> {
 
     /// Interpret an evaluated `border` value (shared by the class/local
     /// layers and the `style.border` binding layer): a composite map with
-    /// every documented field.
+    /// every documented all-sides field plus the optional `sides` per-side
+    /// width overrides.
     fn parse_border(
         &self,
         value: IrValue,
@@ -1055,7 +1069,7 @@ impl<'a> EvalContext<'a> {
                 node_path,
                 None,
                 DiagnosticKind::InvalidComposite,
-                "expected a border composite map {color, width, style}",
+                "expected a border composite map {color, width, style, sides?}",
             ));
             return None;
         };
@@ -1068,11 +1082,95 @@ impl<'a> EvalContext<'a> {
         let style = self
             .required_field(&map, "style", node_path, diags)
             .and_then(|v| self.parse_border_style(v, node_path, diags))?;
+        let widths = self.parse_border_sides(&map, width, node_path, diags)?;
         Some(ResolvedBorder {
             color,
-            width,
+            widths,
             style,
         })
+    }
+
+    /// The optional `sides` map of a `border` composite: per-side width
+    /// overrides keyed by `top`/`right`/`bottom`/`left`, each entry a
+    /// `{width}` map (a dimension, token refs allowed). A listed side
+    /// overrides the all-sides `width`; unlisted sides keep it, so a
+    /// bottom-only rule reads `{..., "width": "0px", "sides": {"bottom":
+    /// {"width": "1px"}}}` and a kbd-style rule (1px all around, 2px
+    /// bottom) reads `{..., "width": "1px", "sides": {"bottom": {"width":
+    /// "2px"}}}`.
+    ///
+    /// Per-side COLOR and STYLE are deliberately not supported: GPUI
+    /// paints one border color and one line style per quad
+    /// (`gpui::quad` takes a single `border_color`/`border_style`), so
+    /// per-side colors would need one quad per side with corner-radius
+    /// double-paint artifacts. An entry carrying `color`/`style` (or any
+    /// unknown field), an unknown side name, or a malformed entry is an
+    /// invalid composite: diagnostic + the whole border fails to resolve,
+    /// the same policy as a broken required field.
+    fn parse_border_sides(
+        &self,
+        map: &BTreeMap<String, IrValue>,
+        base_width: f32,
+        node_path: &str,
+        diags: &mut RenderDiagnostics,
+    ) -> Option<[f32; 4]> {
+        let Some(sides) = map.get("sides") else {
+            return Some([base_width; 4]);
+        };
+        let sides = self.dereference_token(sides.clone(), node_path, diags)?;
+        let IrValue::Map(sides) = sides else {
+            diags.push(RenderDiagnostic::new(
+                node_path,
+                None,
+                DiagnosticKind::InvalidComposite,
+                "expected the border `sides` map {top?, right?, bottom?, left?}",
+            ));
+            return None;
+        };
+        const SIDE_NAMES: [(&str, usize); 4] =
+            [("top", 0), ("right", 1), ("bottom", 2), ("left", 3)];
+        let mut widths = [base_width; 4];
+        for (name, value) in &sides {
+            let Some(&(_, index)) = SIDE_NAMES.iter().find(|(side, _)| side == name) else {
+                diags.push(RenderDiagnostic::new(
+                    node_path,
+                    Some(name.clone()),
+                    DiagnosticKind::InvalidComposite,
+                    "unknown border side (expected top|right|bottom|left)",
+                ));
+                return None;
+            };
+            let IrValue::Map(entry) = value else {
+                diags.push(RenderDiagnostic::new(
+                    node_path,
+                    Some(name.clone()),
+                    DiagnosticKind::InvalidComposite,
+                    "expected a border side entry map {width}",
+                ));
+                return None;
+            };
+            for field in entry.keys() {
+                if field != "width" {
+                    let message = if field == "color" || field == "style" {
+                        "per-side border color/style are not supported (GPUI paints one border color and style per quad); only `width` is allowed in a side entry"
+                    } else {
+                        "unknown border side entry field (expected `width`)"
+                    };
+                    diags.push(RenderDiagnostic::new(
+                        node_path,
+                        Some(format!("{name}.{field}")),
+                        DiagnosticKind::InvalidComposite,
+                        message,
+                    ));
+                    return None;
+                }
+            }
+            let width = self
+                .required_field(entry, "width", node_path, diags)
+                .and_then(|v| self.parse_dimension(v, node_path, diags))?;
+            widths[index] = width;
+        }
+        Some(widths)
     }
 
     fn parse_border_style(
@@ -1637,7 +1735,7 @@ mod tests {
 
         let border = style.border.expect("border resolved");
         assert_eq!(border.color, rgb(0xe4e4e7));
-        assert_eq!(border.width, 1.0);
+        assert_eq!(border.widths, [1.0; 4]);
         assert_eq!(border.style, BorderLineStyle::Solid);
 
         let shadow = style.shadow.expect("shadow resolved");
@@ -2061,6 +2159,164 @@ mod tests {
     }
 
     #[test]
+    fn border_sides_resolve_per_side_width_overrides() {
+        let themes = constructed_themes();
+        let workspace = workspace();
+        let frame = constructed_frame();
+        let ctx = ctx(&workspace, &themes, &frame);
+        let mut diags = RenderDiagnostics::new();
+
+        // Bottom-only rule: the all-sides width is 0, the bottom side
+        // overrides it (CSS `border-bottom: 1px`).
+        let node = parse_node(
+            r##"{ "id": "n", "type": "container",
+                 "style": { "border": { "color": "#e4e4e7", "width": "0px", "style": "solid",
+                                        "sides": { "bottom": { "width": "1px" } } } } }"##,
+        );
+        let style = ctx.resolve_style(&node, &Default::default(), "root/n", &mut diags);
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+        let border = style.border.expect("border resolved");
+        assert_eq!(border.widths, [0.0, 0.0, 1.0, 0.0]);
+        assert_eq!(border.color, rgb(0xe4e4e7));
+
+        // kbd-style rule: 1px all around with a 2px bottom — unlisted
+        // sides keep the all-sides width (CSS `border: 1px` +
+        // `border-bottom-width: 2px`).
+        let node = parse_node(
+            r##"{ "id": "n", "type": "container",
+                 "style": { "border": { "color": "#e4e4e7", "width": "1px", "style": "solid",
+                                        "sides": { "bottom": { "width": "2px" } } } } }"##,
+        );
+        let style = ctx.resolve_style(&node, &Default::default(), "root/n", &mut diags);
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+        assert_eq!(
+            style.border.expect("border resolved").widths,
+            [1.0, 1.0, 2.0, 1.0]
+        );
+
+        // Left-only 4px (CSS `border-left: 4px`), with a dimension
+        // token-ref side width and every side listed.
+        let node = parse_node(
+            r##"{ "id": "n", "type": "container",
+                 "style": { "border": { "color": "#e4e4e7", "width": "0px", "style": "solid",
+                                        "sides": { "top": { "width": "0px" },
+                                                   "right": { "width": "0px" },
+                                                   "bottom": { "width": "0px" },
+                                                   "left": { "width": "$radius.md" } } } } }"##,
+        );
+        let style = ctx.resolve_style(&node, &Default::default(), "root/n", &mut diags);
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+        assert_eq!(
+            style.border.expect("border resolved").widths,
+            [0.0, 0.0, 0.0, 8.0]
+        );
+
+        // Backward compat: a composite without `sides` stays uniform.
+        let node = parse_node(
+            r##"{ "id": "n", "type": "container",
+                 "style": { "border": { "color": "#e4e4e7", "width": "1px", "style": "solid" } } }"##,
+        );
+        let style = ctx.resolve_style(&node, &Default::default(), "root/n", &mut diags);
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+        assert_eq!(style.border.expect("border resolved").widths, [1.0; 4]);
+    }
+
+    #[test]
+    fn invalid_border_sides_are_diagnosed_and_fail_the_composite() {
+        let themes = constructed_themes();
+        let workspace = workspace();
+        let frame = constructed_frame();
+        let ctx = ctx(&workspace, &themes, &frame);
+
+        // Resolve one literal border composite; returns the resolved
+        // border (None when the composite fails) and the diagnostics.
+        let resolve = |border: &str| {
+            let mut diags = RenderDiagnostics::new();
+            let node = parse_node(&format!(
+                r##"{{ "id": "n", "type": "container", "style": {{ "border": {border} }} }}"##
+            ));
+            let style = ctx.resolve_style(&node, &Default::default(), "root/n", &mut diags);
+            (style.border, diags)
+        };
+        let base = r##""color": "#e4e4e7", "width": "0px", "style": "solid""##;
+
+        // Unknown side name.
+        let (border, diags) = resolve(&format!(
+            "{{ {base}, \"sides\": {{ \"middle\": {{ \"width\": \"1px\" }} }} }}"
+        ));
+        assert_eq!(border, None);
+        assert_eq!(
+            diags.items().last().unwrap().kind(),
+            DiagnosticKind::InvalidComposite
+        );
+        assert_eq!(diags.items().last().unwrap().reference(), Some("middle"));
+
+        // Side entry that is not a map.
+        let (border, diags) = resolve(&format!(
+            "{{ {base}, \"sides\": {{ \"bottom\": \"1px\" }} }}"
+        ));
+        assert_eq!(border, None);
+        assert_eq!(
+            diags.items().last().unwrap().kind(),
+            DiagnosticKind::InvalidComposite
+        );
+
+        // Side entry missing the required `width`.
+        let (border, diags) = resolve(&format!("{{ {base}, \"sides\": {{ \"bottom\": {{ }} }} }}"));
+        assert_eq!(border, None);
+        assert_eq!(
+            diags.items().last().unwrap().kind(),
+            DiagnosticKind::InvalidComposite
+        );
+        assert_eq!(diags.items().last().unwrap().reference(), Some("width"));
+
+        // Per-side color/style are not supported (GPUI paints one border
+        // color and style per quad).
+        for (field, value) in [("color", r##""#e4e4e7""##), ("style", r##""solid""##)] {
+            let (border, diags) = resolve(&format!(
+                "{{ {base}, \"sides\": {{ \"bottom\": {{ \"width\": \"1px\", \"{field}\": {value} }} }} }}"
+            ));
+            assert_eq!(border, None, "side entry with `{field}` must fail");
+            assert_eq!(
+                diags.items().last().unwrap().kind(),
+                DiagnosticKind::InvalidComposite
+            );
+            assert_eq!(
+                diags.items().last().unwrap().reference(),
+                Some(format!("bottom.{field}").as_str())
+            );
+        }
+
+        // Unknown side entry field.
+        let (border, diags) = resolve(&format!(
+            "{{ {base}, \"sides\": {{ \"bottom\": {{ \"width\": \"1px\", \"bogus\": 1 }} }} }}"
+        ));
+        assert_eq!(border, None);
+        assert_eq!(
+            diags.items().last().unwrap().kind(),
+            DiagnosticKind::InvalidComposite
+        );
+
+        // `sides` that is not a map.
+        let (border, diags) = resolve(&format!("{{ {base}, \"sides\": \"bottom\" }}"));
+        assert_eq!(border, None);
+        assert_eq!(
+            diags.items().last().unwrap().kind(),
+            DiagnosticKind::InvalidComposite
+        );
+
+        // Invalid side width dimension.
+        let (border, diags) = resolve(&format!(
+            "{{ {base}, \"sides\": {{ \"bottom\": {{ \"width\": \"1em\" }} }} }}"
+        ));
+        assert_eq!(border, None);
+        assert_eq!(
+            diags.items().last().unwrap().kind(),
+            DiagnosticKind::InvalidDimension
+        );
+    }
+
+    #[test]
     fn dimension_and_number_parsing_rejects_invalid_shapes() {
         let themes = constructed_themes();
         let workspace = workspace();
@@ -2394,7 +2650,7 @@ mod tests {
         assert_eq!(style.background, Some(Background::Color(rgb(0xffffff))));
         let border = style.border.expect("border resolved from $border.subtle");
         assert_eq!(border.color, rgb(0xd8dee6));
-        assert_eq!(border.width, 1.0);
+        assert_eq!(border.widths, [1.0; 4]);
         assert_eq!(style.radius, Some(8.0));
     }
 }

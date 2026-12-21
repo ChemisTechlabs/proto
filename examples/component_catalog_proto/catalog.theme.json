@@ -130,8 +130,13 @@
           "accent": {
             "$value": {
               "color": "#2f6fed",
-              "width": "4px",
-              "style": "solid"
+              "width": "0px",
+              "style": "solid",
+              "sides": {
+                "left": {
+                  "width": "4px"
+                }
+              }
             }
           },
           "danger": {
@@ -172,8 +177,13 @@
           "sidebar": {
             "$value": {
               "color": "#333f4d",
-              "width": "1px",
-              "style": "solid"
+              "width": "0px",
+              "style": "solid",
+              "sides": {
+                "bottom": {
+                  "width": "1px"
+                }
+              }
             }
           },
           "strong": {
@@ -183,6 +193,18 @@
               "style": "solid"
             }
           },
+          "strong-2px-bottom": {
+            "$value": {
+              "color": "#b9c2cd",
+              "width": "0px",
+              "style": "solid",
+              "sides": {
+                "bottom": {
+                  "width": "2px"
+                }
+              }
+            }
+          },
           "subtle": {
             "$value": {
               "color": "#d8dee6",
@@ -190,11 +212,28 @@
               "style": "solid"
             }
           },
+          "subtle-bottom": {
+            "$value": {
+              "color": "#d8dee6",
+              "width": "0px",
+              "style": "solid",
+              "sides": {
+                "bottom": {
+                  "width": "1px"
+                }
+              }
+            }
+          },
           "subtle-2px": {
             "$value": {
               "color": "#d8dee6",
-              "width": "2px",
-              "style": "solid"
+              "width": "0px",
+              "style": "solid",
+              "sides": {
+                "bottom": {
+                  "width": "2px"
+                }
+              }
             }
           },
           "success": {

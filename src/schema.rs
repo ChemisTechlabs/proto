@@ -191,6 +191,21 @@ mod tests {
         assert!(style.get("required").is_none());
     }
 
+    #[test]
+    fn style_schema_border_description_documents_per_side_sides() {
+        // The composite shapes are validated at presentation time (the
+        // schema types style values as IrValue), so the generated schema
+        // documents the border composite's optional `sides` per-side
+        // width overrides through the Style.border field description.
+        let value = serde_json::to_value(ir_schema()).unwrap();
+        let border = &value["$defs"]["Style"]["properties"]["border"];
+        let description = border["description"].as_str().expect("description");
+        assert!(
+            description.contains("sides"),
+            "border description must document the per-side `sides` overrides: {description}"
+        );
+    }
+
     // -- Negative corpus: expected outcome per layer ------------------------
 
     /// One negative-corpus document with its pinned outcome at each layer.

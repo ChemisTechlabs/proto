@@ -3163,7 +3163,7 @@
           ]
         },
         "border": {
-          "description": "Border composite token ref (`$border.*`: color + width + style).",
+          "description": "Border composite token ref (`$border.*`: color + width + style,\nwith optional per-side width overrides under `sides`).",
           "anyOf": [
             {
               "$ref": "#/$defs/IrValue"

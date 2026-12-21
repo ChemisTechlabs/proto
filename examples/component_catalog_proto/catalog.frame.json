@@ -939,7 +939,7 @@
       "demo-label": {
         "style": {
           "background": "$color.surface-alt",
-          "border": "$border.subtle"
+          "border": "$border.subtle-bottom"
         }
       },
       "error-text": {
@@ -1090,6 +1090,7 @@
       "table-head": {
         "style": {
           "background": "$color.surface-alt",
+          "border": "$border.strong-2px-bottom",
           "color": "$color.muted",
           "typography": "$type.11-7px-w700-lh1-55"
         }
@@ -4972,6 +4973,9 @@
                                       "padding": ["$space.9px", "$space.14px"]
                                     }
                                   },
+                                  "style": {
+                                    "border": "$border.subtle-bottom"
+                                  },
                                   "bindings": {
                                     "style.background": "@g.bg"
                                   },
@@ -7404,6 +7408,9 @@
                                       "gap": "$space.1",
                                       "layout": "row"
                                     }
+                                  },
+                                  "style": {
+                                    "border": "$border.subtle-2px"
                                   },
                                   "children": [
                                     {

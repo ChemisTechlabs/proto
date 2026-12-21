@@ -50,7 +50,8 @@
 //!   with it (window.rs:1188-1189) — so overflowing or negatively
 //!   positioned children can neither paint over nor hold hit area over
 //!   a border. Borders: IR box borders are written into the logical
-//!   layout (`Style.border_widths`) so children are inset by them, and
+//!   layout (`Style.border_widths`, per side — a bottom-only rule insets
+//!   only the bottom) so children are inset by them, and
 //!   paint AFTER the children on top (gpui style.rs:742-755); the
 //!   placement chrome outline is a screen-space 1px hairline (1 GPUI
 //!   logical px — GPUI `Pixels` are logical px, the physical pixel count
@@ -413,29 +414,38 @@ fn painted_border_width(space: BorderSpace, logical_width: f32, scale: f32) -> f
     }
 }
 
-/// Border inset used by overflow masks. GPUI applies the inset only for
-/// a non-transparent border color; a transparent border still participates
-/// in layout but does not reduce the overflow clip (style.rs:648-660).
-fn border_clip_inset(border: Option<&ProtoBorder>, scale: f32) -> f32 {
+/// Border inset used by overflow masks, per side `[top, right, bottom,
+/// left]`. GPUI applies the inset only for a non-transparent border
+/// color; a transparent border still participates in layout but does not
+/// reduce the overflow clip (style.rs:648-660). The color is uniform
+/// across sides (one border color per composite), so the transparency
+/// filter applies to every side equally; only the widths differ.
+fn border_clip_inset(border: Option<&ProtoBorder>, scale: f32) -> [f32; 4] {
     border
         .filter(|border| !border.color.is_transparent())
-        .map(|border| painted_border_width(border.space, border.logical_width, scale))
-        .unwrap_or(0.0)
+        .map(|border| {
+            border
+                .logical_widths
+                .map(|w| painted_border_width(border.space, w, scale))
+        })
+        .unwrap_or([0.0; 4])
 }
 
-/// Inset a screen rect by `amount` GPUI logical px on every side,
-/// saturating at zero size. This is the border-inset overflow mask:
-/// children are clipped to the padding box so they cannot paint over
-/// (or hold hit area over) the border, matching gpui style.rs:648-660.
-fn inset_bounds(bounds: Bounds<Pixels>, amount: f32) -> Bounds<Pixels> {
+/// Inset a screen rect by per-side amounts `[top, right, bottom, left]`
+/// in GPUI logical px, saturating at zero size. This is the border-inset
+/// overflow mask: children are clipped to the padding box so they cannot
+/// paint over (or hold hit area over) the border, matching gpui
+/// style.rs:648-660.
+fn inset_bounds(bounds: Bounds<Pixels>, amounts: [f32; 4]) -> Bounds<Pixels> {
+    let [top, right, bottom, left] = amounts;
     Bounds {
         origin: point(
-            px(bounds.origin.x.as_f32() + amount),
-            px(bounds.origin.y.as_f32() + amount),
+            px(bounds.origin.x.as_f32() + left),
+            px(bounds.origin.y.as_f32() + top),
         ),
         size: size(
-            px((bounds.size.width.as_f32() - 2.0 * amount).max(0.0)),
-            px((bounds.size.height.as_f32() - 2.0 * amount).max(0.0)),
+            px((bounds.size.width.as_f32() - left - right).max(0.0)),
+            px((bounds.size.height.as_f32() - top - bottom).max(0.0)),
         ),
     }
 }
@@ -483,14 +493,18 @@ fn base_style() -> Style {
     style
 }
 
-/// A box border: color, logical width, line style and paint space.
+/// A box border: color, per-side logical widths `[top, right, bottom,
+/// left]`, line style and paint space.
 /// The line style uses the production mapping
 /// (`frame_plan::border_paint`): solid stays solid, dashed stays
 /// dashed, dotted renders as dashed (GPUI has no dotted border style).
+/// The color and style are uniform across sides — GPUI paints one
+/// border color and style per quad (`gpui::quad`); only the widths are
+/// per-side (`Edges`).
 #[derive(Debug, Clone)]
 pub struct ProtoBorder {
     pub color: Hsla,
-    pub logical_width: f32,
+    pub logical_widths: [f32; 4],
     pub style: gpui_kit::BorderStyle,
     pub space: BorderSpace,
 }
@@ -782,7 +796,7 @@ fn placeholder_to_proto(
             // Quirk: production's placeholder border is invisible (no
             // border_color set → GPUI `is_border_visible` is false).
             color: transparent_black(),
-            logical_width: 1.0,
+            logical_widths: [1.0; 4],
             style: gpui_kit::BorderStyle::Dashed,
             space: BorderSpace::Logical,
         }),
@@ -1184,8 +1198,11 @@ fn node_to_proto(
     // IR box borders are content geometry: they scale with the zoom at
     // paint time AND are written into the logical layout so children are
     // inset by the border and can never paint over it (production puts
-    // the border in the gpui style layout the same way). The width is a
-    // constant logical value, so the layout stays zoom-independent.
+    // the border in the gpui style layout the same way). The widths are
+    // constant logical values, so the layout stays zoom-independent.
+    // Per-side widths (the composite's optional `sides` overrides) write
+    // into `Style.border_widths` per side — GPUI's `Edges` insets each
+    // side independently, so a bottom-only rule insets only the bottom.
     // SEMANTICS DECISION (docs/ir-styles.md lists both the `border`
     // composite and the `border-color` key but is silent on their
     // interaction — recorded here, not in the normative doc): `border-color`
@@ -1196,10 +1213,16 @@ fn node_to_proto(
     // bare `border-color` does not paint. The override color carries the
     // accumulated group opacity in its alpha, like the composite color.
     let border = render.paint.border.as_ref().map(|b| {
-        style.border_widths = Edges::all(gpui_kit::AbsoluteLength::from(px(b.width)));
+        let [top, right, bottom, left] = b.widths;
+        style.border_widths = Edges {
+            top: gpui_kit::AbsoluteLength::from(px(top)),
+            right: gpui_kit::AbsoluteLength::from(px(right)),
+            bottom: gpui_kit::AbsoluteLength::from(px(bottom)),
+            left: gpui_kit::AbsoluteLength::from(px(left)),
+        };
         ProtoBorder {
             color: Hsla::from(render.paint.border_color.unwrap_or(b.color)).opacity(opacity),
-            logical_width: b.width,
+            logical_widths: b.widths,
             // Same mapping as production: dotted renders as dashed.
             style: super::frame_plan::border_paint(b.style).0,
             space: BorderSpace::Logical,
@@ -1834,10 +1857,11 @@ pub struct Probe {
     pub screen_rects: RefCell<Vec<(String, Bounds<Pixels>)>>,
     /// `(path, logical rect)` pairs from the last prepaint.
     pub logical_rects: RefCell<Vec<(String, Bounds<Pixels>)>>,
-    /// `(path, painted border width in GPUI logical px, border style)`
-    /// pairs emitted during the last paint, for chrome-hairline vs
-    /// IR-border and line-style observations.
-    pub painted_borders: RefCell<Vec<(String, f32, gpui_kit::BorderStyle)>>,
+    /// `(path, painted per-side border widths [top, right, bottom,
+    /// left] in GPUI logical px, border style)` tuples emitted during
+    /// the last paint, for chrome-hairline vs IR-border, per-side width
+    /// and line-style observations.
+    pub painted_borders: RefCell<Vec<(String, [f32; 4], gpui_kit::BorderStyle)>>,
     /// Node paths and paint phases in paint emission order from the
     /// last paint (vectors are cleared at the start of every paint).
     pub paint_order: RefCell<Vec<(String, PaintPhase)>>,
@@ -2688,7 +2712,7 @@ fn prepaint_tree(
         let own_scroll_mask = if scroll.is_some() {
             let inset = match &node.paint {
                 NodePaint::Box { border, .. } => border_clip_inset(border.as_ref(), scale),
-                _ => 0.0,
+                _ => [0.0; 4],
             };
             Some(gpui_kit::ContentMask {
                 bounds: inset_bounds(screen, inset),
@@ -3194,11 +3218,15 @@ fn paint_tree(
             // IR (logical) border painted AFTER the children, on top
             // (gpui style.rs:742-755), inside this box's own screen mask
             // (the mask stack intersects identically across closures, so
-            // clipped boxes keep their previous effective mask).
+            // clipped boxes keep their previous effective mask). The quad
+            // carries the per-side widths (`Edges`): GPUI paints each side
+            // at its own width with the single quad border color/style.
             if let Some(b) = border
                 && b.space == BorderSpace::Logical
             {
-                let painted = painted_border_width(b.space, b.logical_width, scale);
+                let painted = b
+                    .logical_widths
+                    .map(|w| painted_border_width(b.space, w, scale));
                 let mask = gpui_kit::ContentMask {
                     bounds: node.screen,
                 };
@@ -3214,11 +3242,17 @@ fn paint_tree(
                             .borrow_mut()
                             .push((node.path.clone(), PaintPhase::BoxBorder));
                     }
+                    let [top, right, bottom, left] = painted;
                     window.paint_quad(gpui_kit::quad(
                         node.screen,
                         corner_radii,
                         Background::from(transparent_black()),
-                        Edges::all(px(painted)),
+                        Edges {
+                            top: px(top),
+                            right: px(right),
+                            bottom: px(bottom),
+                            left: px(left),
+                        },
                         Hsla::from(b.color),
                         b.style,
                     ));
@@ -3230,22 +3264,30 @@ fn paint_tree(
             if let Some(b) = border
                 && b.space == BorderSpace::Screen
             {
+                let painted = b
+                    .logical_widths
+                    .map(|w| painted_border_width(b.space, w, scale));
                 if let Some(probe) = probe {
-                    probe.painted_borders.borrow_mut().push((
-                        node.path.clone(),
-                        painted_border_width(b.space, b.logical_width, scale),
-                        b.style,
-                    ));
+                    probe
+                        .painted_borders
+                        .borrow_mut()
+                        .push((node.path.clone(), painted, b.style));
                     probe
                         .paint_order
                         .borrow_mut()
                         .push((node.path.clone(), PaintPhase::ChromeOverlay));
                 }
+                let [top, right, bottom, left] = painted;
                 window.paint_quad(gpui_kit::quad(
                     node.screen,
                     corner_radii,
                     Background::from(transparent_black()),
-                    Edges::all(px(b.logical_width)),
+                    Edges {
+                        top: px(top),
+                        right: px(right),
+                        bottom: px(bottom),
+                        left: px(left),
+                    },
                     Hsla::from(b.color),
                     b.style,
                 ));
@@ -3565,7 +3607,7 @@ fn placement_proto_box(
         background: Some(Background::from(Hsla::from(fill))),
         border: Some(ProtoBorder {
             color: placement_border(rect, fill, colors),
-            logical_width: 1.0,
+            logical_widths: [1.0; 4],
             style: gpui_kit::BorderStyle::Solid,
             space: BorderSpace::Screen,
         }),
@@ -3651,7 +3693,7 @@ fn unresolved_placement_proto_box(
         background: Some(Background::from(Hsla::from(fill))),
         border: Some(ProtoBorder {
             color: chrome.border,
-            logical_width: 1.0,
+            logical_widths: [1.0; 4],
             style: gpui_kit::BorderStyle::Solid,
             space: BorderSpace::Screen,
         }),
@@ -3987,7 +4029,7 @@ mod tests {
         // the production layout inset; no visible color is invented.
         let border = b.border.expect("placeholder border");
         assert_eq!(border.color, transparent_black());
-        assert_eq!(border.logical_width, 1.0);
+        assert_eq!(border.logical_widths, [1.0; 4]);
         assert_eq!(border.style, gpui_kit::BorderStyle::Dashed);
         assert_eq!(border.space, BorderSpace::Logical);
         assert_eq!(
@@ -4063,7 +4105,7 @@ mod tests {
                 )),
                 border: Some(BorderPaint {
                     color: gpui_kit::rgb(0x000000),
-                    width: 2.0,
+                    widths: [2.0; 4],
                     style: BorderLineStyle::Solid,
                 }),
                 radius: Some(8.0),
@@ -4103,7 +4145,7 @@ mod tests {
         );
         let border = b.border.expect("border");
         assert_eq!(border.color, Hsla::from(gpui_kit::rgb(0x000000)));
-        assert_eq!(border.logical_width, 2.0);
+        assert_eq!(border.logical_widths, [2.0; 4]);
         assert_eq!(border.style, gpui_kit::BorderStyle::Solid);
         assert_eq!(border.space, BorderSpace::Logical);
         // F1: the IR border is also written into the logical layout, so
@@ -4134,7 +4176,7 @@ mod tests {
             Layout::Column,
             Some(BorderPaint {
                 color: gpui_kit::rgb(0x000000),
-                width: 2.0,
+                widths: [2.0; 4],
                 style: BorderLineStyle::Solid,
             }),
             vec![],
@@ -4146,7 +4188,7 @@ mod tests {
         };
         let border = b.border.expect("border");
         assert_eq!(border.color, Hsla::from(gpui_kit::rgb(0xff0000)));
-        assert_eq!(border.logical_width, 2.0);
+        assert_eq!(border.logical_widths, [2.0; 4]);
     }
 
     #[test]
@@ -4158,7 +4200,7 @@ mod tests {
             Layout::Column,
             Some(BorderPaint {
                 color: gpui_kit::rgb(0x000000),
-                width: 2.0,
+                widths: [2.0; 4],
                 style: BorderLineStyle::Solid,
             }),
             vec![],
@@ -4169,7 +4211,66 @@ mod tests {
         };
         let border = b.border.expect("border");
         assert_eq!(border.color, Hsla::from(gpui_kit::rgb(0x000000)));
-        assert_eq!(border.logical_width, 2.0);
+        assert_eq!(border.logical_widths, [2.0; 4]);
+    }
+
+    #[test]
+    fn per_side_border_converts_to_per_side_layout_and_paint_widths() {
+        // A bottom-only border (the composite's `sides` overrides
+        // resolved by the planner) converts to per-side widths everywhere:
+        // the ProtoBorder carries them, the logical layout insets ONLY the
+        // bottom (children are not inset on the borderless sides), and the
+        // overflow clip inset follows the same per-side widths.
+        let plan = box_plan(
+            "root/bordered",
+            100.0,
+            50.0,
+            Layout::Column,
+            Some(BorderPaint {
+                color: gpui_kit::rgb(0x000000),
+                widths: [0.0, 0.0, 2.0, 0.0],
+                style: BorderLineStyle::Solid,
+            }),
+            vec![],
+        );
+        let Some(ProtoNode::Box(b)) = plan_to_proto_in(&NodePlan::Node(plan), &col_parent(), 1.0)
+        else {
+            panic!("expected a box");
+        };
+        let border = b.border.expect("border");
+        assert_eq!(border.logical_widths, [0.0, 0.0, 2.0, 0.0]);
+        // F1 per side: the layout inset is per-side — only the bottom.
+        assert_eq!(
+            b.style.border_widths,
+            Edges {
+                top: gpui_kit::AbsoluteLength::from(px(0.0)),
+                right: gpui_kit::AbsoluteLength::from(px(0.0)),
+                bottom: gpui_kit::AbsoluteLength::from(px(2.0)),
+                left: gpui_kit::AbsoluteLength::from(px(0.0)),
+            }
+        );
+        // The overflow clip inset follows the same per-side widths (a
+        // non-transparent border color): children clip only at the bottom.
+        assert_eq!(border_clip_inset(Some(&border), 1.0), [0.0, 0.0, 2.0, 0.0]);
+        assert_eq!(
+            inset_bounds(
+                Bounds {
+                    origin: point(px(10.0), px(20.0)),
+                    size: size(px(100.0), px(50.0)),
+                },
+                [0.0, 0.0, 2.0, 0.0]
+            ),
+            Bounds {
+                origin: point(px(10.0), px(20.0)),
+                size: size(px(100.0), px(48.0)),
+            }
+        );
+        // A transparent border keeps the layout inset but drops the clip.
+        let mut transparent = border.clone();
+        transparent.color = Hsla::from(transparent_black());
+        assert_eq!(border_clip_inset(Some(&transparent), 1.0), [0.0; 4]);
+        // Zoom scales each side independently at paint time.
+        assert_eq!(border_clip_inset(Some(&border), 2.0), [0.0, 0.0, 4.0, 0.0]);
     }
 
     #[test]
@@ -4194,7 +4295,7 @@ mod tests {
             Layout::Column,
             Some(BorderPaint {
                 color: gpui_kit::rgb(0x000000),
-                width: 2.0,
+                widths: [2.0; 4],
                 style: BorderLineStyle::Solid,
             }),
             vec![],
@@ -4299,7 +4400,7 @@ mod tests {
                 )),
                 border: Some(BorderPaint {
                     color: gpui_kit::rgb(0x2f6fed),
-                    width: 1.0,
+                    widths: [1.0; 4],
                     style: BorderLineStyle::Solid,
                 }),
                 radius: Some(5.0),
@@ -4342,7 +4443,7 @@ mod tests {
             "the disabled group opacity bakes into the painted colors"
         );
         let border = b.border.expect("border");
-        assert_eq!(border.logical_width, 1.0);
+        assert_eq!(border.logical_widths, [1.0; 4]);
         assert_eq!(b.radius, 5.0);
         assert_eq!(b.style.flex_direction, FlexDirection::Row);
         assert_eq!(b.style.padding.top, DefiniteLength::from(px(8.0)));
@@ -4766,7 +4867,7 @@ mod tests {
                 Layout::Column,
                 Some(BorderPaint {
                     color: gpui_kit::rgb(0x000000),
-                    width: 2.0,
+                    widths: [2.0; 4],
                     style,
                 }),
                 vec![],
@@ -4986,7 +5087,7 @@ mod tests {
         text.paint.background = Some(PaintBackground::Color(gpui_kit::rgb(0xffffff)));
         text.paint.border = Some(BorderPaint {
             color: gpui_kit::rgb(0x000000),
-            width: 2.0,
+            widths: [2.0; 4],
             style: BorderLineStyle::Solid,
         });
         text.paint.radius = Some(4.0);
@@ -5011,8 +5112,8 @@ mod tests {
             ))
         );
         assert_eq!(
-            outer.border.expect("painted text border").logical_width,
-            2.0
+            outer.border.expect("painted text border").logical_widths,
+            [2.0; 4]
         );
         assert_eq!(outer.radius, 4.0);
         assert_eq!(outer.shadows.len(), 1);
@@ -5170,7 +5271,7 @@ mod tests {
             Layout::Column,
             Some(BorderPaint {
                 color: gpui_kit::rgb(0x000000),
-                width: 2.0,
+                widths: [2.0; 4],
                 style: BorderLineStyle::Solid,
             }),
             vec![],
@@ -7961,7 +8062,7 @@ mod tests {
                 background: None,
                 border: Some(ProtoBorder {
                     color: Hsla::from(gpui_kit::rgb(0x000000)),
-                    logical_width: 1.0,
+                    logical_widths: [1.0; 4],
                     style: gpui_kit::BorderStyle::Solid,
                     space: BorderSpace::Screen,
                 }),
@@ -7975,7 +8076,7 @@ mod tests {
                     background: Some(Background::from(Hsla::from(gpui_kit::rgb(0xdddddd)))),
                     border: Some(ProtoBorder {
                         color: Hsla::from(gpui_kit::rgb(0x000000)),
-                        logical_width: 2.0,
+                        logical_widths: [2.0; 4],
                         style: gpui_kit::BorderStyle::Solid,
                         space: BorderSpace::Logical,
                     }),
@@ -8015,15 +8116,17 @@ mod tests {
                         .find(|(p, _, _)| p == "root/chrome/ir")
                         .unwrap_or_else(|| panic!("IR box must be painted at zoom {scale}"));
                     assert_eq!(
-                        chrome.1, 1.0,
+                        chrome.1,
+                        [1.0; 4],
                         "chrome outline must stay a 1px hairline (1 GPUI logical px, screen-space) at zoom {scale}"
                     );
                     assert_eq!(chrome.2, gpui_kit::BorderStyle::Solid);
-                    assert!(
-                        (ir.1 - 2.0 * scale).abs() < 0.001,
-                        "IR border must scale with zoom {scale}: painted {}",
-                        ir.1
-                    );
+                    for side in ir.1 {
+                        assert!(
+                            (side - 2.0 * scale).abs() < 0.001,
+                            "IR border must scale with zoom {scale}: painted {side}"
+                        );
+                    }
                 }
             })
             .unwrap();
@@ -8050,7 +8153,7 @@ mod tests {
                 Layout::Column,
                 Some(BorderPaint {
                     color: gpui_kit::rgb(0x000000),
-                    width: 4.0,
+                    widths: [4.0; 4],
                     style: BorderLineStyle::Solid,
                 }),
                 vec![child],
@@ -8678,7 +8781,7 @@ mod tests {
                 Layout::Column,
                 Some(BorderPaint {
                     color: gpui_kit::rgb(0x000000),
-                    width: 4.0,
+                    widths: [4.0; 4],
                     style: BorderLineStyle::Solid,
                 }),
                 vec![child],
@@ -8692,7 +8795,7 @@ mod tests {
                 window.render_frame(cx);
                 let screen = probe.screen_rects.borrow().clone();
                 let (_, root_rect) = screen.iter().find(|(p, _)| p == "root").expect("root");
-                let expected_clip = inset_bounds(*root_rect, 4.0);
+                let expected_clip = inset_bounds(*root_rect, [4.0; 4]);
                 let clips = probe.paint_clips.borrow().clone();
                 let (_, child_clip) = clips
                     .iter()
@@ -8753,7 +8856,7 @@ mod tests {
                 Layout::Column,
                 Some(BorderPaint {
                     color: gpui_kit::rgba(0x00000000),
-                    width: 4.0,
+                    widths: [4.0; 4],
                     style: BorderLineStyle::Solid,
                 }),
                 vec![child],
@@ -9152,7 +9255,7 @@ mod tests {
                 background: Some(Background::from(Hsla::from(gpui_kit::rgb(0xdddddd)))),
                 border: Some(ProtoBorder {
                     color: Hsla::from(gpui_kit::rgb(0x000000)),
-                    logical_width: 2.0,
+                    logical_widths: [2.0; 4],
                     style: gpui_kit::BorderStyle::Solid,
                     space: BorderSpace::Logical,
                 }),
@@ -10977,7 +11080,7 @@ mod tests {
             root.style.border_widths = Edges::all(gpui_kit::AbsoluteLength::from(px(4.0)));
             root.border = Some(ProtoBorder {
                 color: Hsla::from(gpui_kit::rgb(0x000000)),
-                logical_width: 4.0,
+                logical_widths: [4.0; 4],
                 style: gpui_kit::BorderStyle::Solid,
                 space: BorderSpace::Logical,
             });
@@ -10997,7 +11100,7 @@ mod tests {
                     .expect("root hitbox");
                 assert_eq!(
                     root_hitbox.content_mask.bounds,
-                    inset_bounds(root_rect, 4.0),
+                    inset_bounds(root_rect, [4.0; 4]),
                     "scroller hitbox captures its own border-inset mask"
                 );
 

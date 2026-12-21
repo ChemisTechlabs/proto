@@ -218,6 +218,53 @@ For a static (non-repeated) menu, a per-item border is equivalent:
 `style: { "border": "$border.divider" }` on each item. Rule of thumb: repeated
 lists → divider node; static menus → item border.
 
+### Per-side borders
+
+The `border` composite is `{color, width, style}` — the all-sides values — plus
+an optional **`sides`** map of per-side width overrides, keyed by `top` /
+`right` / `bottom` / `left`, each entry a `{width}` map (a dimension; token refs
+allowed). A listed side overrides the all-sides `width` for that side;
+**unlisted sides keep the all-sides width**:
+
+```json
+// CSS `border-bottom: 1px solid #d8dee6` (a bottom-only rule):
+"border": {
+  "color": "#d8dee6", "width": "0px", "style": "solid",
+  "sides": { "bottom": { "width": "1px" } }
+}
+
+// CSS `border: 1px solid; border-bottom-width: 2px` (kbd-style): the
+// unlisted sides keep the all-sides 1px, only the bottom overrides:
+"border": {
+  "color": "#b9c2cd", "width": "1px", "style": "solid",
+  "sides": { "bottom": { "width": "2px" } }
+}
+```
+
+Requiredness (the composite requiredness policy): `color`, `width` and `style`
+remain required exactly as before — a composite without `sides` is backward
+compatible and paints a uniform all-sides border; `sides` is optional, and each
+side entry requires its `width`. Theme `$border.*` tokens carry the same shape
+(the `sides` map sits inside the token's `$value`), so a class can reference a
+per-side token like any other.
+
+**Per-side color and style are not supported.** GPUI paints one border color and
+one line style per quad (`gpui::quad` takes a single `border_color` /
+`border_style`; only the widths are per-side `Edges`), so per-side colors would
+need one quad per side with corner-radius double-paint artifacts at the corners.
+A side entry carrying `color` or `style` (or any unknown field), an unknown side
+name, a non-map `sides` value, or a malformed entry is an **invalid composite**:
+the canvas records an `invalid-composite` diagnostic and the border does not
+resolve (the same policy as a broken required field). Per-side color/style
+remain future work.
+
+The canvas paints the resolved per-side widths through GPUI's per-side `Edges`
+and writes them into the logical layout (`Style.border_widths`), so children are
+inset only on the sides that actually paint — a bottom-only rule insets only the
+bottom. The overflow clip inset follows the same per-side widths. `border-color`
+remains the uniform longhand override of the composite's color across all
+painted sides.
+
 ## 3. DTCG token mapping (2025.10 spec)
 
 Every styled value is a token reference (`$group.name`, analogous to the DTCG
@@ -245,7 +292,7 @@ stay shape-checked only.
 | `duration`    | scalar    | animation declarations → `$time.*`                                                      |
 | `cubicBezier` | scalar    | animation easing → `$easing.*`                                                          |
 | `strokeStyle` | scalar    | `style` border/line style                                                               |
-| `border`      | composite | `style.border` (composite token ref)                                                    |
+| `border`      | composite | `style.border` (composite token ref; optional `sides` per-side width overrides — §2)    |
 | `shadow`      | composite | `style.shadow`                                                                          |
 | `gradient`    | composite | `style.background` accepts a gradient ref                                               |
 | `typography`  | composite | `style.typography` on text nodes                                                        |

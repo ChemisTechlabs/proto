@@ -330,11 +330,13 @@ pub struct PaintPlan {
     pub line_height: Option<f32>,
 }
 
-/// A resolved border, width scaled px.
+/// A resolved border, effective per-side widths `[top, right, bottom,
+/// left]` in scaled px (the all-sides width with each `sides` override
+/// applied; a composite without `sides` is uniform `[width; 4]`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct BorderPaint {
     pub color: Rgba,
-    pub width: f32,
+    pub widths: [f32; 4],
     pub style: BorderLineStyle,
 }
 
@@ -1025,7 +1027,7 @@ fn plan_paint(
         }
         BorderPaint {
             color: border.color,
-            width: scaled(border.width, scale),
+            widths: border.widths.map(|w| scaled(w, scale)),
             style: border.style,
         }
     });
@@ -2794,7 +2796,7 @@ fn frame_resolver<'c>(
 fn shape_border(border: &ResolvedBorder, scale: f32) -> BorderPaint {
     BorderPaint {
         color: border.color,
-        width: scaled(border.width, scale),
+        widths: border.widths.map(|w| scaled(w, scale)),
         style: border.style,
     }
 }
@@ -4910,13 +4912,86 @@ mod tests {
         let layout = legend_box.layout.as_ref().expect("box layout");
         assert_eq!(layout.padding, [0.0, 6.0, 0.0, 6.0]);
 
-        // Brand border: the sidebar-border composite on the brand wrapper
-        // (all four sides — per-side borders are inexpressible, documented
-        // in the fixture README).
+        // Brand border: the sidebar-border composite on the brand wrapper,
+        // bottom-only (CSS `.sidebar .brand` border-bottom 1px #333f4d).
         let brand_box = find_render(&plan, "root/sidebar/brand-box").expect("brand wrapper");
         let border = brand_box.paint.border.as_ref().expect("border");
         assert_eq!(border.color, rgb(0x333f4d)); // $border.sidebar
-        assert_eq!(border.width, 1.0);
+        assert_eq!(border.widths, [0.0, 0.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn catalog_fixture_per_side_borders_plan_single_side_widths() {
+        // Proof over the real fixture: the CSS single-side rules are
+        // encoded as per-side border widths (the composite's `sides`
+        // overrides) and plan as bottom-only / left-only borders — never
+        // full-perimeter outlines.
+        let (workspace, themes) = example_project("component_catalog_proto");
+        let frame = frame_of(&workspace, "catalog.frame.json");
+        let ctx = EvalContext::new(&workspace, &themes, "catalog.frame.json", frame, None);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "catalog", &mut diags);
+
+        // `.demo-label` border-bottom 1px var(--border): the demo
+        // component's label-box carries `$border.subtle-bottom`.
+        let label_box = find_render(&plan, "root/main/content/sec-typography/d-quote/label-box")
+            .expect("demo label box");
+        let border = label_box.paint.border.as_ref().expect("border");
+        assert_eq!(border.color, rgb(0xd8dee6)); // $border.subtle-bottom
+        assert_eq!(border.widths, [0.0, 0.0, 1.0, 0.0], "demo-label");
+
+        // `.section > .section-title` border-bottom 2px var(--border):
+        // the section component's title-box carries `$border.subtle-2px`.
+        let title_box = find_render(&plan, "root/main/content/sec-typography/title-box")
+            .expect("section title box");
+        let border = title_box.paint.border.as_ref().expect("border");
+        assert_eq!(border.color, rgb(0xd8dee6)); // $border.subtle-2px
+        assert_eq!(border.widths, [0.0, 0.0, 2.0, 0.0], "section-title");
+
+        // `blockquote` border-left 4px var(--primary): the quote carries
+        // `$border.accent`, left-only.
+        let quote = find_render(
+            &plan,
+            "root/main/content/sec-typography/d-quote/d-quote-body/q",
+        )
+        .expect("quote");
+        let border = quote.paint.border.as_ref().expect("border");
+        assert_eq!(border.color, rgb(0x2f6fed)); // $border.accent
+        assert_eq!(border.widths, [0.0, 0.0, 0.0, 4.0], "quote");
+
+        // `.table thead th` border-bottom 2px var(--border-strong): the
+        // table component's head carries `$border.strong-2px-bottom`.
+        let head = find_render(
+            &plan,
+            "root/main/content/sec-tables/d-members/d-members-body/t/head",
+        )
+        .expect("table head");
+        let border = head.paint.border.as_ref().expect("border");
+        assert_eq!(border.color, rgb(0xb9c2cd)); // $border.strong-2px-bottom
+        assert_eq!(border.widths, [0.0, 0.0, 2.0, 0.0], "table-head");
+
+        // `.tabs .tab-inputs` border-bottom 2px var(--border): the tab
+        // strip carries `$border.subtle-2px`.
+        let tab_bar = find_render(
+            &plan,
+            "root/main/content/sec-navigation/d-tabs/d-tabs-body/tabs/tab-bar",
+        )
+        .expect("tab bar");
+        let border = tab_bar.paint.border.as_ref().expect("border");
+        assert_eq!(border.color, rgb(0xd8dee6)); // $border.subtle-2px
+        assert_eq!(border.widths, [0.0, 0.0, 2.0, 0.0], "tab-bar");
+
+        // `.list-group li` border-bottom 1px var(--border): every repeated
+        // row carries `$border.subtle-bottom` (the CSS `:last-child`
+        // removal is inexpressible — documented in the fixture README).
+        let rows = "root/main/content/sec-lists/d-list-group/d-list-group-body/group";
+        for key in ["Overview", "Team members", "Open orders", "Archive"] {
+            let row = find_render(&plan, &format!("{rows}/group-li[str:{key}]"))
+                .unwrap_or_else(|| panic!("row {key} plans"));
+            let border = row.paint.border.as_ref().expect("border");
+            assert_eq!(border.color, rgb(0xd8dee6), "{key}"); // $border.subtle-bottom
+            assert_eq!(border.widths, [0.0, 0.0, 1.0, 0.0], "{key}");
+        }
     }
 
     #[test]
@@ -5115,10 +5190,46 @@ mod tests {
         let paint = plan_paint(&style, 2.0, "root/n", &mut diags);
         let border = paint.border.expect("border planned");
         assert_eq!(border.style, BorderLineStyle::Dotted);
-        assert_eq!(border.width, 4.0); // 2px at 200%
+        assert_eq!(border.widths, [4.0; 4]); // 2px at 200%
         assert_eq!(
             diags.of_kind(DiagnosticKind::UnsupportedBorderStyle).len(),
             1
+        );
+    }
+
+    #[test]
+    fn per_side_border_plans_scaled_per_side_widths() {
+        // The planner scales each side independently: a bottom-only 1px
+        // border at 200% plans [0, 0, 2, 0], and a kbd-style 1px border
+        // with a 2px bottom plans [2, 2, 4, 2].
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let frame = constructed_frame();
+        let ctx = constructed_ctx(&workspace, &themes, &frame);
+        let mut diags = RenderDiagnostics::new();
+        let scope = EvalScope::new();
+
+        let node: Node = parse_node(
+            r##"{ "id": "n", "type": "container",
+                 "style": { "border": { "color": "#e4e4e7", "width": "0px", "style": "solid",
+                                        "sides": { "bottom": { "width": "1px" } } } } }"##,
+        );
+        let style = ctx.resolve_style(&node, &scope, "root/n", &mut diags);
+        let paint = plan_paint(&style, 2.0, "root/n", &mut diags);
+        let border = paint.border.expect("border planned");
+        assert_eq!(border.widths, [0.0, 0.0, 2.0, 0.0]);
+        assert_eq!(border.color, rgb(0xe4e4e7));
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+
+        let node: Node = parse_node(
+            r##"{ "id": "n", "type": "container",
+                 "style": { "border": { "color": "#e4e4e7", "width": "1px", "style": "solid",
+                                        "sides": { "bottom": { "width": "2px" } } } } }"##,
+        );
+        let style = ctx.resolve_style(&node, &scope, "root/n", &mut diags);
+        let paint = plan_paint(&style, 2.0, "root/n", &mut diags);
+        assert_eq!(
+            paint.border.expect("border planned").widths,
+            [2.0, 2.0, 4.0, 2.0]
         );
     }
 
@@ -6032,7 +6143,7 @@ mod tests {
         );
         let border = button.paint.border.as_ref().expect("border");
         assert_eq!(border.color, rgb(0x4f46e5));
-        assert_eq!(border.width, 1.0);
+        assert_eq!(border.widths, [1.0; 4]);
         assert_eq!(border.style, BorderLineStyle::Solid);
         // Absent optional default tokens take the literal fallbacks
         // silently: this theme defines neither $color.on-accent nor
@@ -6081,7 +6192,7 @@ mod tests {
         );
         let border = button.paint.border.as_ref().expect("border");
         assert_eq!(border.color, rgb(0xb9c2cd));
-        assert_eq!(border.width, 1.0);
+        assert_eq!(border.widths, [1.0; 4]);
         assert_eq!(button.paint.color, Some(rgb(0x1d2733)));
         assert_eq!(button.paint.radius, Some(5.0));
         assert!(diags.is_empty(), "diags: {:?}", diags.items());
@@ -6128,7 +6239,7 @@ mod tests {
         );
         let ghost_border = ghost.paint.border.as_ref().expect("border");
         assert_eq!(ghost_border.color, rgba(0x00000000));
-        assert_eq!(ghost_border.width, 1.0);
+        assert_eq!(ghost_border.widths, [1.0; 4]);
         assert_eq!(ghost.paint.color, Some(rgb(0x4f46e5)));
         assert!(diags.is_empty(), "diags: {:?}", diags.items());
     }
@@ -6413,7 +6524,7 @@ mod tests {
         );
         let border = primary.paint.border.as_ref().expect("border");
         assert_eq!(border.color, rgb(0x2f6fed));
-        assert_eq!(border.width, 1.0);
+        assert_eq!(border.widths, [1.0; 4]);
         assert_eq!(primary.paint.color, Some(rgb(0xffffff)));
         assert_eq!(primary.paint.radius, Some(5.0));
         assert_eq!(primary.paint.opacity, None);
@@ -6572,7 +6683,7 @@ mod tests {
         );
         let border = input.paint.border.as_ref().expect("border");
         assert_eq!(border.color, rgb(0xb9c2cd));
-        assert_eq!(border.width, 1.0);
+        assert_eq!(border.widths, [1.0; 4]);
         assert_eq!(border.style, BorderLineStyle::Solid);
         assert_eq!(input.paint.color, Some(rgb(0x1d2733)));
         assert_eq!(input.paint.radius, Some(5.0));
@@ -7243,7 +7354,7 @@ mod tests {
         );
         let border = box_child.paint.border.as_ref().expect("box border");
         assert_eq!(border.color, rgb(0xb9c2cd));
-        assert_eq!(border.width, 1.0);
+        assert_eq!(border.widths, [1.0; 4]);
         assert_eq!(border.style, BorderLineStyle::Solid);
         assert_eq!(box_child.paint.radius, Some(3.0));
         // Unchecked paints no glyph; the box still centers its content.
@@ -7693,7 +7804,7 @@ mod tests {
         );
         let thumb_border = thumb.paint.border.as_ref().expect("thumb border");
         assert_eq!(thumb_border.color, rgb(0x4f46e5));
-        assert_eq!(thumb_border.width, 2.0);
+        assert_eq!(thumb_border.widths, [2.0; 4]);
         assert_eq!(thumb.paint.radius, Some(9999.0));
         assert_eq!(
             thumb.layout.as_ref().expect("thumb layout").margin,
@@ -7876,7 +7987,7 @@ mod tests {
             );
             let border = control.paint.border.as_ref().expect("border");
             assert_eq!(border.color, rgb(0xb9c2cd), "{path}");
-            assert_eq!(border.width, 1.0, "{path}");
+            assert_eq!(border.widths, [1.0; 4], "{path}");
             assert_eq!(control.paint.radius, Some(5.0), "{path}");
             let layout = control.layout.as_ref().expect("box layout");
             assert_eq!(layout.padding, [8.0, 11.0, 8.0, 11.0], "{path}");
@@ -8189,7 +8300,7 @@ mod tests {
         );
         let thumb_border = thumb.paint.border.as_ref().expect("thumb border");
         assert_eq!(thumb_border.color, rgb(0x2f6fed));
-        assert_eq!(thumb_border.width, 2.0);
+        assert_eq!(thumb_border.widths, [2.0; 4]);
         assert_eq!(
             thumb.layout.as_ref().expect("thumb layout").margin,
             [0.0, -7.0, 0.0, -7.0]
