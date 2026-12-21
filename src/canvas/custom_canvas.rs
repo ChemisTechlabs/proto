@@ -1186,10 +1186,19 @@ fn node_to_proto(
     // inset by the border and can never paint over it (production puts
     // the border in the gpui style layout the same way). The width is a
     // constant logical value, so the layout stays zoom-independent.
+    // SEMANTICS DECISION (docs/ir-styles.md lists both the `border`
+    // composite and the `border-color` key but is silent on their
+    // interaction — recorded here, not in the normative doc): `border-color`
+    // is the longhand of the `border` shorthand's color, so when BOTH
+    // resolve, `border-color` overrides the composite color. When ONLY
+    // `border-color` resolves there is no width, so nothing paints (CSS
+    // semantics): `paint.border` stays None and this arm never runs — a
+    // bare `border-color` does not paint. The override color carries the
+    // accumulated group opacity in its alpha, like the composite color.
     let border = render.paint.border.as_ref().map(|b| {
         style.border_widths = Edges::all(gpui_kit::AbsoluteLength::from(px(b.width)));
         ProtoBorder {
-            color: Hsla::from(b.color).opacity(opacity),
+            color: Hsla::from(render.paint.border_color.unwrap_or(b.color)).opacity(opacity),
             logical_width: b.width,
             // Same mapping as production: dotted renders as dashed.
             style: super::frame_plan::border_paint(b.style).0,
@@ -4111,6 +4120,99 @@ mod tests {
         assert_eq!(b.style.padding.top, DefiniteLength::from(px(8.0)));
         assert_eq!(b.style.gap.height, DefiniteLength::from(px(4.0)));
         assert_eq!(b.style.flex_direction, FlexDirection::Column);
+    }
+
+    #[test]
+    fn border_color_overrides_the_border_composite_color() {
+        // Semantics (recorded in `node_to_proto`): `border-color` is the
+        // longhand of the `border` shorthand's color — when both resolve,
+        // `border-color` wins.
+        let mut plan = box_plan(
+            "root/bordered",
+            100.0,
+            50.0,
+            Layout::Column,
+            Some(BorderPaint {
+                color: gpui_kit::rgb(0x000000),
+                width: 2.0,
+                style: BorderLineStyle::Solid,
+            }),
+            vec![],
+        );
+        plan.paint.border_color = Some(gpui_kit::rgb(0xff0000));
+        let Some(ProtoNode::Box(b)) = plan_to_proto_in(&NodePlan::Node(plan), &col_parent(), 1.0)
+        else {
+            panic!("expected a box");
+        };
+        let border = b.border.expect("border");
+        assert_eq!(border.color, Hsla::from(gpui_kit::rgb(0xff0000)));
+        assert_eq!(border.logical_width, 2.0);
+    }
+
+    #[test]
+    fn border_composite_alone_paints_its_own_color() {
+        let plan = box_plan(
+            "root/bordered",
+            100.0,
+            50.0,
+            Layout::Column,
+            Some(BorderPaint {
+                color: gpui_kit::rgb(0x000000),
+                width: 2.0,
+                style: BorderLineStyle::Solid,
+            }),
+            vec![],
+        );
+        let Some(ProtoNode::Box(b)) = plan_to_proto_in(&NodePlan::Node(plan), &col_parent(), 1.0)
+        else {
+            panic!("expected a box");
+        };
+        let border = b.border.expect("border");
+        assert_eq!(border.color, Hsla::from(gpui_kit::rgb(0x000000)));
+        assert_eq!(border.logical_width, 2.0);
+    }
+
+    #[test]
+    fn border_color_alone_paints_no_border() {
+        // CSS semantics: no width means nothing paints — a bare
+        // `border-color` does not invent a border.
+        let mut plan = box_plan("root/plain", 100.0, 50.0, Layout::Column, None, vec![]);
+        plan.paint.border_color = Some(gpui_kit::rgb(0xff0000));
+        let Some(ProtoNode::Box(b)) = plan_to_proto_in(&NodePlan::Node(plan), &col_parent(), 1.0)
+        else {
+            panic!("expected a box");
+        };
+        assert!(b.border.is_none(), "border-color alone paints nothing");
+    }
+
+    #[test]
+    fn border_color_override_carries_the_accumulated_opacity() {
+        let mut plan = box_plan(
+            "root/bordered",
+            100.0,
+            50.0,
+            Layout::Column,
+            Some(BorderPaint {
+                color: gpui_kit::rgb(0x000000),
+                width: 2.0,
+                style: BorderLineStyle::Solid,
+            }),
+            vec![],
+        );
+        plan.paint.border_color = Some(gpui_kit::rgb(0xff0000));
+        plan.paint.opacity = Some(0.5);
+        // Inherited 0.5 × node 0.5 = 0.25 on the override color.
+        let composed: f32 = 0.5 * 0.5;
+        let Some(ProtoNode::Box(b)) = plan_to_proto_in(&NodePlan::Node(plan), &col_parent(), 0.5)
+        else {
+            panic!("expected a box");
+        };
+        let border = b.border.expect("border");
+        assert_eq!(
+            border.color,
+            Hsla::from(gpui_kit::rgb(0xff0000)).opacity(composed),
+            "the override color accumulates node and ancestor opacity"
+        );
     }
 
     #[test]
