@@ -138,6 +138,11 @@ forbids the shape, it is a parse/validation error, not a degradation case:
 **Cascade**, fixed and resolved **at load**: theme defaults (resolved through
 the mode cascade of [ir-project.md](ir-project.md) §4) < class styles (in listed
 order) < local `style`. Canvas and exporters only ever see resolved values.
+Data-driven paint bindings (`style.<key>` entries in `bindings`,
+[ir-data-events.md](ir-data-events.md) §1) resolve at **render time** in the
+node's scope (repeat aliases, state, inline data) and sit **above** local
+`style`, per key: theme defaults < class styles (listed order) < local `style` <
+`style.*` bindings.
 
 **Interaction states** (`states` field) — per-node style layers applied at
 runtime when the canvas reports an interaction state. Valid only on interactive

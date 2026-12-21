@@ -40,6 +40,11 @@ pub enum DiagnosticKind {
     UnknownClass,
     /// A `$group.name` token ref the theme set cannot resolve.
     UnknownToken,
+    /// A `style.<key>` binding name outside the closed style vocabulary
+    /// (src/style.rs); the load-time validator accepts any `style.*` key,
+    /// so the canvas identifies the unknown key here and leaves the
+    /// previous cascade value in place.
+    UnknownStyleKey,
     /// A token resolved to a value shape the style key does not accept.
     InvalidTokenValue,
     /// A color value that is neither a hex literal nor a resolvable token.
@@ -118,6 +123,7 @@ impl DiagnosticKind {
             DiagnosticKind::ComponentCycle => "component-cycle",
             DiagnosticKind::UnknownClass => "unknown-class",
             DiagnosticKind::UnknownToken => "unknown-token",
+            DiagnosticKind::UnknownStyleKey => "unknown-style-key",
             DiagnosticKind::InvalidTokenValue => "invalid-token-value",
             DiagnosticKind::InvalidColor => "invalid-color",
             DiagnosticKind::InvalidDimension => "invalid-dimension",
@@ -320,6 +326,7 @@ mod tests {
             DiagnosticKind::ComponentCycle,
             DiagnosticKind::UnknownClass,
             DiagnosticKind::UnknownToken,
+            DiagnosticKind::UnknownStyleKey,
             DiagnosticKind::InvalidTokenValue,
             DiagnosticKind::InvalidColor,
             DiagnosticKind::InvalidDimension,

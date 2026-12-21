@@ -18,7 +18,12 @@
 //!
 //! Style values are evaluated first ([`EvalContext::eval_ir_value`], so
 //! `@...` refs in class/local values resolve) and then interpreted per
-//! key. Documented shapes only, no unit algebra:
+//! key. Evaluation and interpretation are separate steps: each `resolve_*`
+//! entry point evaluates, each `parse_*` function interprets an
+//! already-evaluated value — the `style.*` binding layer
+//! ([`EvalContext::apply_style_bindings`]) resolves its ref and reuses the
+//! `parse_*` half, guaranteeing identical interpretation. Documented
+//! shapes only, no unit algebra:
 //!
 //! - **colors**: `#RRGGBB` / `#RRGGBBAA` hex literals or `$color.*` tokens;
 //! - **dimensions**: finite `Npx` strings or finite numbers (`radius`,
@@ -37,10 +42,20 @@
 //! [`EvalContext::resolve_style`] implements the documented cascade
 //! (docs/ir-styles.md §2): base (empty — primitive built-in defaults are
 //! Wave 9's per-primitive concern) < frame classes **in the node's listed
-//! order** < local `style`, merging optional fields per key. A layer value
-//! that fails to resolve records a diagnostic and **leaves the previous
-//! cascade value in place**. Unknown classes, unknown tokens and invalid
-//! composites produce diagnostics, never panics.
+//! order** < local `style` < the node's `style.<key>` data-driven paint
+//! bindings (docs/ir-data-events.md §1), merging optional fields per key.
+//! The binding layer sits on top because a binding drives the key at
+//! runtime — the same rule the control bindings follow ("bindings win
+//! over prop literals", [`super::eval_nodes`]); the spec fixes only the
+//! static cascade, so the position is a recorded decision documented at
+//! [`EvalContext::resolve_style`]. Each binding ref evaluates in the
+//! node's scope and the resolved value is interpreted through the same
+//! per-key `parse_*` functions the class/local layers use, so data records
+//! holding token-ref strings or hex literals paint exactly like the
+//! equivalent literal style value. A layer value that fails to resolve
+//! records a diagnostic and **leaves the previous cascade value in
+//! place**. Unknown classes, unknown tokens, unknown `style.<key>` binding
+//! names and invalid composites produce diagnostics, never panics.
 //!
 //! Composite requiredness policy (documented, since the docs fix field
 //! names but not requiredness): `border`/`shadow`/`typography`/`gradient`
@@ -223,10 +238,27 @@ impl<'a> EvalContext<'a> {
     }
 
     /// Resolve `node.style` through the documented cascade: frame classes
-    /// in the node's listed order, then the local style, merging optional
-    /// fields per key. A layer value that fails to resolve records a
-    /// diagnostic and leaves the previous cascade value in place. Unknown
-    /// class names record [`DiagnosticKind::UnknownClass`] and are skipped.
+    /// in the node's listed order, then the local style, then the node's
+    /// `style.<key>` data-driven paint bindings, merging optional fields
+    /// per key. A layer value that fails to resolve records a diagnostic
+    /// and leaves the previous cascade value in place. Unknown class names
+    /// record [`DiagnosticKind::UnknownClass`] and are skipped.
+    ///
+    /// Cascade position of the `style.*` bindings (recorded decision):
+    /// docs/ir-styles.md §2 fixes the static cascade "theme defaults <
+    /// class styles (in listed order) < local `style`" and is silent on
+    /// bindings; docs/ir-data-events.md §1 defines a `style.<key>` binding
+    /// as the data-driven paint channel ("a `style.<key>` entry
+    /// (data-driven paint from a `repeat` alias)") without pinning its
+    /// cascade position either. The bindings therefore sit at the TOP of
+    /// the cascade, above classes and above the local style: a binding
+    /// drives the key at runtime, the same rule the control bindings
+    /// already follow ("bindings win over prop literals",
+    /// [`super::eval_nodes::EvalContext::initial_control_state`]). The
+    /// catalog fixture confirms the reading — the `avatar` class sets
+    /// `background: $color.primary` while each repeated avatar binds
+    /// `style.background: @a.tone` to a per-record tone, which only
+    /// shows when the binding beats the class.
     pub fn resolve_style(
         &self,
         node: &Node,
@@ -249,7 +281,80 @@ impl<'a> EvalContext<'a> {
             }
         }
         self.apply_style_layer(&mut out, &node.style, scope, node_path, diags);
+        self.apply_style_bindings(&mut out, node, scope, node_path, diags);
         out
+    }
+
+    /// Apply the node's `style.<key>` data-driven paint bindings
+    /// (docs/ir-data-events.md §1) as the topmost cascade layer, per key.
+    ///
+    /// Each binding value is a pure `@...` reference (the load-time
+    /// validator rejects any other shape in binding position) evaluated in
+    /// the NODE's scope — repeat aliases, frame state, inline data, the
+    /// same resolution [`super::eval::EvalContext::eval_reference`] uses
+    /// for the control bindings. The resolved [`IrValue`] is then
+    /// interpreted exactly like the equivalent literal style value for
+    /// that key, through the same per-key parsers the class/local layers
+    /// use, so a data record holding a token-ref string (`"$color.success-soft"`)
+    /// or a hex literal (`"#e5f6ec"`) paints identically to the literal
+    /// style value.
+    ///
+    /// Failures never panic and never silently skip: an unresolvable ref
+    /// records the reference diagnostic from `eval_reference`, an unknown
+    /// `style.<key>` name records [`DiagnosticKind::UnknownStyleKey`], and
+    /// a value that fails interpretation records the per-key diagnostic —
+    /// in every case the previous cascade value stays in place.
+    fn apply_style_bindings(
+        &self,
+        out: &mut ResolvedStyle,
+        node: &Node,
+        scope: &super::eval::EvalScope,
+        node_path: &str,
+        diags: &mut RenderDiagnostics,
+    ) {
+        for (name, reference) in &node.bindings {
+            let Some(key) = name.strip_prefix("style.") else {
+                continue;
+            };
+            // One arm per key of the closed style vocabulary (src/style.rs).
+            // The reference resolves only inside a known-key arm, so an
+            // unknown key is always identified as `UnknownStyleKey` and
+            // never produces a secondary ref diagnostic.
+            macro_rules! binding {
+                ($field:ident, $parse:ident) => {
+                    if let Some(value) = self.eval_reference(scope, reference, node_path, diags)
+                        && let Some(resolved) = self.$parse(value, node_path, diags)
+                    {
+                        out.$field = Some(resolved);
+                    }
+                };
+            }
+            match key {
+                "align" => binding!(align, parse_align),
+                "background" => binding!(background, parse_background),
+                "border" => binding!(border, parse_border),
+                "border-color" => binding!(border_color, parse_color),
+                "color" => binding!(color, parse_color),
+                "justify" => binding!(justify, parse_justify),
+                "line-height" => binding!(line_height, parse_number),
+                "opacity" => binding!(opacity, parse_opacity),
+                "radius" => binding!(radius, parse_dimension),
+                "scrollbar" => binding!(scrollbar, parse_scrollbar),
+                "shadow" => binding!(shadow, parse_shadow),
+                "typography" => binding!(typography, parse_typography),
+                _ => diags.push(RenderDiagnostic::new(
+                    node_path,
+                    Some(name.clone()),
+                    DiagnosticKind::UnknownStyleKey,
+                    format!(
+                        "`{name}` is not a style key of the closed vocabulary \
+                         (align, background, border, border-color, color, justify, line-height, \
+                         opacity, radius, scrollbar, shadow, typography); keeping the previous \
+                         cascade value"
+                    ),
+                )),
+            }
+        }
     }
 
     /// Apply one style layer (a class bundle or the local style) onto the
@@ -566,6 +671,18 @@ impl<'a> EvalContext<'a> {
         diags: &mut RenderDiagnostics,
     ) -> Option<f32> {
         let value = self.eval_style_value(value, scope, node_path, diags)?;
+        self.parse_opacity(value, node_path, diags)
+    }
+
+    /// Interpret an evaluated `opacity` value (shared by the class/local
+    /// layers and the `style.opacity` binding layer): a finite number in
+    /// the documented `0.0..=1.0` range.
+    fn parse_opacity(
+        &self,
+        value: IrValue,
+        node_path: &str,
+        diags: &mut RenderDiagnostics,
+    ) -> Option<f32> {
         let value = self.dereference_token(value, node_path, diags)?;
         let number = match value {
             IrValue::Int(i) => i as f64,
@@ -622,6 +739,18 @@ impl<'a> EvalContext<'a> {
         diags: &mut RenderDiagnostics,
     ) -> Option<Align> {
         let value = self.eval_style_value(value, scope, node_path, diags)?;
+        self.parse_align(value, node_path, diags)
+    }
+
+    /// Interpret an evaluated `align` value (shared by the class/local
+    /// layers and the `style.align` binding layer).
+    fn parse_align(
+        &self,
+        value: IrValue,
+        node_path: &str,
+        diags: &mut RenderDiagnostics,
+    ) -> Option<Align> {
+        let value = self.dereference_token(value, node_path, diags)?;
         let IrValue::Str(text) = value else {
             diags.push(RenderDiagnostic::new(
                 node_path,
@@ -657,6 +786,18 @@ impl<'a> EvalContext<'a> {
         diags: &mut RenderDiagnostics,
     ) -> Option<Justify> {
         let value = self.eval_style_value(value, scope, node_path, diags)?;
+        self.parse_justify(value, node_path, diags)
+    }
+
+    /// Interpret an evaluated `justify` value (shared by the class/local
+    /// layers and the `style.justify` binding layer).
+    fn parse_justify(
+        &self,
+        value: IrValue,
+        node_path: &str,
+        diags: &mut RenderDiagnostics,
+    ) -> Option<Justify> {
+        let value = self.dereference_token(value, node_path, diags)?;
         let IrValue::Str(text) = value else {
             diags.push(RenderDiagnostic::new(
                 node_path,
@@ -693,6 +834,19 @@ impl<'a> EvalContext<'a> {
         diags: &mut RenderDiagnostics,
     ) -> Option<Background> {
         let value = self.eval_style_value(value, scope, node_path, diags)?;
+        self.parse_background(value, node_path, diags)
+    }
+
+    /// Interpret an evaluated `background` value (shared by the
+    /// class/local layers and the `style.background` binding layer): a
+    /// composite map is a gradient, anything else a color.
+    fn parse_background(
+        &self,
+        value: IrValue,
+        node_path: &str,
+        diags: &mut RenderDiagnostics,
+    ) -> Option<Background> {
+        let value = self.dereference_token(value, node_path, diags)?;
         match value {
             IrValue::Map(map) => self
                 .parse_gradient(map, node_path, diags)
@@ -716,6 +870,19 @@ impl<'a> EvalContext<'a> {
         diags: &mut RenderDiagnostics,
     ) -> Option<ResolvedBorder> {
         let value = self.eval_style_value(value, scope, node_path, diags)?;
+        self.parse_border(value, node_path, diags)
+    }
+
+    /// Interpret an evaluated `border` value (shared by the class/local
+    /// layers and the `style.border` binding layer): a composite map with
+    /// every documented field.
+    fn parse_border(
+        &self,
+        value: IrValue,
+        node_path: &str,
+        diags: &mut RenderDiagnostics,
+    ) -> Option<ResolvedBorder> {
+        let value = self.dereference_token(value, node_path, diags)?;
         let IrValue::Map(map) = value else {
             diags.push(RenderDiagnostic::new(
                 node_path,
@@ -725,15 +892,6 @@ impl<'a> EvalContext<'a> {
             ));
             return None;
         };
-        self.parse_border(map, node_path, diags)
-    }
-
-    fn parse_border(
-        &self,
-        map: BTreeMap<String, IrValue>,
-        node_path: &str,
-        diags: &mut RenderDiagnostics,
-    ) -> Option<ResolvedBorder> {
         let color = self
             .required_field(&map, "color", node_path, diags)
             .and_then(|v| self.parse_color(v, node_path, diags))?;
@@ -791,6 +949,19 @@ impl<'a> EvalContext<'a> {
         diags: &mut RenderDiagnostics,
     ) -> Option<ResolvedShadow> {
         let value = self.eval_style_value(value, scope, node_path, diags)?;
+        self.parse_shadow(value, node_path, diags)
+    }
+
+    /// Interpret an evaluated `shadow` value (shared by the class/local
+    /// layers and the `style.shadow` binding layer): a composite map with
+    /// every documented field.
+    fn parse_shadow(
+        &self,
+        value: IrValue,
+        node_path: &str,
+        diags: &mut RenderDiagnostics,
+    ) -> Option<ResolvedShadow> {
+        let value = self.dereference_token(value, node_path, diags)?;
         let IrValue::Map(map) = value else {
             diags.push(RenderDiagnostic::new(
                 node_path,
@@ -834,6 +1005,19 @@ impl<'a> EvalContext<'a> {
         diags: &mut RenderDiagnostics,
     ) -> Option<ResolvedTypography> {
         let value = self.eval_style_value(value, scope, node_path, diags)?;
+        self.parse_typography(value, node_path, diags)
+    }
+
+    /// Interpret an evaluated `typography` value (shared by the
+    /// class/local layers and the `style.typography` binding layer): a
+    /// composite map with every documented field.
+    fn parse_typography(
+        &self,
+        value: IrValue,
+        node_path: &str,
+        diags: &mut RenderDiagnostics,
+    ) -> Option<ResolvedTypography> {
+        let value = self.dereference_token(value, node_path, diags)?;
         let IrValue::Map(map) = value else {
             diags.push(RenderDiagnostic::new(
                 node_path,
@@ -897,6 +1081,19 @@ impl<'a> EvalContext<'a> {
         diags: &mut RenderDiagnostics,
     ) -> Option<ResolvedScrollbar> {
         let value = self.eval_style_value(value, scope, node_path, diags)?;
+        self.parse_scrollbar(value, node_path, diags)
+    }
+
+    /// Interpret an evaluated `scrollbar` value (shared by the class/local
+    /// layers and the `style.scrollbar` binding layer): a composite map
+    /// whose fields are individually optional.
+    fn parse_scrollbar(
+        &self,
+        value: IrValue,
+        node_path: &str,
+        diags: &mut RenderDiagnostics,
+    ) -> Option<ResolvedScrollbar> {
+        let value = self.dereference_token(value, node_path, diags)?;
         let IrValue::Map(map) = value else {
             diags.push(RenderDiagnostic::new(
                 node_path,
@@ -1402,6 +1599,175 @@ mod tests {
         assert_eq!(style.background, Some(Background::Color(rgb(0x4f46e5))));
         assert_eq!(style.color, Some(rgb(0x4f46e5)));
         assert!(diags.is_empty());
+    }
+
+    // -- style.* data-driven paint bindings (docs/ir-data-events.md §1) -----
+
+    /// A scope with one repeat alias bound to the given record JSON.
+    fn alias_scope(alias: &str, record_json: &str) -> super::super::eval::EvalScope {
+        let mut scope = super::super::eval::EvalScope::new();
+        scope.push_alias(alias, serde_json::from_str(record_json).unwrap());
+        scope
+    }
+
+    #[test]
+    fn style_binding_background_resolves_token_ref_and_hex_strings_from_a_repeat_alias() {
+        let themes = constructed_themes();
+        let workspace = workspace();
+        let frame = constructed_frame();
+        let ctx = ctx(&workspace, &themes, &frame);
+        let mut diags = RenderDiagnostics::new();
+        let node = parse_node(
+            r#"{ "id": "n", "type": "container",
+                 "bindings": { "style.background": "@row.bg" } }"#,
+        );
+
+        // The record carries a token-ref string: interpreted exactly like
+        // the equivalent literal style value `"$color.primary"`.
+        let scope = alias_scope("row", r#"{ "bg": "$color.primary" }"#);
+        let style = ctx.resolve_style(&node, &scope, "root/n", &mut diags);
+        assert_eq!(style.background, Some(Background::Color(rgb(0x4f46e5))));
+
+        // The record carries a hex literal string: same interpretation as
+        // the equivalent literal style value `"#123456"`.
+        let scope = alias_scope("row", r##"{ "bg": "#123456" }"##);
+        let style = ctx.resolve_style(&node, &scope, "root/n", &mut diags);
+        assert_eq!(style.background, Some(Background::Color(rgb(0x123456))));
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+    }
+
+    #[test]
+    fn style_binding_color_and_border_color_resolve_from_a_repeat_alias() {
+        let themes = constructed_themes();
+        let workspace = workspace();
+        let frame = constructed_frame();
+        let ctx = ctx(&workspace, &themes, &frame);
+        let mut diags = RenderDiagnostics::new();
+
+        // Token-ref string in the record, kebab-case key included.
+        let scope = alias_scope("row", r#"{ "fg": "$color.text" }"#);
+        let node = parse_node(
+            r#"{ "id": "n", "type": "container",
+                 "bindings": { "style.color": "@row.fg", "style.border-color": "@row.fg" } }"#,
+        );
+        let style = ctx.resolve_style(&node, &scope, "root/n", &mut diags);
+        assert_eq!(style.color, Some(rgb(0x1a1a1a)));
+        assert_eq!(style.border_color, Some(rgb(0x1a1a1a)));
+
+        // Hex literal string in the record.
+        let scope = alias_scope("row", r##"{ "fg": "#a1b2c3" }"##);
+        let style = ctx.resolve_style(&node, &scope, "root/n", &mut diags);
+        assert_eq!(style.color, Some(rgb(0xa1b2c3)));
+        assert_eq!(style.border_color, Some(rgb(0xa1b2c3)));
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+    }
+
+    #[test]
+    fn style_bindings_sit_on_top_of_the_cascade_per_key() {
+        // Recorded decision (documented at `resolve_style`): the style.*
+        // binding layer is the topmost cascade layer — a binding drives
+        // its key at runtime, like the control bindings that win over prop
+        // literals. It beats classes and the local style for the keys it
+        // binds; every other key keeps the lower-layer value.
+        let themes = constructed_themes();
+        let workspace = workspace();
+        let frame = constructed_frame();
+        let ctx = ctx(&workspace, &themes, &frame);
+        let mut diags = RenderDiagnostics::new();
+        let scope = alias_scope("row", r#"{ "bg": "$color.surface" }"#);
+
+        // Classes a+b (b wins background $color.primary, sets color
+        // $color.text), local style overrides both, binding overrides the
+        // background only.
+        let node = parse_node(
+            r##"{ "id": "n", "type": "container", "class": ["a", "b"],
+                 "style": { "background": "#123456", "color": "#654321" },
+                 "bindings": { "style.background": "@row.bg" } }"##,
+        );
+        let style = ctx.resolve_style(&node, &scope, "root/n", &mut diags);
+        // The binding beats the local style and the classes.
+        assert_eq!(style.background, Some(Background::Color(rgb(0xffffff))));
+        // The key the binding does not touch keeps the local style value.
+        assert_eq!(style.color, Some(rgb(0x654321)));
+
+        // Without a local style the binding still beats the classes; the
+        // class value survives on the unbound key.
+        let node = parse_node(
+            r#"{ "id": "n", "type": "container", "class": ["a", "b"],
+                 "bindings": { "style.background": "@row.bg" } }"#,
+        );
+        let style = ctx.resolve_style(&node, &scope, "root/n", &mut diags);
+        assert_eq!(style.background, Some(Background::Color(rgb(0xffffff))));
+        assert_eq!(style.color, Some(rgb(0x1a1a1a)));
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+    }
+
+    #[test]
+    fn unresolvable_style_binding_ref_diagnoses_and_keeps_the_cascade_value() {
+        let themes = constructed_themes();
+        let workspace = workspace();
+        let frame = constructed_frame();
+        let ctx = ctx(&workspace, &themes, &frame);
+        let mut diags = RenderDiagnostics::new();
+
+        // The alias record does not carry the referenced field.
+        let scope = alias_scope("row", r#"{ "label": "Overview" }"#);
+        let node = parse_node(
+            r#"{ "id": "n", "type": "container", "class": ["a"],
+                 "bindings": { "style.background": "@row.bg" } }"#,
+        );
+        let style = ctx.resolve_style(&node, &scope, "root/n", &mut diags);
+        // The class value stays in place; the failure is diagnosed, never
+        // silent and never a panic.
+        assert_eq!(style.background, Some(Background::Color(rgb(0xffffff))));
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags.items()[0].kind(), DiagnosticKind::UnresolvedReference);
+        assert_eq!(diags.items()[0].reference(), Some("@row.bg"));
+        assert_eq!(diags.items()[0].node_path(), "root/n");
+    }
+
+    #[test]
+    fn unknown_style_binding_key_diagnoses_and_keeps_the_cascade_value() {
+        let themes = constructed_themes();
+        let workspace = workspace();
+        let frame = constructed_frame();
+        let ctx = ctx(&workspace, &themes, &frame);
+        let mut diags = RenderDiagnostics::new();
+
+        let scope = alias_scope("row", r#"{ "bg": "$color.primary", "fg": "$color.text" }"#);
+        let node = parse_node(
+            r#"{ "id": "n", "type": "container", "class": ["a"],
+                 "bindings": { "style.nope": "@row.bg", "style.color": "@row.fg" } }"#,
+        );
+        let style = ctx.resolve_style(&node, &scope, "root/n", &mut diags);
+        // The unknown key is identified; the class background stays; the
+        // valid sibling binding still applies (per-key independence).
+        assert_eq!(style.background, Some(Background::Color(rgb(0xffffff))));
+        assert_eq!(style.color, Some(rgb(0x1a1a1a)));
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags.items()[0].kind(), DiagnosticKind::UnknownStyleKey);
+        assert_eq!(diags.items()[0].reference(), Some("style.nope"));
+    }
+
+    #[test]
+    fn style_binding_value_that_fails_interpretation_keeps_the_cascade_value() {
+        let themes = constructed_themes();
+        let workspace = workspace();
+        let frame = constructed_frame();
+        let ctx = ctx(&workspace, &themes, &frame);
+        let mut diags = RenderDiagnostics::new();
+
+        // The ref resolves, but the record's string is not a color.
+        let scope = alias_scope("row", r#"{ "bg": "not-a-color" }"#);
+        let node = parse_node(
+            r#"{ "id": "n", "type": "container", "class": ["a"],
+                 "bindings": { "style.background": "@row.bg" } }"#,
+        );
+        let style = ctx.resolve_style(&node, &scope, "root/n", &mut diags);
+        assert_eq!(style.background, Some(Background::Color(rgb(0xffffff))));
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags.items()[0].kind(), DiagnosticKind::InvalidColor);
+        assert_eq!(diags.items()[0].reference(), Some("not-a-color"));
     }
 
     // -- composites ----------------------------------------------------------

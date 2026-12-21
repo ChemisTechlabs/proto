@@ -2218,6 +2218,79 @@ mod tests {
     }
 
     #[test]
+    fn catalog_fixture_style_bindings_reach_the_resolved_paint() {
+        // Proof over the real fixture: every `style.<key>` binding resolves
+        // per repeat record in the node scope and lands on top of the
+        // class/local cascade (the recorded decision at
+        // `EvalContext::resolve_style`), reaching the planned paint.
+        let (workspace, themes) = example_project("component_catalog_proto");
+        let frame = frame_of(&workspace, "catalog.frame.json");
+        let ctx = EvalContext::new(&workspace, &themes, "catalog.frame.json", frame, None);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "catalog", &mut diags);
+
+        // Every binding key in the fixture is in the closed vocabulary.
+        assert!(
+            diags.of_kind(DiagnosticKind::UnknownStyleKey).is_empty(),
+            "unknown style binding keys: {:?}",
+            diags.items()
+        );
+
+        // List-group row: `style.background: @g.bg`, the record carrying
+        // the token-ref string `$color.primary-soft` (#e3ecfd) ...
+        let row = find_render(
+            &plan,
+            "root/main/content/sec-lists/d-list-group/d-list-group-body/group/group-li[str:Overview]",
+        )
+        .expect("first list-group row");
+        assert_eq!(row.paint.background, Some(Background::Color(rgb(0xe3ecfd))));
+        // ... and `$color.surface` (#ffffff) on the second row.
+        let row = find_render(
+            &plan,
+            "root/main/content/sec-lists/d-list-group/d-list-group-body/group/group-li[str:Team members]",
+        )
+        .expect("second list-group row");
+        assert_eq!(row.paint.background, Some(Background::Color(rgb(0xffffff))));
+
+        // Avatar: the `avatar` class sets background `$color.primary`, but
+        // the per-record binding `@a.tone` wins — proof that the binding
+        // layer sits above classes on the real fixture.
+        let avatar = find_render(
+            &plan,
+            "root/main/content/sec-misc/d-avatars/d-avatars-body/av[str:EF]",
+        )
+        .expect("third avatar");
+        assert_eq!(
+            avatar.paint.background,
+            Some(Background::Color(rgb(0xb97e0f))) // $color.warning
+        );
+
+        // Breadcrumb: the `crumbs` class sets color `$color.primary`; the
+        // current crumb's binding `@c.fg` = `$color.muted` wins the text
+        // paint.
+        let crumb = find_render(
+            &plan,
+            "root/main/content/sec-navigation/d-crumbs/d-crumbs-body/crumb[str:Tables]",
+        )
+        .expect("current crumb");
+        assert_eq!(crumb.paint.color, Some(rgb(0x5d6a78))); // $color.muted
+
+        // Alert component instance: the instance's `style.background:
+        // @a.bg` merges onto the component root (Wave 11) and beats the
+        // root's `alert` class background (`$color.surface`) inside the
+        // expansion scope, where the repeat alias stays bound.
+        let alert = find_render(
+            &plan,
+            "root/main/content/sec-alerts/d-alerts/d-alerts-body/alert[str:Success]",
+        )
+        .expect("success alert expansion");
+        assert_eq!(
+            alert.paint.background,
+            Some(Background::Color(rgb(0xe5f6ec))) // $color.success-soft
+        );
+    }
+
+    #[test]
     fn fn_visibility_plans_an_identified_placeholder() {
         let (workspace, themes) = example_project("hello_tabs_proto");
         let mut frame = constructed_frame();
