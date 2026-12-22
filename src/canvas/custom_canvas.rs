@@ -813,11 +813,14 @@ pub struct FrameTitlePlan {
     pub line_height_rem: f32,
     /// The run font; `Font::default()` like the label chip.
     pub font: Font,
-    /// Logical (unscaled, board-content) coordinates of the placement's
-    /// top-left corner. Prepaint maps this anchor to screen with the
-    /// standard logical→screen mapping — the same mapping the placement
-    /// box itself uses — so the title tracks the frame at every zoom
-    /// and scroll offset.
+    /// Logical (unscaled) coordinates of the placement's top-left
+    /// corner, ROOT-RELATIVE: the shifted placement rect's offset
+    /// inside the content root (what production passes as
+    /// `shifted_rects`). Prepaint adds the logical root's window origin
+    /// (`root_origin`) before mapping, so the anchor goes through the
+    /// standard logical→screen mapping exactly like the placement box
+    /// itself — the title tracks the frame at every zoom, pan and
+    /// scroll offset (issue #45).
     pub anchor_logical: (f32, f32),
 }
 
@@ -842,8 +845,9 @@ pub struct PlayerButtonPlan {
     /// The glyph to paint (already resolved against the play state at
     /// build time: play shows ▶ while inactive, ■ while active).
     pub glyph: SharedString,
-    /// Logical (unscaled, board-content) coordinates of the placement's
-    /// top-left corner — the anchor the button strip derives from.
+    /// Logical (unscaled) coordinates of the placement's top-left
+    /// corner, ROOT-RELATIVE like [`FrameTitlePlan::anchor_logical`]
+    /// (issue #45) — the anchor the button strip derives from.
     pub anchor_logical: (f32, f32),
     /// Logical (unscaled) size of the placement.
     pub frame_logical_size: (f32, f32),
@@ -3847,8 +3851,17 @@ fn prepaint_frame_title(
     }
     // The anchor is the placement's logical top-left, mapped with the
     // same logical→screen mapping the placement box itself uses.
+    // `anchor_logical` is ROOT-RELATIVE (the shifted placement rect's
+    // offset inside the content root), while `map_point_with_offset`
+    // expects WINDOW-ABSOLUTE logical coordinates (what
+    // `window.layout_bounds` returns for real nodes): add `root_origin`
+    // first, so the mapping's root_origin subtraction cancels exactly
+    // like it does for the placement box (issue #45).
     let anchor = map_point_with_offset(
-        point(px(title.anchor_logical.0), px(title.anchor_logical.1)),
+        point(
+            px(root_origin.x.as_f32() + title.anchor_logical.0),
+            px(root_origin.y.as_f32() + title.anchor_logical.1),
+        ),
         root_origin,
         element_origin,
         scale,
@@ -3920,8 +3933,17 @@ fn prepaint_player_button(
     let line_height = font_size;
     // The frame's screen rect: logical anchor mapped like the placement
     // box, size scaled (the strip layout is constant SCREEN px).
+    // `anchor_logical` is ROOT-RELATIVE (the shifted placement rect's
+    // offset inside the content root), while `map_point_with_offset`
+    // expects WINDOW-ABSOLUTE logical coordinates (what
+    // `window.layout_bounds` returns for real nodes): add `root_origin`
+    // first, so the mapping's root_origin subtraction cancels exactly
+    // like it does for the placement box (issue #45).
     let anchor = map_point_with_offset(
-        point(px(plan.anchor_logical.0), px(plan.anchor_logical.1)),
+        point(
+            px(root_origin.x.as_f32() + plan.anchor_logical.0),
+            px(root_origin.y.as_f32() + plan.anchor_logical.1),
+        ),
         root_origin,
         element_origin,
         scale,
@@ -8232,6 +8254,11 @@ mod tests {
     }
 
     /// Build the hello board content with the given player input.
+    /// Production geometry (issue #45): the rects are shifted into the
+    /// virtual content bounds — one 800x600 viewport of margin per
+    /// side, like `render_board_canvas` (mod.rs) shifts them — so
+    /// tree-level tests see the same `anchor_logical` values
+    /// production builds instead of the unshifted board offsets.
     fn build_with_player(
         project: &LoadedProject,
         hovered_key: Option<&str>,
@@ -8240,16 +8267,25 @@ mod tests {
     ) -> CustomCanvas {
         let board = board_of(project, "hello.board.json");
         let rects = super::super::board_canvas::placement_rects(&project.workspace, board);
+        let vb = super::super::board_canvas::virtual_content_bounds(&rects, 800.0, 600.0, 1.0);
+        let shifted: Vec<super::super::board_canvas::PlacementRect> = rects
+            .iter()
+            .map(|r| super::super::board_canvas::PlacementRect {
+                x: r.x - vb.origin_x,
+                y: r.y - vb.origin_y,
+                ..r.clone()
+            })
+            .collect();
         let colors = gpui_kit::component::ColorTokens::light();
         with_test_registry("hello.board.json", |scrolls| {
             prototype_content(
                 &project,
                 board,
                 "hello.board.json",
-                &rects,
+                &shifted,
                 1.0,
-                2000.0,
-                2000.0,
+                vb.width,
+                vb.height,
                 7,
                 &colors,
                 scrolls,
@@ -8286,8 +8322,12 @@ mod tests {
             };
             assert_eq!(plan.board_path, "hello.board.json");
             assert_eq!(plan.placement_id, "hello-mobile");
-            // The strip anchors at the placement's logical rect.
-            assert_eq!(plan.anchor_logical, (0.0, 0.0));
+            // The strip anchors at the placement's logical rect,
+            // shifted into the virtual content bounds like production
+            // (issue #45): the hello placements span (0,0)-(846,844),
+            // so one 800x600 viewport of margin per side puts the
+            // mobile placement's top-left at (800, 600).
+            assert_eq!(plan.anchor_logical, (800.0, 600.0));
             assert_eq!(plan.frame_logical_size, (390.0, 844.0));
         }
         // Strip order: play, reset, fullscreen.
@@ -11675,6 +11715,95 @@ mod tests {
             (handle.into(), view)
         }
 
+        /// Host view placing the canvas inside production-like app
+        /// chrome (issue #45): a non-zero window origin (top bar and
+        /// left panel, like the tab bar and panels above/left of the
+        /// production board) plus a native scroll area with a tracked
+        /// scroll handle (the board viewport). Every older window test
+        /// hosts the canvas at the window origin, where `root_origin`
+        /// == (0,0) and the chrome root-origin double-subtraction is
+        /// invisible; this host makes `root_origin` non-zero and
+        /// variable with the board scroll offset.
+        struct OffsetScrollHostView {
+            canvas: CustomCanvas,
+            scroll_handle: ScrollHandle,
+        }
+
+        impl gpui_kit::Render for OffsetScrollHostView {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut gpui_kit::Context<Self>,
+            ) -> impl IntoElement {
+                use gpui_kit::{
+                    InteractiveElement as _, ParentElement as _, StatefulInteractiveElement as _,
+                    Styled as _,
+                };
+                gpui_kit::div()
+                    .flex()
+                    .flex_col()
+                    .size_full()
+                    // Top app chrome bar: the scroll viewport starts at
+                    // y = 140, like the production tab bar + toolbar.
+                    .child(gpui_kit::div().h(px(140.0)))
+                    .child(
+                        gpui_kit::div()
+                            .flex()
+                            .flex_1()
+                            .min_h_0()
+                            // Left app chrome panel: the scroll viewport
+                            // starts at x = 24.
+                            .child(gpui_kit::div().w(px(24.0)))
+                            .child(
+                                gpui_kit::div()
+                                    .id("board-scroll")
+                                    .flex_1()
+                                    .overflow_scroll()
+                                    .track_scroll(&self.scroll_handle)
+                                    .child(self.canvas.clone()),
+                            ),
+                    )
+            }
+        }
+
+        /// Open a test window hosting the canvas inside
+        /// [`OffsetScrollHostView`]; returns the window, the view and
+        /// the board scroll handle.
+        async fn open_offset_scroll_host(
+            cx: &mut gpui_kit::TestAppContext,
+            canvas: CustomCanvas,
+        ) -> (
+            gpui_kit::AnyWindowHandle,
+            gpui_kit::Entity<OffsetScrollHostView>,
+            ScrollHandle,
+        ) {
+            cx.update(gpui_kit::init);
+            let scroll_handle = ScrollHandle::new();
+            let host_handle = scroll_handle.clone();
+            let (handle, view) = cx
+                .update(move |cx| {
+                    gpui_kit::open_window(
+                        gpui_kit::WindowOptions {
+                            window_bounds: Some(gpui_kit::WindowBounds::Windowed(Bounds::new(
+                                Default::default(),
+                                size(px(800.0), px(600.0)),
+                            ))),
+                            ..Default::default()
+                        },
+                        cx,
+                        move |_window, cx| {
+                            cx.new(|_cx| OffsetScrollHostView {
+                                canvas: canvas.clone(),
+                                scroll_handle: host_handle.clone(),
+                            })
+                        },
+                    )
+                })
+                .await
+                .expect("open test window");
+            (handle.into(), view, scroll_handle)
+        }
+
         /// Host view that wraps the canvas in a native [`OwnerHitbox`] (the
         /// "board" scroll area) sharing the canvas's owner counter — item 5
         /// sequence-order tests (board < parent < child).
@@ -13767,6 +13896,221 @@ mod tests {
                 values.contains(&"Good") && values.contains(&"Unsupported"),
                 "frame titles exposed to a11y: {values:?}"
             );
+        }
+
+        /// Issue #45: regression test for the root-origin
+        /// double-subtraction in chrome prepaint. Hosts the canvas
+        /// inside production-like app chrome ([`OffsetScrollHostView`]):
+        /// a non-zero window origin (scroll viewport at (24, 140)) and
+        /// a native board scroll area with a tracked handle, so
+        /// `root_origin` != (0,0) and varies with the scroll offset —
+        /// the geometry every older window test masked by hosting the
+        /// canvas at the window origin. The frame titles and the
+        /// hovered placement's player buttons must track their
+        /// placement's screen rect (the ground truth, mapped from
+        /// `window.layout_bounds`) at scales 1.0 and 2.0, unscrolled
+        /// and scrolled; button hitboxes and the published
+        /// click-router rects must agree with the painted rects.
+        #[gpui_kit::test]
+        async fn chrome_tracks_placements_at_nonzero_origin_and_scroll(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            use gpui_kit::test::TestWindowExt as _;
+            let tmp = std::env::temp_dir().join(format!("proto-cc-chrome-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&tmp);
+            write_mixed_project(&tmp);
+            let project = load_project_dir(&tmp);
+            let board = board_of(&project, "board.json");
+            let rects =
+                super::super::super::board_canvas::placement_rects(&project.workspace, board);
+            let colors = gpui_kit::component::ColorTokens::light();
+            // This host's scroll viewport: the 800x600 window minus the
+            // 24px left panel and the 140px top bar.
+            let (viewport_w, viewport_h) = (776.0, 460.0);
+            let hovered = super::super::super::player::placement_key("board.json", "p-good");
+            let eps = 0.01;
+            let close = |a: f32, b: f32| (a - b).abs() < eps;
+
+            for scale in [1.0f32, 2.0] {
+                // Production geometry (mod.rs render_board_canvas):
+                // shift the rects into the virtual content bounds.
+                let vb = super::super::super::board_canvas::virtual_content_bounds(
+                    &rects, viewport_w, viewport_h, scale,
+                );
+                let shifted: Vec<super::super::super::board_canvas::PlacementRect> = rects
+                    .iter()
+                    .map(|r| super::super::super::board_canvas::PlacementRect {
+                        x: r.x - vb.origin_x,
+                        y: r.y - vb.origin_y,
+                        ..r.clone()
+                    })
+                    .collect();
+                let probe = Rc::new(Probe::default());
+                let view_states = super::super::super::player::FrameViewStore::new();
+                let hits = Rc::new(RefCell::new(Vec::new()));
+                let canvas = with_test_registry("board.json", |scrolls| {
+                    prototype_content(
+                        &project,
+                        board,
+                        "board.json",
+                        &shifted,
+                        scale,
+                        vb.width,
+                        vb.height,
+                        5,
+                        &colors,
+                        scrolls,
+                        Some(PlayerChromeInput {
+                            hovered_key: Some(&hovered),
+                            view_states: &view_states,
+                            hits: hits.clone(),
+                        }),
+                    )
+                })
+                .with_probe(probe.clone());
+                let (win, _view, scroll_handle) = open_offset_scroll_host(cx, canvas).await;
+                cx.update_window(win, |_view, window, cx| {
+                    let assert_geometry = |window: &mut Window, cx: &mut gpui_kit::App| {
+                        window.render_frame(cx);
+                        let screen = probe.screen_rects.borrow().clone();
+                        let rect = |path: &str| {
+                            screen
+                                .iter()
+                                .find(|(p, _)| p == path)
+                                .map(|(_, r)| *r)
+                                .unwrap_or_else(|| panic!("missing screen rect for {path}"))
+                        };
+                        let offset = scroll_handle.offset();
+                        let (ox, oy) = (offset.x.as_f32(), offset.y.as_f32());
+
+                        for (index, placement_id) in
+                            ["p-good", "p-unsupported"].iter().enumerate()
+                        {
+                            let id_prefix = placement_id_prefix(5, "board.json", placement_id);
+                            let placement = rect(&format!("{id_prefix}/placement"));
+                            // Absolute ground truth: the placement's
+                            // screen origin is the scroll viewport
+                            // origin (24, 140) plus the board scroll
+                            // offset plus the shifted logical offset
+                            // times the zoom — the same formula the
+                            // hover path uses
+                            // (player::placement_screen_rect).
+                            let expected_x = 24.0 + ox + shifted[index].x * scale;
+                            let expected_y = 140.0 + oy + shifted[index].y * scale;
+                            assert!(
+                                close(placement.origin.x.as_f32(), expected_x)
+                                    && close(placement.origin.y.as_f32(), expected_y),
+                                "scale {scale} scroll ({ox}, {oy}): placement {placement_id} at {:?}, expected ({expected_x}, {expected_y})",
+                                placement.origin
+                            );
+                            // Title tracks the placement: left-aligned
+                            // with the frame's left edge, bottom edge
+                            // the constant screen gap above the top.
+                            let title =
+                                rect(&namespaced_element_id(&id_prefix, "frame-title"));
+                            assert!(
+                                close(
+                                    title.origin.x.as_f32(),
+                                    placement.origin.x.as_f32()
+                                ),
+                                "scale {scale} scroll ({ox}, {oy}): title of {placement_id} not left-aligned: {title:?} vs {placement:?}"
+                            );
+                            let title_bottom =
+                                title.origin.y.as_f32() + title.size.height.as_f32();
+                            assert!(
+                                close(
+                                    title_bottom,
+                                    placement.origin.y.as_f32() - TITLE_GAP_SCREEN
+                                ),
+                                "scale {scale} scroll ({ox}, {oy}): title of {placement_id} not above the frame: {title:?} vs {placement:?}"
+                            );
+                        }
+
+                        // Player buttons: only the hovered placement
+                        // (p-good) builds them; their rects derive from
+                        // the placement's own screen rect via the shared
+                        // pure strip layout.
+                        let id_prefix = placement_id_prefix(5, "board.json", "p-good");
+                        let placement = rect(&format!("{id_prefix}/placement"));
+                        let frame_screen = (
+                            placement.origin.x.as_f32(),
+                            placement.origin.y.as_f32(),
+                            placement.size.width.as_f32(),
+                            placement.size.height.as_f32(),
+                        );
+                        let expected_buttons =
+                            super::super::super::player::player_button_rects(frame_screen);
+                        let published = hits.borrow().clone();
+                        let hitboxes = probe.hitboxes.borrow().clone();
+                        for (button, suffix) in [
+                            (PlayerButton::Play, "player-play"),
+                            (PlayerButton::Reset, "player-reset"),
+                            (PlayerButton::Fullscreen, "player-fullscreen"),
+                        ] {
+                            let (_, expected) = expected_buttons
+                                .iter()
+                                .find(|(b, _)| *b == button)
+                                .expect("strip layout entry");
+                            let matches = |x: f32, y: f32, w: f32, h: f32| {
+                                close(x, expected.0)
+                                    && close(y, expected.1)
+                                    && close(w, expected.2)
+                                    && close(h, expected.3)
+                            };
+                            let painted = rect(&namespaced_element_id(&id_prefix, suffix));
+                            assert!(
+                                matches(
+                                    painted.origin.x.as_f32(),
+                                    painted.origin.y.as_f32(),
+                                    painted.size.width.as_f32(),
+                                    painted.size.height.as_f32()
+                                ),
+                                "scale {scale} scroll ({ox}, {oy}): {suffix} paint {:?} != strip layout {expected:?}",
+                                painted.origin
+                            );
+                            // Hitbox and click-router rect agree with
+                            // the paint (issue #42 contract).
+                            assert!(
+                                hitboxes.iter().any(|h| matches(
+                                    h.bounds.origin.x.as_f32(),
+                                    h.bounds.origin.y.as_f32(),
+                                    h.bounds.size.width.as_f32(),
+                                    h.bounds.size.height.as_f32()
+                                )),
+                                "scale {scale} scroll ({ox}, {oy}): {suffix} hitbox missing at {expected:?}"
+                            );
+                            assert!(
+                                published.iter().any(|h| h.button == button
+                                    && matches(h.rect.0, h.rect.1, h.rect.2, h.rect.3)),
+                                "scale {scale} scroll ({ox}, {oy}): {suffix} click-router rect missing at {expected:?}"
+                            );
+                        }
+                        // The non-hovered placement builds no player
+                        // chrome.
+                        let other = placement_id_prefix(5, "board.json", "p-unsupported");
+                        assert!(
+                            !screen
+                                .iter()
+                                .any(|(p, _)| p.starts_with(&other) && p.contains("player-")),
+                            "scale {scale}: non-hovered placement must not build player chrome"
+                        );
+                    };
+
+                    // Unscrolled, then scrolled: the scroll offset must
+                    // actually apply (not clamp to zero), otherwise the
+                    // scrolled scenario proves nothing.
+                    assert_geometry(window, cx);
+                    scroll_handle.set_offset(point(px(-200.0), px(-150.0)));
+                    assert_geometry(window, cx);
+                    let offset = scroll_handle.offset();
+                    assert!(
+                        offset.x.as_f32() < 0.0 && offset.y.as_f32() < 0.0,
+                        "scale {scale}: scroll offset must be non-zero, got {offset:?}"
+                    );
+                })
+                .unwrap();
+            }
+            let _ = std::fs::remove_dir_all(&tmp);
         }
 
         /// Phase 2: the production hook in `render_board_canvas` (mod.rs)
