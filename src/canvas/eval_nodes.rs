@@ -27,7 +27,8 @@
 //!
 //! Frame states and breakpoints remain Wave 11 work; component instance
 //! expansion (Wave 11) lives in [`super::eval_components`]; `image`
-//! remains unpainted (Wave 13) and `overlay` paints since the overlay
+//! paints since issue #36 (planned in [`super::frame_plan::plan_image`],
+//! which resolves and decodes the asset) and `overlay` paints since the overlay
 //! step (static placement-level layer) — `button` paints since the
 //! primitive-defaults step, `text_input` / `select` since the
 //! leaf-controls step, and `checkbox` / `radio` / `switch` / `slider`

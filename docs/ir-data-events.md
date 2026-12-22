@@ -164,6 +164,12 @@ registry (`id`, file, type). `image.src` references by id; crop/position/fit are
 props. Bitmaps and SVG both supported; assets imported locally. SVG is the only
 second format language in the project.
 
+**Canvas interim (issue #36).** Until the registry exists, the canvas resolves
+`image.src` directly against the project's `assets_root` directory as a
+root-relative file path and paints PNG/JPEG only; every other form or format is
+a render diagnostic with the identified placeholder, never a fetch. The exact
+semantics are normative in [ir-primitives.md](ir-primitives.md) (`image`).
+
 **Storage (decided).** Bytes live as content-addressed files in the app data dir
 (`assets/sha256/<hash>.<ext>`), NOT inside SurrealKV; the `asset` record carries
 metadata only (`name`, `project`, `kind`, sha256 `hash`, `mime`, optional

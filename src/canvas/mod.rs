@@ -135,9 +135,10 @@
 //! scroll none/vertical/horizontal/both with clipping and resolved
 //! `style.scrollbar` presentation) and `text` leaves with real content and
 //! resolved paint. All IR geometry scales with the canvas zoom; app chrome
-//! does not. Unsupported node types (`image` — Wave 13)
-//! render identified placeholders
-//! with diagnostics. Unresolved placements keep the wave-3
+//! does not. Since issue #36, `image` leaves paint too — `src` resolves
+//! against the project's assets root (PNG/JPEG only); unresolvable,
+//! missing, unsupported-format or undecodable sources render identified
+//! placeholders with diagnostics. Unresolved placements keep the wave-3
 //! rectangle/label/indicator behavior.
 //!
 //! The primitive-defaults step paints `button`: a button plans as a box
@@ -176,8 +177,8 @@
 //! instance props (resolved in the instance's scope), instance children
 //! append, and nested instances expand recursively with cycle detection.
 //! Unknown component names keep the identified placeholder. Frame
-//! states/breakpoints remain Wave 11 work; `image` remains
-//! unpainted (Wave 13).
+//! states/breakpoints remain Wave 11 work; `image` paints since
+//! issue #36 (assets-root PNG/JPEG, fit/crop/position).
 //!
 //! The overlay step paints `overlay` (static only — no events, no focus
 //! trap, no Esc handling; visibility follows the strict boolean
@@ -263,6 +264,7 @@ pub mod eval;
 pub mod eval_components;
 pub mod eval_nodes;
 pub mod frame_plan;
+pub mod image_asset;
 mod live_bridge;
 pub mod presentation;
 pub mod primitive_defaults;
@@ -670,6 +672,21 @@ pub struct LoadedProject {
     pub workspace: Workspace,
     /// The resolved theme set built from the workspace's theme documents.
     pub themes: ThemeSet,
+    /// The filesystem directory the project was loaded (or ingested) from,
+    /// when known. `image.src` resolves against this directory's
+    /// `assets_root` (issue #36); store-opened projects without a source
+    /// directory have no filesystem assets and diagnose image srcs.
+    pub source_dir: Option<PathBuf>,
+}
+
+impl LoadedProject {
+    /// The resolved assets root directory: the source directory joined
+    /// with the project's declared `assets_root`. `None` when the project
+    /// declares no `assets_root` or has no known source directory.
+    pub fn assets_root_dir(&self) -> Option<PathBuf> {
+        let assets_root = self.workspace.project.as_ref()?.assets_root.as_ref()?;
+        Some(self.source_dir.as_ref()?.join(assets_root))
+    }
 }
 
 /// Per-project state, keyed by project directory path in [`CanvasView`].
@@ -816,7 +833,7 @@ pub fn try_open_project(dir: &Path) -> OpenProjectResult {
         Ok(ws) => ws,
         Err(e) => return OpenProjectResult::LoadFailed(e.to_string()),
     };
-    match validate_loaded(workspace) {
+    match validate_loaded(workspace, Some(dir.to_path_buf())) {
         Ok(loaded) => OpenProjectResult::Opened(loaded),
         Err(failure) => failure,
     }
@@ -826,7 +843,10 @@ pub fn try_open_project(dir: &Path) -> OpenProjectResult {
 /// build its theme set. Used by both the filesystem flow
 /// ([`try_open_project`]) and the store flow (`live_bridge`), so both open
 /// paths validate identically.
-fn validate_loaded(workspace: Workspace) -> Result<LoadedProject, OpenProjectResult> {
+fn validate_loaded(
+    workspace: Workspace,
+    source_dir: Option<PathBuf>,
+) -> Result<LoadedProject, OpenProjectResult> {
     let findings = validate_workspace(&workspace);
     let errors: Vec<String> = findings
         .iter()
@@ -842,7 +862,11 @@ fn validate_loaded(workspace: Workspace) -> Result<LoadedProject, OpenProjectRes
         Err(e) => return Err(OpenProjectResult::ThemeFailed(e.to_string())),
     };
 
-    Ok(LoadedProject { workspace, themes })
+    Ok(LoadedProject {
+        workspace,
+        themes,
+        source_dir,
+    })
 }
 
 /// Environment variable of the dev/test auto-open affordance: when set to a

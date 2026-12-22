@@ -77,9 +77,27 @@ pub enum DiagnosticKind {
     TypeMismatch,
     /// A style value of the wrong shape for its key (bad enum literal).
     InvalidEnumValue,
-    /// A node type with no renderer (`image` — Wave 13 — or an unknown
-    /// component name).
+    /// A node type with no renderer (an unknown component name; every
+    /// primitive paints since the image step).
     UnsupportedNodeType,
+    /// An `image.src` that does not resolve against the project's
+    /// `assets_root`: an absolute path, a URL, a path escaping the root,
+    /// an empty src, or no assets root available for the open project.
+    /// Identified placeholder, never a fetch (issue #36).
+    InvalidImageSrc,
+    /// An `image.src` that resolves inside `assets_root` but names no
+    /// readable file. Identified placeholder (issue #36).
+    MissingImageAsset,
+    /// An `image.src` whose file is not PNG/JPEG (the only formats this
+    /// implementation paints). Identified placeholder (issue #36).
+    UnsupportedImageFormat,
+    /// An `image.src` whose bytes fail to decode as their format.
+    /// Identified placeholder (issue #36).
+    ImageDecodeFailed,
+    /// An `image.crop` rect the renderer altered: clamped to the image
+    /// bounds or ignored (empty/degenerate intersection). The image still
+    /// paints — declared values are never altered silently (issue #36).
+    InvalidImageCrop,
     /// A stack child `position.anchor` naming anything other than the
     /// stack node itself: identified and the default center anchor applies
     /// (the maintainer-approved Wave 9 policy; sibling anchoring is not
@@ -159,6 +177,11 @@ impl DiagnosticKind {
             DiagnosticKind::TypeMismatch => "type-mismatch",
             DiagnosticKind::InvalidEnumValue => "invalid-enum-value",
             DiagnosticKind::UnsupportedNodeType => "unsupported-node-type",
+            DiagnosticKind::InvalidImageSrc => "invalid-image-src",
+            DiagnosticKind::MissingImageAsset => "missing-image-asset",
+            DiagnosticKind::UnsupportedImageFormat => "unsupported-image-format",
+            DiagnosticKind::ImageDecodeFailed => "image-decode-failed",
+            DiagnosticKind::InvalidImageCrop => "invalid-image-crop",
             DiagnosticKind::UnsupportedStackAnchor => "unsupported-stack-anchor",
             DiagnosticKind::UnsupportedOverlayAnchor => "unsupported-overlay-anchor",
             DiagnosticKind::MisplacedPosition => "misplaced-position",
@@ -371,6 +394,11 @@ mod tests {
             DiagnosticKind::UnsupportedBorderStyle,
             DiagnosticKind::UnsupportedGradientPaint,
             DiagnosticKind::PrototypeUnsupported,
+            DiagnosticKind::InvalidImageSrc,
+            DiagnosticKind::MissingImageAsset,
+            DiagnosticKind::UnsupportedImageFormat,
+            DiagnosticKind::ImageDecodeFailed,
+            DiagnosticKind::InvalidImageCrop,
         ];
         let mut names: Vec<&str> = kinds.iter().map(|k| k.as_str()).collect();
         let mut sorted = names.clone();

@@ -44,6 +44,7 @@ validate:
     cargo run --bin proto -- validate examples/hello_tabs_proto
     cargo run --bin proto -- validate examples/component_catalog_proto
     cargo run --bin proto -- validate examples/layout_gallery_proto
+    cargo run --bin proto -- validate examples/image_gallery_proto
 
 # Describe one IR document: just describe path/to/document.json
 describe path:

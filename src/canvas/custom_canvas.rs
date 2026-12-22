@@ -80,8 +80,16 @@
 //! opacity, per-box border-inset overflow clipping and — since item 5 —
 //! INNER SCROLLING with native gpui-base scrollbars routed through the
 //! Wave A2 scroll router; text leaves support multiline
-//! content and font weight/family. No images or SVG; `image`
-//! (Wave 13) renders as an identified placeholder, while `overlay`
+//! content and font weight/family. Since issue #36, `image` leaves paint
+//! too: the planner (`frame_plan::plan_image`) resolves `src` against the
+//! project's assets root and decodes PNG/JPEG (cached per file state in
+//! `image_asset`), and this engine lays the leaf out like gpui's `img()`
+//! element (auto axes resolve to the intrinsic source size) and paints it
+//! through `Window::paint_image` with the object-fit/crop/position
+//! geometry resolved against the laid-out bounds (pure math in
+//! `image_asset`). Unresolvable/missing/unsupported-format/undecodable
+//! sources keep the identified placeholder + diagnostic; SVG and the
+//! asset-registry lookup remain future work. `overlay`
 //! paints as a placement-level layer — hoisted out of the plan tree by
 //! `frame_plan::hoist_overlays` and appended here as the placement
 //! box's last children inside absolute full-placement wrapper groups
@@ -400,12 +408,14 @@ pub fn map_rect_with_offset(
 // Prototype content model (pure data, scale-free)
 // ------------------------------------------------------------------
 
-/// One prototype node: a box (container), a text leaf, a pure
-/// layout-scaffolding group, or a paint-only screen-space chrome node.
+/// One prototype node: a box (container), a text leaf, an image leaf
+/// (issue #36), a pure layout-scaffolding group, or a paint-only
+/// screen-space chrome node.
 #[derive(Debug, Clone)]
 pub enum ProtoNode {
     Box(ProtoBox),
     Text(ProtoText),
+    Image(ProtoImage),
     Group(ProtoGroup),
     /// Paint-only editor chrome (the rect-only placement label chip):
     /// NO logical layout metrics — prepaint/paint derive everything
@@ -503,6 +513,8 @@ pub enum PaintPhase {
     BoxBorder,
     /// Text glyph emission.
     Text,
+    /// Image emission through `Window::paint_image` (issue #36).
+    Image,
     /// Screen-space chrome outline overlay, painted after the subtree.
     ChromeOverlay,
     /// Screen-space chrome chip background quad (label chip).
@@ -676,6 +688,41 @@ pub struct ProtoText {
     /// enclosing horizontal scroller gets a positive scroll range) and
     /// paints one line per explicit newline.
     pub wrap: TextWrap,
+}
+
+/// An image leaf (issue #36): the decoded image plus the fit geometry
+/// inputs. Layout mirrors gpui's own `img()` element: sizing props apply
+/// through `style`, and auto (hug) axes resolve to the intrinsic size of
+/// the applied source region at conversion ([`image_to_proto`]). Paint
+/// resolves the object-fit destination rect against the laid-out bounds
+/// and emits one `Window::paint_image` call clipped to the box
+/// intersected with the destination rect (the crop clip).
+///
+/// KNOWN RESIDUAL (documented, like the emoji one): `paint_image` bakes
+/// the crate-private `element_opacity()` scalar, which is always 1.0 on
+/// the custom path (`with_element_opacity` is pub(crate) in gpui), so IR
+/// `opacity` does not attenuate the image pixels themselves. Box paint on
+/// a wrapped image node (background/border/shadow) DOES carry the
+/// accumulated opacity, like every other box.
+#[derive(Debug, Clone)]
+pub struct ProtoImage {
+    /// Stable node path (used for test observation and diagnostics).
+    pub path: String,
+    /// Logical layout style (scale-free).
+    pub style: Style,
+    /// The decoded image (shared through the decode cache).
+    pub image: std::sync::Arc<gpui_kit::RenderImage>,
+    /// Intrinsic `(width, height)` of the full image, in image px.
+    pub image_size: (f32, f32),
+    /// The applied source region `(x, y, width, height)` in image px
+    /// (the declared crop clamped to the image bounds).
+    pub source: (f32, f32, f32, f32),
+    /// Object-fit (`image.fit`).
+    pub fit: crate::primitives::ObjectFit,
+    /// The declared focal point in image px (`image.position`).
+    pub position: Option<(f32, f32)>,
+    /// Corner radius in logical px, applied to the image paint.
+    pub radius: f32,
 }
 
 /// Pure layout scaffolding: a wrapper with a scale-free logical style and
@@ -1095,6 +1142,9 @@ fn node_to_proto(
             style: column_style,
             children: column_children,
         }));
+    }
+    if let Some(image) = &render.image {
+        return image_to_proto(render, image, parent, inherited_opacity, colors);
     }
     // A container without a `layout` prop renders its children in plain
     // flow in production; the prototype keeps them in a plain block box.
@@ -2141,6 +2191,173 @@ fn text_to_proto(
     }))
 }
 
+/// Resolve the auto (hug) axes of an image leaf to definite logical px
+/// from the intrinsic size of the applied source region, mirroring gpui's
+/// own `img()` element (img.rs request_layout): an auto axis against a
+/// definite FIXED other axis preserves the aspect ratio; against any
+/// other other-axis spec (fill/hug) it takes the intrinsic size. Returns
+/// `(width, height)` overrides — `None` for axes the sizing spec already
+/// made definite.
+fn image_auto_size(
+    source: (f32, f32, f32, f32),
+    width: &SizeSpec,
+    height: &SizeSpec,
+) -> (Option<f32>, Option<f32>) {
+    let (sw, sh) = (source.2, source.3);
+    let intrinsic_w = if sw.is_finite() && sw > 0.0 { sw } else { 0.0 };
+    let intrinsic_h = if sh.is_finite() && sh > 0.0 { sh } else { 0.0 };
+    let w = match width {
+        SizeSpec::Hug => Some(match height {
+            SizeSpec::Fixed(h) if intrinsic_h > 0.0 && h.is_finite() => {
+                intrinsic_w * h / intrinsic_h
+            }
+            _ => intrinsic_w,
+        }),
+        _ => None,
+    };
+    let h = match height {
+        SizeSpec::Hug => Some(match width {
+            SizeSpec::Fixed(w) if intrinsic_w > 0.0 && w.is_finite() => {
+                intrinsic_h * w / intrinsic_w
+            }
+            _ => intrinsic_h,
+        }),
+        _ => None,
+    };
+    (w, h)
+}
+
+/// Convert one image render plan into prototype content (issue #36).
+///
+/// A plain image leaf converts to a single [`ProtoNode::Image`] whose
+/// style carries the sizing props; auto (hug) axes resolve to the
+/// intrinsic source-region size via [`image_auto_size`], and the style
+/// `radius` clips the image paint itself (CSS `border-radius` on a
+/// replaced element). An image node that also carries box paint
+/// (background/border/shadow) converts like production's painted text
+/// ([`painted_text_to_proto`]): an outer box owns the sizing and the box
+/// paint, and the inner image fills the outer box's content area on every
+/// axis the outer made definite (hug axes stay intrinsic). The fit
+/// geometry then resolves against the INNER image's laid-out bounds —
+/// the sized content box, exactly what CSS object-fit fits into.
+///
+/// Invalid IR can attach children to an image leaf; they convert below
+/// the image under a leaf parent context, like the text arms do, so
+/// conversion stays total.
+fn image_to_proto(
+    render: &NodeRender,
+    image: &super::frame_plan::ImageRender,
+    parent: &ParentCtx,
+    inherited_opacity: f32,
+    colors: ConvertColors,
+) -> Option<ProtoNode> {
+    let opacity = inherited_opacity * render.paint.opacity.unwrap_or(1.0);
+    let has_box_paint = render.paint.background.is_some()
+        || render.paint.border.is_some()
+        || render.paint.shadow.is_some();
+
+    // The children of an invalid image leaf convert under a leaf parent,
+    // appended after the image content (totality, like the text arms).
+    let extra_children: Vec<ProtoNode> = render
+        .children
+        .iter()
+        .filter_map(|child| plan_to_proto_with_colors(child, &ParentCtx::Leaf, opacity, colors))
+        .collect();
+
+    let build_image = |style: Style, path: String| {
+        ProtoNode::Image(ProtoImage {
+            path,
+            style,
+            image: image.image.clone(),
+            image_size: image.image_size,
+            source: image.source,
+            fit: image.fit,
+            position: image.position.map(|p| {
+                (
+                    super::frame_plan::number_f32(p.x),
+                    super::frame_plan::number_f32(p.y),
+                )
+            }),
+            radius: render.paint.radius.unwrap_or(0.0),
+        })
+    };
+
+    if !has_box_paint {
+        let mut style = base_style();
+        apply_size(&mut style, &render.width, true, parent);
+        apply_size(&mut style, &render.height, false, parent);
+        let (auto_w, auto_h) = image_auto_size(image.source, &render.width, &render.height);
+        if let Some(w) = auto_w {
+            style.size.width = Length::from(px(w));
+        }
+        if let Some(h) = auto_h {
+            style.size.height = Length::from(px(h));
+        }
+        if let Some(v) = render.min_width {
+            style.min_size.width = Length::from(px(v));
+        }
+        if let Some(v) = render.max_width {
+            style.max_size.width = Length::from(px(v));
+        }
+        if let Some(v) = render.min_height {
+            style.min_size.height = Length::from(px(v));
+        }
+        if let Some(v) = render.max_height {
+            style.max_size.height = Length::from(px(v));
+        }
+        let image_node = build_image(style, render.node_path.clone());
+        if extra_children.is_empty() {
+            return Some(image_node);
+        }
+        let mut column_style = base_style();
+        column_style.display = Display::Flex;
+        column_style.flex_direction = FlexDirection::Column;
+        column_style.flex_shrink = 0.0;
+        let mut children = vec![image_node];
+        children.extend(extra_children);
+        return Some(ProtoNode::Group(ProtoGroup {
+            path: format!("{}/image-column", render.node_path),
+            style: column_style,
+            children,
+        }));
+    }
+
+    // Painted image: the outer box owns sizing and box paint (converted
+    // through the existing box arm with the image payload cleared); the
+    // inner image fills every axis the outer made definite and stays
+    // intrinsic on hug axes.
+    let mut outer_render = render.clone();
+    outer_render.image = None;
+    outer_render.text = None;
+    outer_render.children = Vec::new();
+    let Some(ProtoNode::Box(mut outer)) =
+        node_to_proto(&outer_render, parent, inherited_opacity, colors)
+    else {
+        return None;
+    };
+    let mut inner_style = base_style();
+    let (auto_w, auto_h) = image_auto_size(image.source, &render.width, &render.height);
+    // An axis the outer box made definite (fixed/fill resolved) fills;
+    // any other axis takes the intrinsic (aspect-resolved) size.
+    if matches!(outer.style.size.width, Length::Definite(_)) {
+        inner_style.size.width = Length::Definite(DefiniteLength::Fraction(1.0));
+    } else if let Some(w) = auto_w {
+        inner_style.size.width = Length::from(px(w));
+    }
+    if matches!(outer.style.size.height, Length::Definite(_)) {
+        inner_style.size.height = Length::Definite(DefiniteLength::Fraction(1.0));
+    } else if let Some(h) = auto_h {
+        inner_style.size.height = Length::from(px(h));
+    }
+    let mut children = vec![build_image(
+        inner_style,
+        format!("{}/image", render.node_path),
+    )];
+    children.extend(extra_children);
+    outer.children = children;
+    Some(ProtoNode::Box(outer))
+}
+
 // ------------------------------------------------------------------
 // Test observation probe
 // ------------------------------------------------------------------
@@ -2160,6 +2377,21 @@ pub struct PaintedGlyph {
     pub font_size: Pixels,
     pub glyph_id: gpui_kit::GlyphId,
     pub is_emoji: bool,
+}
+
+/// One image emitted through `Window::paint_image` during the last paint
+/// (issue #36), recorded for the window tests: the node path, the element
+/// bounds passed as `bounds`, the full-image destination rect passed as
+/// `image_bounds`, and the effective content-mask bounds (the crop clip).
+// Fields are read only by the driver-gated window tests; allow dead_code
+// everywhere else (non-test builds and plain-`gui` test builds).
+#[cfg_attr(not(all(test, feature = "driver")), allow(dead_code))]
+#[derive(Debug, Clone)]
+pub struct PaintedImage {
+    pub path: String,
+    pub bounds: Bounds<Pixels>,
+    pub image_bounds: Bounds<Pixels>,
+    pub clip: Bounds<Pixels>,
 }
 
 /// Shared observation state for tests: measurement-count instrumentation
@@ -2218,6 +2450,10 @@ pub struct Probe {
     /// recorded during prepaint for text parity assertions. Visual lines
     /// include soft wraps from `wrap_boundaries`.
     pub text_metrics: RefCell<Vec<(String, f32, f32, usize)>>,
+    /// Every image emitted through `Window::paint_image` during the last
+    /// paint, in paint order (cleared at the start of every paint;
+    /// issue #36).
+    pub painted_images: RefCell<Vec<PaintedImage>>,
     /// Visible a11y labels from the last prepaint, including their
     /// mask-clipped logical screen bounds for geometry assertions.
     a11y_labels: RefCell<Vec<A11yLabel>>,
@@ -2336,6 +2572,9 @@ enum NodePaint {
         scroll: Option<ProtoScroll>,
     },
     Text(TextSpec),
+    /// An image leaf (issue #36): paints through `Window::paint_image`
+    /// with the object-fit geometry resolved against the laid-out bounds.
+    Image(ImageSpec),
     /// Pure layout scaffolding (grid row/cell and stack placement
     /// wrappers): participates in layout only — no quad, no hitbox, no
     /// content mask — matching production's plain wrapper Divs.
@@ -2360,6 +2599,18 @@ struct TextSpec {
     font: Font,
     /// Wrapping mode; `nowrap` reshapes at prepaint without a wrap width.
     wrap: TextWrap,
+}
+
+/// The paint-time image data of an image leaf (issue #36), carried from
+/// [`ProtoImage`] through the logical tree into the paint node.
+#[derive(Clone)]
+struct ImageSpec {
+    image: std::sync::Arc<gpui_kit::RenderImage>,
+    image_size: (f32, f32),
+    source: (f32, f32, f32, f32),
+    fit: crate::primitives::ObjectFit,
+    position: Option<(f32, f32)>,
+    radius: f32,
 }
 
 /// State carried from request_layout to prepaint.
@@ -2619,6 +2870,7 @@ impl Element for CustomCanvas {
             probe.glyph_count.set(0);
             probe.emoji_count.set(0);
             probe.painted_glyphs.borrow_mut().clear();
+            probe.painted_images.borrow_mut().clear();
         }
         // Clip all emitted primitives to this element's (scaled) bounds;
         // per-box masks nest inside (with_content_mask intersects).
@@ -2775,6 +3027,31 @@ fn build_logical_tree(
                         color: t.color,
                         font: t.font.clone(),
                         wrap: t.wrap,
+                    }),
+                    scrollbar: None,
+                    children: Vec::new(),
+                },
+            )
+        }
+        ProtoNode::Image(img) => {
+            // Image leaves participate in layout through their style
+            // alone (auto axes were resolved to the intrinsic source size
+            // at conversion, mirroring gpui's img element); no measure
+            // closure is needed. Like text leaves, they insert a hitbox
+            // at prepaint and paint one primitive.
+            let layout_id = window.request_layout(img.style.clone(), [], cx);
+            (
+                layout_id,
+                LogicalNode {
+                    path: img.path.clone(),
+                    layout_id,
+                    paint: NodePaint::Image(ImageSpec {
+                        image: img.image.clone(),
+                        image_size: img.image_size,
+                        source: img.source,
+                        fit: img.fit,
+                        position: img.position,
+                        radius: img.radius,
                     }),
                     scrollbar: None,
                     children: Vec::new(),
@@ -3156,7 +3433,9 @@ fn prepaint_tree(
             );
             Some((lines.into_iter().collect(), screen_origin))
         }
-        NodePaint::Box { .. } | NodePaint::Group | NodePaint::Chrome(_) => None,
+        NodePaint::Box { .. } | NodePaint::Group | NodePaint::Chrome(_) | NodePaint::Image(_) => {
+            None
+        }
     };
     // Item 5: publish the scroller's metrics and re-clamp its handle
     // BEFORE mapping the children; descendants receive the accumulated
@@ -3187,7 +3466,7 @@ fn prepaint_tree(
             clip: *clip_children,
         },
         NodePaint::Group => ChildKind::Group,
-        NodePaint::Text(_) | NodePaint::Chrome(_) => ChildKind::Leaf,
+        NodePaint::Text(_) | NodePaint::Chrome(_) | NodePaint::Image(_) => ChildKind::Leaf,
     };
     let mut scrollbar = node.scrollbar.take();
     let children = match kind {
@@ -3826,6 +4105,63 @@ fn paint_tree(
             }
         }
 
+        // Image leaf (issue #36): resolve the object-fit geometry against
+        // the laid-out SCREEN bounds (the pure math lives in
+        // `super::image_asset` and is unit-tested there) and emit one
+        // `paint_image` call. The full image maps to `image_bounds` so the
+        // applied source region lands on the fit destination rect; the
+        // content mask clips the paint to the box intersected with that
+        // dest rect (the crop clip), on top of the ancestor masks.
+        // `none`/`scale-down` convert image px to screen px through the
+        // zoom scale, like every other IR metric.
+        NodePaint::Image(spec) => {
+            let box_size = (
+                node.screen.size.width.as_f32(),
+                node.screen.size.height.as_f32(),
+            );
+            let dest = super::image_asset::fit_dest_rect(
+                spec.fit,
+                spec.position,
+                spec.source,
+                box_size,
+                scale,
+            );
+            let (image_bounds, clip) = super::image_asset::image_paint_geometry(
+                spec.source,
+                spec.image_size,
+                dest,
+                node.screen,
+            );
+            if let Some(probe) = probe {
+                probe
+                    .paint_order
+                    .borrow_mut()
+                    .push((node.path.clone(), PaintPhase::Image));
+                probe
+                    .paint_clips
+                    .borrow_mut()
+                    .push((node.path.clone(), clip));
+                probe.painted_images.borrow_mut().push(PaintedImage {
+                    path: node.path.clone(),
+                    bounds: node.screen,
+                    image_bounds,
+                    clip,
+                });
+            }
+            let corner_radii = scaled_corner_radii(spec.radius, scale, node.screen);
+            let mask = gpui_kit::ContentMask { bounds: clip };
+            window.with_content_mask(Some(mask), |window| {
+                let _ = window.paint_image(
+                    node.screen,
+                    image_bounds,
+                    corner_radii,
+                    spec.image.clone(),
+                    0,
+                    false,
+                );
+            });
+        }
+
         // Paint-only screen-space chrome: glyphs (and, for the label
         // chip, a background quad) at CONSTANT screen size — no zoom
         // scale multiplication anywhere. The rect and the shaped lines
@@ -3986,7 +4322,10 @@ fn build_placement(
                 &placement.frame,
                 frame,
                 Some(placement),
-            );
+            )
+            // Issue #36: image srcs resolve against the project's
+            // assets_root under its source directory.
+            .with_assets_root(project.assets_root_dir());
             let plan = plan_frame(&ctx, 1.0, id_prefix, &mut diags);
             // Overlay flow-escape (the overlay step): lift every overlay
             // out of the plan tree (`frame_plan::hoist_overlays`) and
@@ -4488,7 +4827,7 @@ fn patch_scroll_handles(node: &mut ProtoNode, scrolls: &mut ScrollRegistry<'_>) 
                 patch_scroll_handles(child, scrolls);
             }
         }
-        ProtoNode::Text(_) | ProtoNode::Chrome(_) => {}
+        ProtoNode::Text(_) | ProtoNode::Chrome(_) | ProtoNode::Image(_) => {}
     }
 }
 
@@ -4724,6 +5063,7 @@ mod tests {
             min_height: None,
             max_height: None,
             text: None,
+            image: None,
             layout: Some(BoxRender {
                 layout: Layout::Column,
                 scroll: Scroll::None,
@@ -4949,6 +5289,7 @@ mod tests {
                 font_family: None,
                 wrap: TextWrap::Wrap,
             }),
+            image: None,
             layout: None,
             stack: None,
             children: vec![],
@@ -4961,6 +5302,143 @@ mod tests {
         assert_eq!(t.font_size.as_f32(), 20.0);
         assert_eq!(t.line_height.as_f32(), 30.0);
         assert_eq!(t.color, Hsla::from(gpui_kit::rgb(0x112233)));
+    }
+
+    /// A decoded 4x2 test image (the shared tiny PNG) for the image
+    /// conversion tests.
+    fn test_loaded_image() -> super::super::image_asset::LoadedImage {
+        static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("proto-cc-img-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("stripe.png");
+        std::fs::write(&path, super::super::image_asset::TEST_PNG_BYTES).unwrap();
+        let loaded = super::super::image_asset::load_image(&path, gpui_kit::ImageFormat::Png)
+            .expect("decode test png");
+        let _ = std::fs::remove_dir_all(&dir);
+        loaded
+    }
+
+    /// An image NodeRender around the decoded test image with the given
+    /// sizing and paint.
+    fn image_render(width: SizeSpec, height: SizeSpec, paint: PaintPlan) -> NodeRender {
+        let loaded = test_loaded_image();
+        NodeRender {
+            node_path: "root/pic".into(),
+            element_id: "pic".into(),
+            kind: super::super::frame_plan::RenderKind::Image,
+            paint,
+            width,
+            height,
+            min_width: None,
+            max_width: None,
+            min_height: None,
+            max_height: None,
+            text: None,
+            image: Some(super::super::frame_plan::ImageRender {
+                image: loaded.render,
+                image_size: loaded.size,
+                source: (0.0, 0.0, loaded.size.0, loaded.size.1),
+                fit: crate::primitives::ObjectFit::Contain,
+                position: None,
+            }),
+            layout: None,
+            stack: None,
+            children: vec![],
+        }
+    }
+
+    #[test]
+    fn plan_to_proto_converts_an_image_leaf() {
+        let render = image_render(
+            SizeSpec::Fixed(100.0),
+            SizeSpec::Fixed(50.0),
+            PaintPlan {
+                radius: Some(8.0),
+                ..Default::default()
+            },
+        );
+        let Some(ProtoNode::Image(img)) =
+            plan_to_proto_in(&NodePlan::Node(render), &col_parent(), 1.0)
+        else {
+            panic!("expected an image node");
+        };
+        assert_eq!(img.path, "root/pic");
+        assert_eq!(img.image_size, (4.0, 2.0));
+        assert_eq!(img.source, (0.0, 0.0, 4.0, 2.0));
+        assert_eq!(img.fit, crate::primitives::ObjectFit::Contain);
+        assert_eq!(img.radius, 8.0);
+        // Fixed sizing lands in the style as definite logical px.
+        assert_eq!(
+            img.style.size.width,
+            Length::from(px(100.0)),
+            "fixed width must be definite"
+        );
+        assert_eq!(img.style.size.height, Length::from(px(50.0)));
+    }
+
+    #[test]
+    fn plan_to_proto_image_hug_axes_resolve_to_the_intrinsic_size() {
+        // Hug on both axes: the intrinsic source size (4x2).
+        let render = image_render(SizeSpec::Hug, SizeSpec::Hug, PaintPlan::default());
+        let Some(ProtoNode::Image(img)) =
+            plan_to_proto_in(&NodePlan::Node(render), &col_parent(), 1.0)
+        else {
+            panic!("expected an image node");
+        };
+        assert_eq!(img.style.size.width, Length::from(px(4.0)));
+        assert_eq!(img.style.size.height, Length::from(px(2.0)));
+
+        // Fixed width 8 + hug height: the aspect ratio resolves the
+        // height (2 * 8/4 = 4), like gpui's img element.
+        let render = image_render(SizeSpec::Fixed(8.0), SizeSpec::Hug, PaintPlan::default());
+        let Some(ProtoNode::Image(img)) =
+            plan_to_proto_in(&NodePlan::Node(render), &col_parent(), 1.0)
+        else {
+            panic!("expected an image node");
+        };
+        assert_eq!(img.style.size.width, Length::from(px(8.0)));
+        assert_eq!(img.style.size.height, Length::from(px(4.0)));
+    }
+
+    #[test]
+    fn plan_to_proto_painted_image_wraps_the_image_in_a_box() {
+        // Box paint (here: a background) moves to an outer box that owns
+        // the sizing; the inner image fills the definite axes.
+        let render = image_render(
+            SizeSpec::Fixed(100.0),
+            SizeSpec::Fixed(50.0),
+            PaintPlan {
+                background: Some(super::super::presentation::Background::Color(
+                    gpui_kit::rgb(0x112233),
+                )),
+                ..Default::default()
+            },
+        );
+        let Some(ProtoNode::Box(outer)) =
+            plan_to_proto_in(&NodePlan::Node(render), &col_parent(), 1.0)
+        else {
+            panic!("expected an outer box");
+        };
+        assert_eq!(outer.path, "root/pic");
+        assert!(
+            outer.background.is_some(),
+            "box paint moves to the outer box"
+        );
+        assert_eq!(outer.children.len(), 1);
+        let ProtoNode::Image(inner) = &outer.children[0] else {
+            panic!("expected an inner image, got {:?}", outer.children[0]);
+        };
+        assert_eq!(inner.path, "root/pic/image");
+        // Both outer axes are definite → the inner image fills both.
+        assert_eq!(
+            inner.style.size.width,
+            Length::Definite(DefiniteLength::Fraction(1.0))
+        );
+        assert_eq!(
+            inner.style.size.height,
+            Length::Definite(DefiniteLength::Fraction(1.0))
+        );
     }
 
     #[test]
@@ -4995,6 +5473,7 @@ mod tests {
                 font_family: None,
                 wrap: TextWrap::Wrap,
             }),
+            image: None,
             layout: None,
             stack: None,
             children: vec![],
@@ -5023,6 +5502,7 @@ mod tests {
             min_height: None,
             max_height: None,
             text: None,
+            image: None,
             layout: Some(BoxRender {
                 layout: Layout::Row,
                 scroll: Scroll::None,
@@ -5095,6 +5575,7 @@ mod tests {
             min_height: None,
             max_height: None,
             text: None,
+            image: None,
             layout: None,
             stack: None,
             children: vec![],
@@ -5375,6 +5856,7 @@ mod tests {
             min_height: None,
             max_height: None,
             text: None,
+            image: None,
             layout: Some(BoxRender {
                 layout,
                 scroll: Scroll::None,
@@ -5422,6 +5904,7 @@ mod tests {
                 font_family: font_family.map(str::to_string),
                 wrap: TextWrap::Wrap,
             }),
+            image: None,
             layout: None,
             stack: None,
             children: vec![],
@@ -6085,6 +6568,7 @@ mod tests {
                 font_family: None,
                 wrap: TextWrap::Wrap,
             }),
+            image: None,
             layout: None,
             stack: None,
             children: vec![],
@@ -6143,6 +6627,7 @@ mod tests {
             min_height: None,
             max_height: None,
             text: None,
+            image: None,
             layout: Some(BoxRender {
                 layout: Layout::Grid,
                 scroll: Scroll::None,
@@ -6176,6 +6661,7 @@ mod tests {
             min_height: None,
             max_height: None,
             text: None,
+            image: None,
             layout: Some(BoxRender {
                 layout: Layout::Column,
                 scroll: Scroll::None,
@@ -7124,7 +7610,11 @@ mod tests {
     fn load_project_dir(dir: &std::path::Path) -> LoadedProject {
         let workspace = crate::load_project(dir).expect("load project");
         let themes = crate::ThemeSet::new(&workspace.themes).expect("build theme set");
-        LoadedProject { workspace, themes }
+        LoadedProject {
+            workspace,
+            themes,
+            source_dir: Some(dir.to_path_buf()),
+        }
     }
 
     fn board_of<'a>(project: &'a LoadedProject, path: &str) -> &'a Board {
@@ -7184,7 +7674,7 @@ mod tests {
                         collect_placeholder_text(child, out);
                     }
                 }
-                ProtoNode::Text(_) | ProtoNode::Chrome(_) => {}
+                ProtoNode::Text(_) | ProtoNode::Chrome(_) | ProtoNode::Image(_) => {}
             }
         }
 
@@ -7382,6 +7872,7 @@ mod tests {
         let project = LoadedProject {
             themes: crate::ThemeSet::new(&workspace.themes).expect("empty theme set"),
             workspace,
+            source_dir: None,
         };
         let board = board_of(&project, "main.board.json");
         let rects = super::super::board_canvas::placement_rects(&project.workspace, board);
@@ -7485,6 +7976,7 @@ mod tests {
         let project = LoadedProject {
             themes: crate::ThemeSet::new(&workspace.themes).expect("empty theme set"),
             workspace,
+            source_dir: None,
         };
         let board = board_of(&project, "main.board.json");
         let rects = super::super::board_canvas::placement_rects(&project.workspace, board);
@@ -7672,6 +8164,7 @@ mod tests {
         let project = LoadedProject {
             themes: crate::ThemeSet::new(&workspace.themes).expect("empty theme set"),
             workspace,
+            source_dir: None,
         };
         let board = board_of(&project, "main.board.json");
         let rects = super::super::board_canvas::placement_rects(&project.workspace, board);
@@ -8178,6 +8671,7 @@ mod tests {
                 }
             }
             ProtoNode::Text(t) => out.push(t.path.clone()),
+            ProtoNode::Image(i) => out.push(i.path.clone()),
             ProtoNode::Chrome(c) => out.push(c.path.clone()),
         }
     }
@@ -8491,7 +8985,7 @@ mod tests {
                 b.children.iter().find_map(|c| find_scroll_by_path(c, path))
             }
             ProtoNode::Group(g) => g.children.iter().find_map(|c| find_scroll_by_path(c, path)),
-            ProtoNode::Text(_) | ProtoNode::Chrome(_) => None,
+            ProtoNode::Text(_) | ProtoNode::Chrome(_) | ProtoNode::Image(_) => None,
         }
     }
 
@@ -14252,6 +14746,286 @@ mod tests {
                 );
             })
             .unwrap();
+        }
+
+        /// Issue #36: an image leaf paints through `Window::paint_image`
+        /// with the object-fit geometry resolved against the laid-out
+        /// bounds. `contain` letterboxes and centers; `cover` overflows
+        /// and the crop clip stays the box; the paint scales with the
+        /// zoom while the logical layout stays put.
+        #[gpui_kit::test]
+        async fn image_paints_with_fit_geometry_at_every_zoom(cx: &mut gpui_kit::TestAppContext) {
+            use gpui_kit::test::TestWindowExt as _;
+            let loaded = test_loaded_image();
+            let probe = Rc::new(Probe::default());
+            let mut box_style = base_style();
+            box_style.display = Display::Flex;
+            box_style.flex_direction = FlexDirection::Column;
+            box_style.size = size(Length::from(px(8.0)), Length::from(px(8.0)));
+            let image_child = |path: &str, fit: crate::primitives::ObjectFit| {
+                let mut style = base_style();
+                style.size = size(Length::from(px(8.0)), Length::from(px(8.0)));
+                ProtoNode::Image(ProtoImage {
+                    path: path.into(),
+                    style,
+                    image: loaded.render.clone(),
+                    image_size: loaded.size,
+                    source: (0.0, 0.0, 4.0, 2.0),
+                    fit,
+                    position: None,
+                    radius: 0.0,
+                })
+            };
+            let tree = ProtoNode::Box(ProtoBox {
+                path: "root".into(),
+                style: box_style,
+                background: None,
+                border: None,
+                radius: 0.0,
+                shadows: Vec::new(),
+                clip_children: true,
+                scroll: None,
+                children: vec![
+                    image_child("root/contain", crate::primitives::ObjectFit::Contain),
+                    image_child("root/cover", crate::primitives::ObjectFit::Cover),
+                ],
+            });
+            let (handle, view) = open_host_tree(cx, 1.0, probe.clone(), tree).await;
+            cx.update_window(handle, |_view, window, cx| {
+                window.render_frame(cx);
+                let painted = probe.painted_images.borrow().clone();
+                assert_eq!(painted.len(), 2, "both images paint");
+                let contain = painted
+                    .iter()
+                    .find(|p| p.path == "root/contain")
+                    .expect("contain image paint");
+                let cover = painted
+                    .iter()
+                    .find(|p| p.path == "root/cover")
+                    .expect("cover image paint");
+                // contain 4x2 into 8x8 at scale 1: dest (0,2,8,4); the
+                // source is the full image, so image_bounds == dest and
+                // the clip excludes the letterbox.
+                assert_eq!(contain.bounds.size, size(px(8.0), px(8.0)));
+                assert_eq!(
+                    contain.image_bounds.origin - contain.bounds.origin,
+                    point(px(0.0), px(2.0))
+                );
+                assert_eq!(contain.image_bounds.size, size(px(8.0), px(4.0)));
+                assert_eq!(contain.clip, contain.image_bounds);
+                // cover 4x2 into 8x8: dest (-4,0,16,8); the full image
+                // overflows horizontally and the clip stays the box.
+                assert_eq!(
+                    cover.image_bounds.origin - cover.bounds.origin,
+                    point(px(-4.0), px(0.0))
+                );
+                assert_eq!(cover.image_bounds.size, size(px(16.0), px(8.0)));
+                assert_eq!(cover.clip, cover.bounds);
+
+                // Zoom-only change: the logical layout is unchanged, the
+                // paint geometry scales by the zoom.
+                view.update(cx, |v, cx| {
+                    v.canvas.set_scale(2.0);
+                    cx.notify();
+                });
+                window.render_frame(cx);
+                let painted = probe.painted_images.borrow().clone();
+                assert_eq!(painted.len(), 2);
+                let contain = painted
+                    .iter()
+                    .find(|p| p.path == "root/contain")
+                    .expect("contain image paint");
+                assert_eq!(contain.bounds.size, size(px(16.0), px(16.0)));
+                assert_eq!(
+                    contain.image_bounds.origin - contain.bounds.origin,
+                    point(px(0.0), px(4.0))
+                );
+                assert_eq!(contain.image_bounds.size, size(px(16.0), px(8.0)));
+                let logical = probe.logical_rects.borrow().clone();
+                let pic_logical = logical
+                    .iter()
+                    .find(|(p, _)| p == "root/contain")
+                    .expect("image logical rect")
+                    .1;
+                assert_eq!(
+                    pic_logical.size,
+                    size(px(8.0), px(8.0)),
+                    "logical layout is zoom-invariant"
+                );
+            })
+            .unwrap();
+        }
+
+        /// The image project of the full-path window test: one resolvable
+        /// image (`stripe.png` in the assets root) and one missing src.
+        fn write_image_project(dir: &std::path::Path) {
+            fn write(dir: &std::path::Path, name: &str, content: &str) {
+                std::fs::write(dir.join(name), content).unwrap();
+            }
+            std::fs::create_dir_all(dir.join("assets")).unwrap();
+            std::fs::write(
+                dir.join("assets/stripe.png"),
+                super::super::super::image_asset::TEST_PNG_BYTES,
+            )
+            .unwrap();
+            write(
+                dir,
+                "project.json",
+                r##"{
+  "Project": {
+    "schema_version": "1.0.0",
+    "meta": {
+      "id": "cc-image",
+      "name": "CC Image",
+      "author": "test",
+      "created": "2026-01-01",
+      "updated": "2026-01-01"
+    },
+    "defaults": { "theme": "brand", "mode": "light" },
+    "boards": ["board.json"],
+    "frames": ["img.frame.json"],
+    "themes": ["brand.theme.json"],
+    "assets_root": "assets"
+  }
+}"##,
+            );
+            write(
+                dir,
+                "brand.theme.json",
+                r##"{
+  "Theme": {
+    "name": "brand",
+    "mode": "light",
+    "groups": {
+      "color": {
+        "$type": "color",
+        "tokens": {
+          "surface": { "$value": "#ffffff" },
+          "on-surface": { "$value": "#1a1a1a" }
+        }
+      }
+    }
+  }
+}"##,
+            );
+            write(
+                dir,
+                "board.json",
+                r##"{
+  "Board": {
+    "meta": { "id": "main", "title": "Main" },
+    "parent": { "project": "cc-image" },
+    "layout": "absolute",
+    "frames": [
+      { "id": "p1", "frame": "img.frame.json", "position": { "x": 0, "y": 0 } }
+    ]
+  }
+}"##,
+            );
+            write(
+                dir,
+                "img.frame.json",
+                r##"{
+  "Frame": {
+    "id": "img",
+    "theme": { "name": "brand", "mode": "light" },
+    "viewport": { "width": 100, "height": 100 },
+    "root": {
+      "id": "root",
+      "type": "page",
+      "props": { "page": { "layout": "column" } },
+      "children": [
+        {
+          "id": "pic",
+          "type": "image",
+          "props": { "image": {
+            "src": "stripe.png",
+            "fit": "contain",
+            "width": { "mode": "fixed", "value": 8 },
+            "height": { "mode": "fixed", "value": 8 }
+          } }
+        },
+        {
+          "id": "missing",
+          "type": "image",
+          "props": { "image": {
+            "src": "nope.png",
+            "width": { "mode": "fixed", "value": 8 },
+            "height": { "mode": "fixed", "value": 8 }
+          } }
+        }
+      ]
+    }
+  }
+}"##,
+            );
+        }
+
+        /// Issue #36, full path: a project loaded from a directory paints
+        /// its resolvable image nodes from the assets root (plan →
+        /// convert → paint through `prototype_content`), and an
+        /// unresolvable src keeps the identified placeholder instead.
+        #[gpui_kit::test]
+        async fn prototype_content_paints_images_from_the_assets_root(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            use gpui_kit::test::TestWindowExt as _;
+            let tmp = std::env::temp_dir().join(format!("proto-cc-image-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&tmp);
+            write_image_project(&tmp);
+            let project = load_project_dir(&tmp);
+            let board = board_of(&project, "board.json");
+            let rects =
+                super::super::super::board_canvas::placement_rects(&project.workspace, board);
+            let colors = gpui_kit::component::ColorTokens::light();
+            let probe = Rc::new(Probe::default());
+            let canvas = with_test_registry("board.json", |scrolls| {
+                prototype_content(
+                    &project,
+                    board,
+                    "board.json",
+                    &rects,
+                    1.0,
+                    1000.0,
+                    1000.0,
+                    3,
+                    &colors,
+                    scrolls,
+                )
+            })
+            .with_probe(probe.clone());
+            let (handle, _view) = open_host_canvas(cx, canvas).await;
+            cx.update_window(handle, |_view, window, cx| {
+                window.render_frame(cx);
+                let painted = probe.painted_images.borrow().clone();
+                assert_eq!(
+                    painted.len(),
+                    1,
+                    "only the resolvable image paints: {painted:?}"
+                );
+                assert_eq!(painted[0].path, "root/pic");
+                // contain 4x2 into the fixed 8x8 box: letterboxed dest.
+                assert_eq!(painted[0].bounds.size, size(px(8.0), px(8.0)));
+                assert_eq!(painted[0].image_bounds.size, size(px(8.0), px(4.0)));
+                // The missing src converted to an identified placeholder
+                // (a box paint), never an image paint. Placeholder paths
+                // are the namespaced element ids, which end with the
+                // length-prefixed node path.
+                let order = probe.paint_order.borrow().clone();
+                assert!(
+                    order
+                        .iter()
+                        .any(|(p, ph)| p.ends_with("root/missing")
+                            && *ph == PaintPhase::BoxBackground),
+                    "the missing src paints its placeholder: {order:?}"
+                );
+                assert!(
+                    !painted.iter().any(|p| p.path == "root/missing"),
+                    "the missing src must not paint an image"
+                );
+            })
+            .unwrap();
+            let _ = std::fs::remove_dir_all(&tmp);
         }
     }
 }

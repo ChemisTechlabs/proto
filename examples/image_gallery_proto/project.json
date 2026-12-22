@@ -1,0 +1,21 @@
+{
+  "$schema": "../../schemas/ir.schema.json",
+  "Project": {
+    "schema_version": "1.0.0",
+    "meta": {
+      "id": "image-gallery",
+      "name": "Image Gallery",
+      "author": "gui",
+      "created": "2026-12-21",
+      "updated": "2026-12-21"
+    },
+    "defaults": {
+      "theme": "gallery",
+      "mode": "light"
+    },
+    "boards": ["gallery.board.json"],
+    "frames": ["gallery.frame.json"],
+    "themes": ["gallery.theme.json"],
+    "assets_root": "assets"
+  }
+}

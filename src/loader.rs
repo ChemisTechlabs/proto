@@ -520,11 +520,38 @@ mod tests {
         assert!(errors.is_empty(), "expected no errors, got {errors:#?}");
     }
 
+    #[test]
+    fn image_gallery_proto_loads_and_validates_with_its_assets_root() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/image_gallery_proto");
+        let ws = load_project(&dir).unwrap_or_else(|e| panic!("load: {e}"));
+        assert!(ws.project.is_some());
+        assert_eq!(ws.boards.len(), 1);
+        assert_eq!(ws.frames.len(), 1);
+        assert_eq!(ws.themes.len(), 1);
+        // The assets root is declared and holds the fixture images; the
+        // asset files themselves are not IR documents and never load.
+        let project = ws.project.as_ref().unwrap();
+        assert_eq!(project.assets_root.as_deref(), Some("assets"));
+        assert!(dir.join("assets/stripe.png").is_file());
+        assert!(dir.join("assets/stripe.jpg").is_file());
+
+        let findings = validate_workspace(&ws);
+        let errors: Vec<_> = findings
+            .iter()
+            .filter(|f| f.severity == Severity::Error)
+            .collect();
+        assert!(errors.is_empty(), "expected no errors, got {errors:#?}");
+    }
+
     /// Every `$...` ref used anywhere in the flatten examples must resolve
     /// through the loaded themes in every loaded mode.
     #[test]
     fn every_fixture_token_ref_resolves_in_every_loaded_mode() {
-        for example_dir in ["hello_tabs_proto", "component_catalog_proto"] {
+        for example_dir in [
+            "hello_tabs_proto",
+            "component_catalog_proto",
+            "image_gallery_proto",
+        ] {
             let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("examples")
                 .join(example_dir);

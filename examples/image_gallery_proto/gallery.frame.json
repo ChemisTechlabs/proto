@@ -1,0 +1,158 @@
+{
+  "$schema": "../../schemas/ir.schema.json",
+  "Frame": {
+    "id": "gallery",
+    "title": "Image Gallery",
+    "theme": {
+      "name": "gallery",
+      "mode": "light"
+    },
+    "viewport": {
+      "width": 480,
+      "height": 720
+    },
+    "root": {
+      "id": "root",
+      "type": "page",
+      "props": {
+        "page": {
+          "layout": "column",
+          "gap": "$space.2",
+          "padding": "$space.3"
+        }
+      },
+      "style": {
+        "background": "$color.surface"
+      },
+      "children": [
+        {
+          "id": "pic-fill",
+          "type": "image",
+          "props": {
+            "image": {
+              "src": "stripe.png",
+              "width": { "mode": "fixed", "value": 120 },
+              "height": { "mode": "fixed", "value": 60 }
+            }
+          }
+        },
+        {
+          "id": "pic-contain",
+          "type": "image",
+          "props": {
+            "image": {
+              "src": "stripe.png",
+              "fit": "contain",
+              "width": { "mode": "fixed", "value": 120 },
+              "height": { "mode": "fixed", "value": 60 }
+            }
+          }
+        },
+        {
+          "id": "pic-cover",
+          "type": "image",
+          "props": {
+            "image": {
+              "src": "stripe.png",
+              "fit": "cover",
+              "width": { "mode": "fixed", "value": 60 },
+              "height": { "mode": "fixed", "value": 60 }
+            }
+          }
+        },
+        {
+          "id": "pic-none",
+          "type": "image",
+          "props": {
+            "image": {
+              "src": "stripe.png",
+              "fit": "none",
+              "width": { "mode": "fixed", "value": 120 },
+              "height": { "mode": "fixed", "value": 60 }
+            }
+          }
+        },
+        {
+          "id": "pic-scale-down",
+          "type": "image",
+          "props": {
+            "image": {
+              "src": "stripe.png",
+              "fit": "scale-down",
+              "width": { "mode": "fixed", "value": 3 },
+              "height": { "mode": "fixed", "value": 3 }
+            }
+          }
+        },
+        {
+          "id": "pic-cropped",
+          "type": "image",
+          "props": {
+            "image": {
+              "src": "stripe.png",
+              "crop": { "x": 2, "y": 0, "width": 2, "height": 2 },
+              "width": { "mode": "fixed", "value": 40 },
+              "height": { "mode": "fixed", "value": 40 }
+            }
+          }
+        },
+        {
+          "id": "pic-focal",
+          "type": "image",
+          "props": {
+            "image": {
+              "src": "stripe.png",
+              "fit": "cover",
+              "position": { "x": 0, "y": 1 },
+              "width": { "mode": "fixed", "value": 60 },
+              "height": { "mode": "fixed", "value": 60 }
+            }
+          }
+        },
+        {
+          "id": "pic-jpg",
+          "type": "image",
+          "props": {
+            "image": {
+              "src": "stripe.jpg",
+              "fit": "contain",
+              "width": { "mode": "fixed", "value": 40 },
+              "height": { "mode": "fixed", "value": 80 }
+            }
+          }
+        },
+        {
+          "id": "pic-hug",
+          "type": "image",
+          "props": {
+            "image": {
+              "src": "stripe.png"
+            }
+          }
+        },
+        {
+          "id": "pic-missing",
+          "type": "image",
+          "props": {
+            "image": {
+              "src": "missing.png",
+              "width": { "mode": "fixed", "value": 60 },
+              "height": { "mode": "fixed", "value": 60 }
+            }
+          }
+        },
+        {
+          "id": "pic-unsupported",
+          "type": "image",
+          "props": {
+            "image": {
+              "src": "tiny.gif",
+              "width": { "mode": "fixed", "value": 60 },
+              "height": { "mode": "fixed", "value": 60 }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

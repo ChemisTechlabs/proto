@@ -1345,7 +1345,7 @@
       ]
     },
     "ImageProps": {
-      "description": "`image` — leaf: an asset id from the project asset registry.",
+      "description": "`image` — leaf: an asset reference from the project asset registry.\nUntil the registry lands (docs/ir-data-events.md §4), the canvas\nresolves `src` as a root-relative file path under the project's\n`assets_root` (issue #36; semantics in docs/ir-primitives.md).",
       "type": "object",
       "properties": {
         "crop": {
@@ -1448,7 +1448,7 @@
           ]
         },
         "src": {
-          "description": "Asset id (bitmap or SVG), not a path.",
+          "description": "Asset reference: the registry's bare id ultimately; for the\ncanvas today, a relative file path under `assets_root`\n(PNG/JPEG paint; anything else diagnoses).",
           "$ref": "#/$defs/Prop_string"
         },
         "width": {

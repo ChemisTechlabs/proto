@@ -407,7 +407,11 @@ mod tests {
             .join(name);
         let workspace = load_project(&dir).expect("load example project");
         let themes = ThemeSet::new(&workspace.themes).expect("build theme set");
-        LoadedProject { workspace, themes }
+        LoadedProject {
+            workspace,
+            themes,
+            source_dir: Some(dir),
+        }
     }
 
     fn board_of<'a>(project: &'a LoadedProject, path: &str) -> &'a Board {

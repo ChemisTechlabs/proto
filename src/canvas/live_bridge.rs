@@ -568,6 +568,10 @@ async fn load_project_state(
     // The runtime borrow ends at the spawn statement; the task moves the
     // clone, so the JoinHandle is awaited without holding the borrow.
     let store2 = store.clone();
+    // The ingested-from directory stays the project's source directory
+    // (image srcs resolve against its assets_root, issue #36); a project
+    // opened by name from the store has no filesystem assets.
+    let source_dir = ingest_dir.clone();
     let task = store.runtime().spawn(async move {
         let store = store2;
         let name = match ingest_dir {
@@ -597,7 +601,7 @@ async fn load_project_state(
     });
     let loaded = task.await;
     match loaded {
-        Ok(Ok((name, workspace, records))) => match validate_loaded(workspace) {
+        Ok(Ok((name, workspace, records))) => match validate_loaded(workspace, source_dir) {
             Ok(loaded) => Ok((name, loaded, records)),
             Err(failure) => Err(failure),
         },
@@ -820,7 +824,14 @@ async fn resync_project(
         let Ok(themes) = ThemeSet::new(&workspace.themes) else {
             return;
         };
-        state.loaded = LoadedProject { workspace, themes };
+        // A live reload rebuilds the workspace from the store; the source
+        // directory (image asset resolution, issue #36) survives it.
+        let source_dir = state.loaded.source_dir.clone();
+        state.loaded = LoadedProject {
+            workspace,
+            themes,
+            source_dir,
+        };
         if let Some(db) = &mut state.db {
             db.index = RecordIndex::from_records(&records);
             db.cache = std::cell::RefCell::new(RenderCache::new());

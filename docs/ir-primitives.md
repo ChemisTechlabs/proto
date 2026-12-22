@@ -261,12 +261,51 @@ default — the unwrapped content then overflows that width.
 
 ### `image` — leaf
 
-| prop       | required            | type                                             | description                                                                                                                                                                         |
-| ---------- | ------------------- | ------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `src`      | yes                 | asset id                                         | project asset registry — storage envelope defined (`database/schema/asset.surql`), registry code not yet implemented (see [ir-data-events.md](ir-data-events.md) §4); bitmap or SVG |
-| `fit`      | no (default `fill`) | `fill \| cover \| contain \| none \| scale-down` | object-fit                                                                                                                                                                          |
-| `crop`     | no                  | `( x, y, width, height )`                        | local import cropping rectangle (px)                                                                                                                                                |
-| `position` | no                  | point                                            | local import focal point                                                                                                                                                            |
+| prop       | required            | type                                             | description                                                                                                                                                                                                            |
+| ---------- | ------------------- | ------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `src`      | yes                 | asset id                                         | project asset registry — storage envelope defined (`database/schema/asset.surql`), registry code not yet implemented (see [ir-data-events.md](ir-data-events.md) §4); bitmap or SVG. Canvas resolution semantics below |
+| `fit`      | no (default `fill`) | `fill \| cover \| contain \| none \| scale-down` | object-fit; canvas semantics below                                                                                                                                                                                     |
+| `crop`     | no                  | `( x, y, width, height )`                        | local import cropping rectangle (px); canvas semantics below                                                                                                                                                           |
+| `position` | no                  | point                                            | local import focal point; canvas semantics below                                                                                                                                                                       |
+
+**Canvas painting (implemented, issue #36).** The canvas resolves `src` against
+the project's `assets_root` directory ONLY: a plain relative path
+(`"src": "stripe.png"` → `<project>/<assets_root>/stripe.png`). Absolute paths,
+URL/scheme spellings, and paths escaping the root (lexically or through a
+symlink) record an `invalid-image-src` render diagnostic and keep the identified
+placeholder — never a fetch. Only PNG and JPEG paint in this implementation; any
+other format records `unsupported-image-format` with the placeholder, as do
+missing files (`missing-image-asset`) and undecodable bytes
+(`image-decode-failed`). A resolvable image always paints. The asset-registry
+lookup by bare id ([ir-data-events.md](ir-data-events.md) §4) remains future
+work; until then `src` is the root-relative file path.
+
+- `fit` maps to CSS object-fit over the (cropped) source region: `fill`
+  stretches it to the box (independent per-axis scales); `contain` scales
+  uniformly to fit inside the box; `cover` scales uniformly to cover the box
+  (the overflow is clipped to the box); `none` paints at intrinsic size (image
+  px scale with the canvas zoom like every other IR metric); `scale-down` is
+  `contain` or `none`, whichever results in the smaller size.
+- `crop` selects the source region painted, in image px. The declared rect is
+  clamped to the image bounds; any alteration — clamping, or a degenerate/empty
+  rect that is ignored so the full image paints — records an
+  `invalid-image-crop` diagnostic: declared values are never altered silently,
+  and the image still paints.
+- `position` is the focal point in image px: the painted region aligns so the
+  focal point sits at the same RELATIVE position inside the box as inside the
+  source region (CSS `object-position` with the fraction
+  `(focal − source origin) / source size`); the default is the source region's
+  center. The fraction is not clamped — a focal point outside the source region
+  extrapolates the alignment, like CSS percentages outside 0–100%.
+- Sizing follows the shared sizing props with a replaced-element default: `hug`
+  (the default on both axes, including at the viewport root) resolves to the
+  intrinsic size of the applied source region, preserving the aspect ratio
+  against a fixed other axis (like gpui's `img()` element). `min/max_*` clamp
+  the box and the fit geometry resolves against the clamped box.
+
+Fixture: [../examples/image_gallery_proto/](../examples/image_gallery_proto/)
+exercises every fit mode, crop, focal position, hug sizing, and the placeholder
+fallbacks.
 
 ### `overlay` — box, escapes the flow
 

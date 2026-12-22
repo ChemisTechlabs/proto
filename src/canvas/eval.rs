@@ -45,7 +45,8 @@
 //! [`super::eval_components`]: it resolves the instance props in the
 //! instance's scope and enters an expansion scope (props + chain) through
 //! [`EvalScope::enter_expansion`]. Frame states and breakpoints remain
-//! Wave 11 work; `image` remains unpainted (Wave 13) and `overlay`
+//! Wave 11 work; `image` paints since issue #36 (planned in
+//! [`super::frame_plan::plan_image`]) and `overlay`
 //! paints since the overlay step (static placement-level layer,
 //! [`super::frame_plan::plan_overlay`]) — `button` paints since the
 //! primitive-defaults step (built-in base
@@ -227,6 +228,12 @@ pub struct EvalContext<'a> {
     pub(crate) theme_ref: ThemeRef,
     pub(crate) viewport: Viewport,
     pub(crate) bindings: BindingContext,
+    /// The resolved assets root directory (project directory +
+    /// `project.assets_root`) for `image.src` resolution (issue #36).
+    /// `None` when the open project has no filesystem assets root (no
+    /// `assets_root` declared, or a store-opened project without a source
+    /// directory) — image srcs then diagnose `InvalidImageSrc`.
+    pub(crate) assets_root: Option<std::path::PathBuf>,
 }
 
 impl<'a> EvalContext<'a> {
@@ -260,6 +267,7 @@ impl<'a> EvalContext<'a> {
             theme_ref,
             viewport,
             bindings: BindingContext::from_frame(frame),
+            assets_root: None,
         }
     }
 
@@ -268,6 +276,18 @@ impl<'a> EvalContext<'a> {
     pub fn with_binding_context(mut self, bindings: BindingContext) -> Self {
         self.bindings = bindings;
         self
+    }
+
+    /// Set the resolved assets root directory for `image.src` resolution
+    /// (builder; issue #36). The context stays read-only afterwards.
+    pub fn with_assets_root(mut self, assets_root: Option<std::path::PathBuf>) -> Self {
+        self.assets_root = assets_root;
+        self
+    }
+
+    /// The resolved assets root directory, when the open project has one.
+    pub fn assets_root(&self) -> Option<&std::path::Path> {
+        self.assets_root.as_deref()
     }
 
     /// The loaded workspace.

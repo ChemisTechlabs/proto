@@ -47,9 +47,12 @@
 //! Unsupported or unresolved input never panics and never silently turns
 //! supported structural content into a rect-only label:
 //!
-//! - unsupported node types (`image`, Wave 13) render an
-//!   identified placeholder and record
-//!   [`DiagnosticKind::UnsupportedNodeType`]; `overlay` plans as a
+//! - `image` leaves (issue #36) resolve `src` against the project's
+//!   assets root and paint the decoded PNG/JPEG with the declared
+//!   fit/crop/position ([`plan_image`]); an unresolvable, missing,
+//!   unsupported-format or undecodable source keeps an identified
+//!   placeholder and records the matching image diagnostic;
+//!   `overlay` plans as a
 //!   placement-level layer that escapes the flow and paints last —
 //!   static only, no events/focus/dismissal (see [`plan_overlay`],
 //!   [`hoist_overlays`]); `button` plans as a real
@@ -84,8 +87,10 @@
 //!   declared positions are never clamped.
 //!
 //! Wave A2 (single-owner scroll routing) landed; Wave 11 frame
-//! states/breakpoints and Wave 13 (images/assets) are out of
-//! scope; the fallbacks above identify exactly that. `button` paints
+//! states/breakpoints remain out of scope; the fallbacks above identify
+//! exactly that. `image` paints since issue #36 (PNG/JPEG from the
+//! project assets root; the asset-registry storage envelope remains
+//! future work). `button` paints
 //! since the primitive-defaults step: its built-in base measures live in
 //! [`super::primitive_defaults`] and wire in as the bottom cascade layer
 //! ([`super::presentation`]) plus the planner layout defaulting
@@ -111,6 +116,7 @@ use super::OwnerHitState;
 use super::diagnostics::{DiagnosticKind, RenderDiagnostic, RenderDiagnostics, join_node_path};
 use super::eval::{EvalContext, EvalScope, child_path, repeat_item_path};
 use super::eval_nodes::{InitialControlState, Visibility};
+use super::image_asset;
 use super::presentation::{
     Background, BorderLineStyle, ResolvedBorder, ResolvedGradient, ResolvedStyle,
     ScrollbarVisibility,
@@ -118,9 +124,9 @@ use super::presentation::{
 use super::primitive_defaults::{self, PrimitiveLayoutDefaults};
 use crate::primitives::{
     Align, ButtonProps, CheckboxProps, ContainerProps, GridCell, GridRejectionReason, GridSpan,
-    GridTrack, InputType, Justify, Layout, Measure, Number, OverlayProps, RadioProps, Scroll,
-    SelectProps, Size, Sizing, SliderProps, Spacing, StackPosition, SwitchProps, TextInputProps,
-    TextWrap, Token, assign_grid_cells,
+    GridTrack, InputType, Justify, Layout, Measure, Number, ObjectFit, OverlayProps, Point,
+    RadioProps, Scroll, SelectProps, Size, Sizing, SliderProps, Spacing, StackPosition,
+    SwitchProps, TextInputProps, TextWrap, Token, assign_grid_cells,
 };
 use crate::primitives::{PrimitiveProps, Props};
 use crate::{IrValue, Node, NodeType, Prop, SelectItem, SelectOptions, TokenError};
@@ -418,6 +424,27 @@ pub struct ScrollbarPaint {
     pub visibility: ScrollbarVisibility,
 }
 
+/// Resolved image content of an `image` node (issue #36). The image is
+/// decoded at plan time (cached per file state in
+/// [`super::image_asset`]); the fit/crop/position geometry resolves at
+/// paint time against the laid-out bounds.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImageRender {
+    /// The decoded image, shared through the decode cache.
+    pub image: std::sync::Arc<gpui_kit::RenderImage>,
+    /// Intrinsic `(width, height)` of the full image, in image px.
+    pub image_size: (f32, f32),
+    /// The applied source region `(x, y, width, height)` in image px —
+    /// the declared `crop` clamped to the image bounds (the full image
+    /// when no crop is declared or the crop was degenerate).
+    pub source: (f32, f32, f32, f32),
+    /// Object-fit (`image.fit`; default `fill`).
+    pub fit: ObjectFit,
+    /// The declared focal point in image px (`image.position`); `None`
+    /// centers the painted region.
+    pub position: Option<Point>,
+}
+
 /// Resolved text content of a `text` node, metrics scaled px.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TextRender {
@@ -481,6 +508,8 @@ pub struct NodeRender {
     pub min_height: Option<f32>,
     pub max_height: Option<f32>,
     pub text: Option<TextRender>,
+    /// Resolved image content of an `image` node (issue #36).
+    pub image: Option<ImageRender>,
     pub layout: Option<BoxRender>,
     /// Stack placement when the parent is a `layout: "stack"` box.
     pub stack: Option<StackPlacement>,
@@ -497,8 +526,10 @@ pub struct NodeRender {
 /// in `custom_canvas` maps all of them through the existing box/text/
 /// stack arms, so no new paint-tree shapes exist. The synthetic shape
 /// children themselves plan as [`RenderKind::Container`] boxes (or
-/// [`RenderKind::Text`] leaves for glyphs/labels). `Overlay` plans as a
-/// full-placement box (the scrim plus its children) and is marked so
+/// [`RenderKind::Text`] leaves for glyphs/labels). `Image` plans as a
+/// decoded image leaf (issue #36) whose fit/crop/position geometry the
+/// paint engine resolves against the laid-out bounds. `Overlay` plans as
+/// a full-placement box (the scrim plus its children) and is marked so
 /// [`hoist_overlays`] can lift it out of the plan tree: the overlay
 /// escapes the flow and paints last (see [`plan_overlay`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -506,6 +537,7 @@ pub enum RenderKind {
     Page,
     Container,
     Text,
+    Image,
     Overlay,
     Button,
     TextInput,
@@ -847,6 +879,19 @@ fn plan_node_once(
             id_prefix,
             diags,
         ),
+        NodeType::Image => plan_image(
+            ctx,
+            node,
+            scope,
+            path,
+            &element_id,
+            parent,
+            scale,
+            &style,
+            paint,
+            id_prefix,
+            diags,
+        ),
         NodeType::Button => plan_button(
             ctx,
             node,
@@ -957,18 +1002,6 @@ fn plan_node_once(
             id_prefix,
             diags,
         ),
-        _ => {
-            diags.push(RenderDiagnostic::new(
-                path,
-                Some(node.kind.clone()),
-                DiagnosticKind::UnsupportedNodeType,
-                format!("`{}` has no renderer yet (image is Wave 13)", node.kind),
-            ));
-            NodePlan::Placeholder {
-                element_id: element_id.clone(),
-                label: format!("unsupported: {}", node.kind),
-            }
-        }
     }
 }
 
@@ -1248,7 +1281,7 @@ fn plan_measure(
 
 /// `Number` to f32 (ints and finite floats; non-finite floats cannot
 /// arrive from JSON and are treated as zero here — validation rejects them).
-fn number_f32(number: Number) -> f32 {
+pub(crate) fn number_f32(number: Number) -> f32 {
     match number {
         Number::Int(i) => i as f32,
         Number::Float(f) if f.is_finite() => f as f32,
@@ -1809,6 +1842,7 @@ fn plan_box_like(
         min_height,
         max_height,
         text: None,
+        image: None,
         layout: Some(BoxRender {
             layout,
             scroll,
@@ -2116,6 +2150,7 @@ fn plan_button_label(
             font_family: typo.font_family,
             wrap: TextWrap::Wrap,
         }),
+        image: None,
         layout: None,
         stack: None,
         children: Vec::new(),
@@ -2239,6 +2274,179 @@ fn plan_text(
             line_height,
             font_family: typo.font_family,
             wrap,
+        }),
+        image: None,
+        layout: None,
+        stack,
+        children,
+    })
+}
+
+// ------------------------------------------------------------------
+// Image leaf (issue #36)
+// ------------------------------------------------------------------
+
+/// Plan one `image` node (issue #36): resolve `src` against the project's
+/// assets root, load and decode PNG/JPEG, and carry the decoded image plus
+/// the fit/crop/position props into the plan. The fit geometry itself
+/// resolves at paint time against the laid-out bounds
+/// ([`super::image_asset::fit_dest_rect`]).
+///
+/// Fallback policy (locked decisions): a src that is not a plain relative
+/// path inside the assets root (absolute, URL/scheme, escaping), a missing
+/// file, an unsupported format (only PNG/JPEG paint) or undecodable bytes
+/// record a diagnostic and keep the identified placeholder — never a
+/// fetch, never a panic. A resolvable image ALWAYS paints; a declared
+/// `crop` the renderer had to clamp or ignore records
+/// [`DiagnosticKind::InvalidImageCrop`] but does not block the paint.
+///
+/// Sizing follows the leaf pattern ([`plan_text`]) with one difference:
+/// an image defaults to HUG on both axes everywhere (a replaced element
+/// defaults to its intrinsic size, CSS-style), including at the viewport
+/// root. `image.position` is the focal point, NOT a stack placement —
+/// inside a stack the image takes the default center anchor like every
+/// leaf (docs/ir-primitives.md).
+#[allow(clippy::too_many_arguments)]
+fn plan_image(
+    ctx: &EvalContext,
+    node: &Node,
+    scope: &EvalScope,
+    path: &str,
+    element_id: &str,
+    parent: &ParentCtx,
+    scale: f32,
+    style: &ResolvedStyle,
+    paint: PaintPlan,
+    id_prefix: &str,
+    diags: &mut RenderDiagnostics,
+) -> NodePlan {
+    let Props::Primitive(PrimitiveProps::Image(props)) = &node.props else {
+        diags.push(RenderDiagnostic::new(
+            path,
+            Some(node.kind.clone()),
+            DiagnosticKind::UnsupportedNodeType,
+            format!("`{}` carries no typed image props", node.kind),
+        ));
+        return NodePlan::Placeholder {
+            element_id: element_id.to_string(),
+            label: format!("unsupported: {}", node.kind),
+        };
+    };
+    let _ = style;
+
+    /// The identified placeholder for a source that did not resolve,
+    /// with its diagnostic already recorded.
+    fn unresolved(element_id: &str, label: String) -> NodePlan {
+        NodePlan::Placeholder {
+            element_id: element_id.to_string(),
+            label,
+        }
+    }
+
+    let Some(src) = ctx.eval_prop(scope, &props.src, path, diags) else {
+        // eval_prop already recorded the resolution diagnostic.
+        return unresolved(element_id, "image: unresolved src".to_string());
+    };
+    let fit = eval_opt_prop(ctx, &props.fit, scope, path, diags).unwrap_or(ObjectFit::Fill);
+    let crop = eval_opt_prop(ctx, &props.crop, scope, path, diags).map(|r| {
+        (
+            number_f32(r.x),
+            number_f32(r.y),
+            number_f32(r.width),
+            number_f32(r.height),
+        )
+    });
+    let position = eval_opt_prop(ctx, &props.position, scope, path, diags);
+
+    let loaded = match image_asset::resolve_asset_path(ctx.assets_root(), &src)
+        .and_then(|(asset_path, format)| image_asset::load_image(&asset_path, format))
+    {
+        Ok(loaded) => loaded,
+        Err(err) => {
+            diags.push(RenderDiagnostic::new(
+                path,
+                Some(src.clone()),
+                err.kind,
+                err.message.clone(),
+            ));
+            let reason = match err.kind {
+                DiagnosticKind::MissingImageAsset => "missing",
+                DiagnosticKind::UnsupportedImageFormat => "unsupported format",
+                DiagnosticKind::ImageDecodeFailed => "cannot decode",
+                _ => "invalid src",
+            };
+            return unresolved(element_id, format!("image: {reason} '{src}'"));
+        }
+    };
+
+    // Crop clamping never blocks the paint; an altered crop is diagnosed.
+    let (source, crop_altered) = image_asset::clamp_crop(crop, loaded.size);
+    if crop_altered {
+        diags.push(RenderDiagnostic::new(
+            path,
+            Some(src.clone()),
+            DiagnosticKind::InvalidImageCrop,
+            format!(
+                "image crop {:?} was clamped to the image bounds or ignored; the applied source region is {:?}",
+                crop, source
+            ),
+        ));
+    }
+
+    // Replaced-element sizing: hug (the default) resolves to the
+    // intrinsic size of the applied source region at conversion.
+    let width = plan_size(ctx, &props.width, scope, path, scale, false, diags);
+    let height = plan_size(ctx, &props.height, scope, path, scale, false, diags);
+    let min_width = plan_measure(ctx, &props.min_width, scope, path, scale, diags);
+    let max_width = plan_measure(ctx, &props.max_width, scope, path, scale, diags);
+    let min_height = plan_measure(ctx, &props.min_height, scope, path, scale, diags);
+    let max_height = plan_measure(ctx, &props.max_height, scope, path, scale, diags);
+
+    // `image.position` is the focal point, not a stack placement: inside
+    // a stack the image takes the default center anchor like every leaf.
+    let stack = match parent {
+        ParentCtx::Stack { stack_id } => Some(resolve_stack_placement(None, stack_id, scale)),
+        _ => None,
+    };
+
+    // Invalid IR can attach children to an image leaf; stay total and
+    // plan them under a leaf parent, like plan_text does.
+    let children = node
+        .children
+        .iter()
+        .flat_map(|child| {
+            let child_path = child_path(path, child);
+            plan_node_multi(
+                ctx,
+                child,
+                scope,
+                &child_path,
+                &ParentCtx::Leaf,
+                scale,
+                id_prefix,
+                diags,
+            )
+        })
+        .collect();
+
+    NodePlan::Node(NodeRender {
+        node_path: path.to_string(),
+        element_id: element_id.to_string(),
+        kind: RenderKind::Image,
+        paint,
+        width,
+        height,
+        min_width,
+        max_width,
+        min_height,
+        max_height,
+        text: None,
+        image: Some(ImageRender {
+            image: loaded.render,
+            image_size: loaded.size,
+            source,
+            fit,
+            position,
         }),
         layout: None,
         stack,
@@ -2395,6 +2603,7 @@ fn plan_control_content(
             font_family: typo.font_family,
             wrap: TextWrap::Wrap,
         }),
+        image: None,
         layout: None,
         stack: None,
         children: Vec::new(),
@@ -2535,6 +2744,7 @@ fn plan_leaf_control(
         min_height,
         max_height,
         text: None,
+        image: None,
         layout: Some(BoxRender {
             layout: defaults.layout,
             scroll: Scroll::None,
@@ -3033,6 +3243,7 @@ fn plan_shape_child(
         min_height: None,
         max_height: None,
         text: None,
+        image: None,
         layout,
         stack,
         children,
@@ -3090,6 +3301,7 @@ fn plan_toggle_label(
             font_family: typo.font_family,
             wrap: TextWrap::Wrap,
         }),
+        image: None,
         layout: None,
         stack: None,
         children: Vec::new(),
@@ -3129,6 +3341,7 @@ fn plan_check_glyph(box_path: &str, id_prefix: &str, scale: f32, color: Rgba) ->
             font_family: None,
             wrap: TextWrap::Wrap,
         }),
+        image: None,
         layout: None,
         stack: None,
         children: Vec::new(),
@@ -4299,17 +4512,17 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_node_types_plan_identified_placeholders() {
+    fn image_without_an_assets_root_plans_an_identified_placeholder() {
+        // Every primitive paints since the image step (issue #36); an
+        // image whose src cannot resolve keeps the identified placeholder
+        // + diagnostic policy. Without an assets root on the context, any
+        // src is unresolvable.
         let (workspace, themes) = example_project("hello_tabs_proto");
         let mut frame = constructed_frame();
         let mut root = frame.root.clone();
-        // `image` is still unsupported (button paints since the
-        // primitive-defaults step; text_input/select since the
-        // leaf-controls step; checkbox/radio/switch/slider since the
-        // composite-controls step).
         root.children = vec![parse_node(
             r#"{ "id": "pic", "type": "image",
-                 "props": { "image": { "src": "logo" } } }"#,
+                 "props": { "image": { "src": "logo.png" } } }"#,
         )];
         frame.root = root;
         let ctx = EvalContext::new(&workspace, &themes, "constructed.frame.json", &frame, None);
@@ -4321,8 +4534,212 @@ mod tests {
         let NodePlan::Placeholder { label, .. } = &root.children[0] else {
             panic!("expected a placeholder, got {:?}", root.children[0]);
         };
-        assert_eq!(label, "unsupported: image");
-        assert_eq!(diags.items()[0].kind(), DiagnosticKind::UnsupportedNodeType);
+        assert_eq!(label, "image: invalid src 'logo.png'");
+        assert_eq!(diags.items()[0].kind(), DiagnosticKind::InvalidImageSrc);
+    }
+
+    // -- issue #36: image nodes -------------------------------------------
+
+    /// A temp assets root holding the shared tiny PNG (4x2) under
+    /// `stripe.png`. Returns the root directory.
+    fn image_assets_dir(tag: &str) -> std::path::PathBuf {
+        static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "proto-frame-plan-img-{}-{tag}-{n}",
+            std::process::id()
+        ));
+        let root = dir.join("assets");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("stripe.png"), image_asset::TEST_PNG_BYTES).unwrap();
+        dir
+    }
+
+    /// Plan a frame whose root has exactly one image child with the given
+    /// props JSON, against the given assets root.
+    fn plan_single_image(
+        props_json: &str,
+        assets_root: Option<std::path::PathBuf>,
+    ) -> (NodePlan, RenderDiagnostics) {
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let mut frame = constructed_frame();
+        let mut root = frame.root.clone();
+        root.children = vec![parse_node(&format!(
+            r#"{{ "id": "pic", "type": "image", "props": {{ "image": {{ {props_json} }} }} }}"#
+        ))];
+        frame.root = root;
+        let ctx = EvalContext::new(&workspace, &themes, "constructed.frame.json", &frame, None)
+            .with_assets_root(assets_root);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "p", &mut diags);
+        (plan, diags)
+    }
+
+    /// Extract the single image child render of a planned frame.
+    fn image_child(plan: &NodePlan) -> &NodeRender {
+        let NodePlan::Node(root) = plan else {
+            panic!("expected a root node");
+        };
+        let NodePlan::Node(child) = &root.children[0] else {
+            panic!("expected an image node, got {:?}", root.children[0]);
+        };
+        child
+    }
+
+    #[test]
+    fn image_with_a_resolvable_src_plans_a_real_image_node() {
+        let dir = image_assets_dir("resolvable");
+        let (plan, diags) = plan_single_image(r#""src": "stripe.png""#, Some(dir.join("assets")));
+        let child = image_child(&plan);
+        assert_eq!(child.kind, RenderKind::Image);
+        let image = child.image.as_ref().expect("image render payload");
+        assert_eq!(image.image_size, (4.0, 2.0));
+        // No crop declared: the whole image is the source region.
+        assert_eq!(image.source, (0.0, 0.0, 4.0, 2.0));
+        // Documented defaults: fit fill, no focal point.
+        assert_eq!(image.fit, ObjectFit::Fill);
+        assert_eq!(image.position, None);
+        // Replaced-element sizing: hug on both axes by default.
+        assert_eq!(child.width, SizeSpec::Hug);
+        assert_eq!(child.height, SizeSpec::Hug);
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn image_honors_fit_crop_position_and_sizing_props() {
+        let dir = image_assets_dir("props");
+        let (plan, diags) = plan_single_image(
+            r#""src": "stripe.png", "fit": "cover",
+               "crop": { "x": 1, "y": 0, "width": 2, "height": 2 },
+               "position": { "x": 1, "y": 1 },
+               "width": { "mode": "fixed", "value": 100 },
+               "height": { "mode": "fixed", "value": 50 }"#,
+            Some(dir.join("assets")),
+        );
+        let child = image_child(&plan);
+        let image = child.image.as_ref().expect("image render payload");
+        assert_eq!(image.fit, ObjectFit::Cover);
+        assert_eq!(image.source, (1.0, 0.0, 2.0, 2.0));
+        assert_eq!(
+            image.position,
+            Some(Point {
+                x: Number::Int(1),
+                y: Number::Int(1)
+            })
+        );
+        assert_eq!(child.width, SizeSpec::Fixed(100.0));
+        assert_eq!(child.height, SizeSpec::Fixed(50.0));
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn image_with_a_missing_file_plans_a_placeholder_with_a_diagnostic() {
+        let dir = image_assets_dir("missing");
+        let (plan, diags) = plan_single_image(r#""src": "nope.png""#, Some(dir.join("assets")));
+        let NodePlan::Node(root) = &plan else {
+            panic!();
+        };
+        let NodePlan::Placeholder { label, .. } = &root.children[0] else {
+            panic!("expected a placeholder, got {:?}", root.children[0]);
+        };
+        assert_eq!(label, "image: missing 'nope.png'");
+        assert_eq!(diags.items()[0].kind(), DiagnosticKind::MissingImageAsset);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn image_with_an_unsupported_format_plans_a_placeholder() {
+        let dir = image_assets_dir("format");
+        std::fs::write(dir.join("assets/tiny.gif"), b"GIF89a").unwrap();
+        let (plan, diags) = plan_single_image(r#""src": "tiny.gif""#, Some(dir.join("assets")));
+        let NodePlan::Node(root) = &plan else {
+            panic!();
+        };
+        assert!(matches!(root.children[0], NodePlan::Placeholder { .. }));
+        assert_eq!(
+            diags.items()[0].kind(),
+            DiagnosticKind::UnsupportedImageFormat
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn image_with_an_escaping_or_absolute_src_plans_a_placeholder() {
+        let dir = image_assets_dir("escape");
+        for src in ["../outside.png", "/abs/logo.png", "https://x.test/logo.png"] {
+            let (plan, diags) =
+                plan_single_image(&format!(r#""src": "{src}""#), Some(dir.join("assets")));
+            let NodePlan::Node(root) = &plan else {
+                panic!();
+            };
+            assert!(
+                matches!(root.children[0], NodePlan::Placeholder { .. }),
+                "src: {src}"
+            );
+            assert_eq!(
+                diags.items()[0].kind(),
+                DiagnosticKind::InvalidImageSrc,
+                "src: {src}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn image_with_undecodable_bytes_plans_a_placeholder() {
+        let dir = image_assets_dir("decode");
+        std::fs::write(dir.join("assets/broken.png"), b"not a png").unwrap();
+        let (plan, diags) = plan_single_image(r#""src": "broken.png""#, Some(dir.join("assets")));
+        let NodePlan::Node(root) = &plan else {
+            panic!();
+        };
+        assert!(matches!(root.children[0], NodePlan::Placeholder { .. }));
+        assert_eq!(diags.items()[0].kind(), DiagnosticKind::ImageDecodeFailed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn image_with_an_altered_crop_still_paints_and_diagnoses() {
+        let dir = image_assets_dir("crop");
+        // The crop sticks out of the 4x2 image on the right: clamped.
+        let (plan, diags) = plan_single_image(
+            r#""src": "stripe.png", "crop": { "x": 2, "y": 0, "width": 8, "height": 2 }"#,
+            Some(dir.join("assets")),
+        );
+        let child = image_child(&plan);
+        let image = child.image.as_ref().expect("image render payload");
+        assert_eq!(image.source, (2.0, 0.0, 2.0, 2.0));
+        assert_eq!(diags.items()[0].kind(), DiagnosticKind::InvalidImageCrop);
+
+        // A degenerate crop is ignored: the full image paints.
+        let (plan, diags) = plan_single_image(
+            r#""src": "stripe.png", "crop": { "x": 0, "y": 0, "width": 0, "height": 2 }"#,
+            Some(dir.join("assets")),
+        );
+        let child = image_child(&plan);
+        let image = child.image.as_ref().expect("image render payload");
+        assert_eq!(image.source, (0.0, 0.0, 4.0, 2.0));
+        assert_eq!(diags.items()[0].kind(), DiagnosticKind::InvalidImageCrop);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn image_with_an_unresolved_src_ref_plans_a_placeholder() {
+        let dir = image_assets_dir("ref");
+        // `@data.missing` does not resolve in the constructed frame.
+        let (plan, diags) =
+            plan_single_image(r#""src": "@data.missing""#, Some(dir.join("assets")));
+        let NodePlan::Node(root) = &plan else {
+            panic!();
+        };
+        let NodePlan::Placeholder { label, .. } = &root.children[0] else {
+            panic!("expected a placeholder, got {:?}", root.children[0]);
+        };
+        assert_eq!(label, "image: unresolved src");
+        assert!(!diags.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // -- Wave 11: component instance expansion -----------------------------
@@ -6508,13 +6925,11 @@ mod tests {
         let (workspace, themes) = example_project("hello_tabs_proto");
         let frame = constructed_frame();
         let ctx = constructed_ctx(&workspace, &themes, &frame);
-        // A still-unsupported type (image; button paints since the
-        // primitive-defaults step, text_input/select since the
-        // leaf-controls step, checkbox/radio/switch/slider since the
-        // composite-controls step) plans an identified placeholder.
+        // An image whose src cannot resolve (no assets root on this
+        // context) plans an identified placeholder (issue #36).
         let node: Node = parse_node(
             r#"{ "id": "bad", "type": "image",
-                 "props": { "image": { "src": "logo" } } }"#,
+                 "props": { "image": { "src": "logo.png" } } }"#,
         );
         let mut diags = RenderDiagnostics::new();
         let scope = EvalScope::new();

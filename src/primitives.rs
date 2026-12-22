@@ -1075,10 +1075,15 @@ props_struct! {
 }
 
 props_struct! {
-    /// `image` — leaf: an asset id from the project asset registry.
+    /// `image` — leaf: an asset reference from the project asset registry.
+    /// Until the registry lands (docs/ir-data-events.md §4), the canvas
+    /// resolves `src` as a root-relative file path under the project's
+    /// `assets_root` (issue #36; semantics in docs/ir-primitives.md).
     pub struct ImageProps {
         required {
-            /// Asset id (bitmap or SVG), not a path.
+            /// Asset reference: the registry's bare id ultimately; for the
+            /// canvas today, a relative file path under `assets_root`
+            /// (PNG/JPEG paint; anything else diagnoses).
             src: String,
         }
         optional {

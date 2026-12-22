@@ -1,0 +1,32 @@
+{
+  "$schema": "../../schemas/ir.schema.json",
+  "Theme": {
+    "name": "gallery",
+    "mode": "light",
+    "description": "Tokens for the image gallery fixture (issue #36).",
+    "groups": {
+      "color": {
+        "$type": "color",
+        "tokens": {
+          "surface": {
+            "$value": "#ffffff"
+          },
+          "on-surface": {
+            "$value": "#1a1a1a"
+          }
+        }
+      },
+      "space": {
+        "$type": "dimension",
+        "tokens": {
+          "2": {
+            "$value": "8px"
+          },
+          "3": {
+            "$value": "12px"
+          }
+        }
+      }
+    }
+  }
+}

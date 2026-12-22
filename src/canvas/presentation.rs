@@ -74,8 +74,8 @@
 //! Runtime hover/pressed/focus layers and two-way interaction are out of
 //! scope. Component instance expansion (Wave 11) lives in
 //! [`super::eval_components`] and feeds this cascade the merged root node;
-//! frame states/breakpoints remain Wave 11 work; `image` remains
-//! unpainted (Wave 13) and `overlay` paints since the overlay step (no
+//! frame states/breakpoints remain Wave 11 work; `image` paints since
+//! issue #36 and `overlay` paints since the overlay step (no
 //! built-in cascade base — the scrim is the resolved `style.background`)
 //! — `button` paints through the built-in
 //! defaults of [`super::primitive_defaults`], `text_input`/`select` since
