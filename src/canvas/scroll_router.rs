@@ -20,6 +20,12 @@
 //! - `Ctrl`/`Cmd` + wheel keeps the existing board zoom precedence: the
 //!   board owns the gesture when its visible region is under the pointer,
 //!   never an inner frame scroller.
+//! - Play gate (issue #42): an inner scroller whose owning placement's
+//!   play (preview mode) is INACTIVE cannot capture — with play inactive,
+//!   scroll gestures over a frame fall through to the board pan; with
+//!   play active, the rules below apply unchanged. Play is a
+//!   preview-mode toggle ([`super::player::FrameViewStore`]), not an
+//!   animation transport; the same gate is reserved for animations later.
 //! - Otherwise the topmost (latest painted) inner frame scroller whose
 //!   visible region contains the pointer AND whose overflow axis can
 //!   handle the gesture's primary axis wins. A single-axis scroller
@@ -75,13 +81,27 @@ pub enum ScrollOwner {
     Inner(String),
 }
 
-/// One hovered inner scroller candidate: `(registry key, prepaint
-/// sequence, overflow mode, effective max offset)`. The sequence records
-/// paint order (higher = later painted = topmost); the max offset is
-/// `(x, y)` in px (>= 0 per axis), read from the registry entry's
-/// effective max offset ([`super::frame_plan::FrameScrollEntry`]) at
-/// event time.
-pub type InnerCandidate = (String, u64, OverflowMode, (f32, f32));
+/// One hovered inner scroller candidate. The sequence records paint
+/// order (higher = later painted = topmost); the max offset is `(x, y)`
+/// in px (>= 0 per axis), read from the registry entry's effective max
+/// offset ([`super::frame_plan::FrameScrollEntry`]) at event time.
+/// `play_active` is the owning placement's preview-mode state (issue
+/// #42, [`super::player::FrameViewStore`]): with play INACTIVE the
+/// candidate is skipped so the gesture falls through to the board pan;
+/// with play ACTIVE the current routing rules apply unchanged.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InnerCandidate {
+    /// The scroller's registry key.
+    pub key: String,
+    /// Prepaint sequence (higher = later painted = topmost).
+    pub sequence: u64,
+    /// The scroller's overflow axis.
+    pub mode: OverflowMode,
+    /// Effective max offset `(x, y)` in px (>= 0 per axis).
+    pub max_offset: (f32, f32),
+    /// Whether the owning placement's play (preview mode) is active.
+    pub play_active: bool,
+}
 
 /// Select the single owner of a scroll gesture.
 ///
@@ -94,6 +114,13 @@ pub type InnerCandidate = (String, u64, OverflowMode, (f32, f32));
 ///
 /// - with `zoom_modifier` (Ctrl/Cmd + wheel) the board owns the gesture,
 ///   but only while its visible region is under the pointer;
+/// - play gate (issue #42): a candidate whose owning placement's play
+///   (preview mode) is INACTIVE is skipped — with play inactive, scroll
+///   gestures over a frame fall through to the board pan; with play
+///   ACTIVE the rules below apply unchanged. Like every skip rule,
+///   selection falls through to the next candidate (an outer scrollable
+///   ancestor, or a scroller of a different placement whose play is
+///   active) or to the board;
 /// - otherwise the topmost hovered inner scroller that CAN handle the
 ///   gesture's primary axis wins. A single-axis scroller (ScrollY or
 ///   ScrollX) cannot handle a primary-axis delta on the other axis:
@@ -123,16 +150,23 @@ pub fn select_owner(
     // matching `native_axis_delta`/GPUI: a tie zeroes x, so y survives.
     let primary_horizontal = delta_x.abs() > delta_y.abs();
     // Walk hovered inners from topmost (highest sequence) to bottommost,
-    // picking the first one whose overflow axis can handle the primary
-    // axis of the delta AND that has a real scroll range on that axis.
-    // Single-axis scrollers are skipped when the primary axis is
-    // orthogonal to their scroll axis; zero-range scrollers are skipped
-    // because they cannot consume the gesture (the event would be
-    // swallowed with no movement, blocking the board pan).
+    // picking the first one whose placement's play is ACTIVE, whose
+    // overflow axis can handle the primary axis of the delta AND that
+    // has a real scroll range on that axis. Play-inactive candidates are
+    // skipped (issue #42: with play inactive the gesture falls through
+    // to the board pan); single-axis scrollers are skipped when the
+    // primary axis is orthogonal to their scroll axis; zero-range
+    // scrollers are skipped because they cannot consume the gesture (the
+    // event would be swallowed with no movement, blocking the board pan).
     let mut sorted: Vec<&InnerCandidate> = hovered_inners.iter().collect();
-    sorted.sort_by_key(|(_, sequence, _, _)| std::cmp::Reverse(*sequence));
-    for (key, _, mode, max_offset) in sorted {
-        let can_handle = match mode {
+    sorted.sort_by_key(|candidate| std::cmp::Reverse(candidate.sequence));
+    for candidate in sorted {
+        // Issue #42 play gate: preview mode inactive → the frame's inner
+        // scrollers do not capture; the gesture falls through.
+        if !candidate.play_active {
+            continue;
+        }
+        let can_handle = match candidate.mode {
             OverflowMode::ScrollBoth => true,
             OverflowMode::ScrollY => !primary_horizontal,
             OverflowMode::ScrollX => primary_horizontal,
@@ -146,14 +180,14 @@ pub fn select_owner(
         // moves only the primary axis (`native_axis_delta` zeroes the
         // smaller component), so the primary axis is the gesture axis.
         let range = if primary_horizontal {
-            max_offset.0
+            candidate.max_offset.0
         } else {
-            max_offset.1
+            candidate.max_offset.1
         };
         if range <= 0.0 {
             continue;
         }
-        return Some(ScrollOwner::Inner(key.clone()));
+        return Some(ScrollOwner::Inner(candidate.key.clone()));
     }
     board_hovered.then_some(ScrollOwner::Board)
 }
@@ -233,8 +267,10 @@ mod tests {
     use super::*;
 
     fn inner(key: &str, sequence: u64, mode: OverflowMode) -> InnerCandidate {
-        // A scroller with a real range on both axes (100px each).
-        (key.to_string(), sequence, mode, (100.0, 100.0))
+        // A scroller with a real range on both axes (100px each) and
+        // play ACTIVE (the pre-issue-#42 routing semantics: play active
+        // leaves the current routing rules unchanged).
+        inner_play(key, sequence, mode, true)
     }
 
     fn inner_with_max(
@@ -243,7 +279,28 @@ mod tests {
         mode: OverflowMode,
         max_offset: (f32, f32),
     ) -> InnerCandidate {
-        (key.to_string(), sequence, mode, max_offset)
+        InnerCandidate {
+            key: key.to_string(),
+            sequence,
+            mode,
+            max_offset,
+            play_active: true,
+        }
+    }
+
+    fn inner_play(
+        key: &str,
+        sequence: u64,
+        mode: OverflowMode,
+        play_active: bool,
+    ) -> InnerCandidate {
+        InnerCandidate {
+            key: key.to_string(),
+            sequence,
+            mode,
+            max_offset: (100.0, 100.0),
+            play_active,
+        }
     }
 
     // --- owner selection (visible hit-test results are the inputs) ---
@@ -560,6 +617,97 @@ mod tests {
     fn zoom_modifier_ignores_inner_range() {
         // The zoom path never consults inner candidates, ranged or not.
         let inners = [inner_with_max("flat", 1, OverflowMode::ScrollY, (0.0, 0.0))];
+        assert_eq!(
+            select_owner(true, true, &inners, 0.0, -30.0),
+            Some(ScrollOwner::Board),
+            "Ctrl/Cmd + wheel keeps board zoom precedence"
+        );
+    }
+
+    // --- issue #42 play gate: preview mode inactive falls through ---
+
+    #[test]
+    fn play_inactive_inner_falls_through_to_board() {
+        // Issue #42: with play INACTIVE, scroll gestures over a frame
+        // fall through to the board pan — the inner scroller is skipped
+        // even though it could handle the gesture.
+        let inners = [inner_play("a", 1, OverflowMode::ScrollBoth, false)];
+        assert_eq!(
+            select_owner(false, true, &inners, 0.0, -30.0),
+            Some(ScrollOwner::Board),
+            "play inactive: the board owns the gesture over the frame"
+        );
+    }
+
+    #[test]
+    fn play_active_inner_owns_the_gesture() {
+        // Issue #42: with play ACTIVE the current routing applies
+        // unchanged — the topmost compatible ranged inner wins.
+        let inners = [inner_play("a", 1, OverflowMode::ScrollBoth, true)];
+        assert_eq!(
+            select_owner(false, true, &inners, 0.0, -30.0),
+            Some(ScrollOwner::Inner("a".to_string())),
+            "play active: the inner scroller owns the gesture"
+        );
+    }
+
+    #[test]
+    fn play_inactive_inner_without_board_selects_none() {
+        let inners = [inner_play("a", 1, OverflowMode::ScrollBoth, false)];
+        assert_eq!(
+            select_owner(false, false, &inners, 0.0, -30.0),
+            None,
+            "play inactive and no board under the pointer: propagates"
+        );
+    }
+
+    #[test]
+    fn play_inactive_topmost_falls_through_to_play_active_lower() {
+        // The skip rule falls through to the NEXT candidate: the topmost
+        // scroller's placement is inactive, the lower one's is active.
+        let inners = [
+            inner_play("active-lower", 1, OverflowMode::ScrollBoth, true),
+            inner_play("inactive-top", 2, OverflowMode::ScrollBoth, false),
+        ];
+        assert_eq!(
+            select_owner(false, true, &inners, 0.0, -30.0),
+            Some(ScrollOwner::Inner("active-lower".to_string())),
+            "skip the play-inactive topmost, pick the play-active below"
+        );
+    }
+
+    #[test]
+    fn play_gate_composes_with_axis_and_zero_range_rules() {
+        // Play active does not rescue an incompatible or zero-range
+        // scroller; play inactive skips before any other rule matters.
+        let inners = [inner_play("v", 1, OverflowMode::ScrollY, true)];
+        assert_eq!(
+            select_owner(false, true, &inners, 30.0, 0.0),
+            Some(ScrollOwner::Board),
+            "play active ScrollY still ignores horizontal pans"
+        );
+        let inners = [InnerCandidate {
+            key: "flat".to_string(),
+            sequence: 1,
+            mode: OverflowMode::ScrollY,
+            max_offset: (0.0, 0.0),
+            play_active: true,
+        }];
+        assert_eq!(
+            select_owner(false, true, &inners, 0.0, -30.0),
+            Some(ScrollOwner::Board),
+            "play active zero-range scroller still falls through"
+        );
+    }
+
+    #[test]
+    fn zoom_modifier_ignores_the_play_gate() {
+        // The zoom path never consults inner candidates, whatever their
+        // play state.
+        let inners = [
+            inner_play("a", 1, OverflowMode::ScrollBoth, false),
+            inner_play("b", 2, OverflowMode::ScrollBoth, true),
+        ];
         assert_eq!(
             select_owner(true, true, &inners, 0.0, -30.0),
             Some(ScrollOwner::Board),

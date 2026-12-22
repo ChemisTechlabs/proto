@@ -4042,6 +4042,12 @@ pub struct FrameScrollEntry {
     pub mode: OverflowMode,
     /// Stable board path this entry belongs to.
     pub board_path: String,
+    /// Placement id (within `board_path`) this entry belongs to (issue
+    /// #42): the scroll router's play gate and the reset action look up
+    /// the placement's view state through it. Set by the registry's only
+    /// writer (`custom_canvas::patch_scroll_handles`), which knows the
+    /// placement being built.
+    pub placement_id: String,
     /// Shared hitbox state filled at prepaint by the scroller and read
     /// by the router at event time.
     pub(crate) owner: std::rc::Rc<std::cell::RefCell<OwnerHitState>>,
@@ -9693,6 +9699,7 @@ mod tests {
             handle: ScrollHandle::new(),
             mode: OverflowMode::ScrollY,
             board_path: "board.json".to_string(),
+            placement_id: "main".to_string(),
             owner: std::rc::Rc::new(std::cell::RefCell::new(OwnerHitState::default())),
             custom_metrics: None,
         }

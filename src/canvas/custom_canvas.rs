@@ -211,6 +211,23 @@
 //! placements get no title (no frame document exists; their label chip
 //! already identifies them).
 //!
+//! Issue #42 — frame player controls: the HOVERED resolved placement
+//! also gets three paint-only screen-space player-button chrome nodes
+//! ([`ChromeKind::PlayerButton`]) — play/stop, reset, fullscreen —
+//! appended as next siblings after its title overlay
+//! ([`prototype_content`], gated on `PlayerChromeInput::hovered_key`).
+//! Each button derives its rect at prepaint from the placement's logical
+//! anchor mapped through the standard logical→screen mapping plus the
+//! pure strip layout ([`super::player::player_button_rects`]): square
+//! constant-screen-size buttons in a row inside the frame's top-right
+//! corner. Unlike the title, buttons ARE intercepting: prepaint inserts
+//! one hitbox per button (nothing else) and publishes the button's
+//! screen rect into the plan's `hits` sink, which the view's
+//! capture-phase click router ([`super::PlayerChromeCapture`])
+//! hit-tests at event time. The play glyph follows the placement's
+//! current play view state ([`super::player::FrameViewStore`]) at build
+//! time. Unresolved placements get no player chrome.
+//!
 //! Item 5 — inner scrolling, scrollbars and Wave A2 routing:
 //! - A box whose IR `scroll` prop is not `none` converts with the same
 //!   overflow style the deleted native emitter's `emit_box` applied,
@@ -288,6 +305,7 @@ use super::frame_plan::{
     hoist_overlays, is_single_adaptive_track, namespaced_element_id, overflow_mode,
     placement_id_prefix, plan_frame, scroll_registry_key, scrollbar_mode,
 };
+use super::player::{PlayerButton, PlayerButtonHit};
 use super::presentation::FALLBACK_TEXT_COLOR;
 use super::{CustomScrollMetrics, LoadedProject, OwnerHitState};
 use crate::primitives::{Align, GridCell, Justify, Layout, Scroll, TextWrap};
@@ -762,12 +780,14 @@ pub struct ProtoChrome {
     pub kind: ChromeKind,
 }
 
-/// The kind of screen-space chrome: the rect-only placement label chip
-/// and the frame title overlay (issue #41).
+/// The kind of screen-space chrome: the rect-only placement label chip,
+/// the frame title overlay (issue #41) and the frame player buttons
+/// (issue #42).
 #[derive(Debug, Clone)]
 pub enum ChromeKind {
     LabelChip(LabelChipPlan),
     FrameTitle(FrameTitlePlan),
+    PlayerButton(PlayerButtonPlan),
 }
 
 /// The frame title overlay (issue #41): the frame document's display
@@ -799,6 +819,66 @@ pub struct FrameTitlePlan {
     /// box itself uses — so the title tracks the frame at every zoom
     /// and scroll offset.
     pub anchor_logical: (f32, f32),
+}
+
+/// One frame player button (issue #42): a square constant-screen-size
+/// button at the top-right of its frame, hover-revealed (the view builds
+/// these nodes only for the hovered placement). Three sibling chrome
+/// nodes per frame — play/stop toggle, reset, fullscreen — each painting
+/// a rounded quad plus its glyph, centered. Unlike the frame title, this
+/// kind IS intercepting: prepaint inserts one hitbox for the button
+/// itself (nothing else — the strip background is not hit-tested) and
+/// publishes the button's screen rect into [`PlayerButtonPlan::hits`],
+/// which the view's capture-phase click router hit-tests at event time.
+#[derive(Debug, Clone)]
+pub struct PlayerButtonPlan {
+    /// Stable board path of the placement the button belongs to
+    /// (published with the hit rect for click routing).
+    pub board_path: String,
+    /// Placement id within the board (published with the hit rect).
+    pub placement_id: String,
+    /// Which button this node paints.
+    pub button: PlayerButton,
+    /// The glyph to paint (already resolved against the play state at
+    /// build time: play shows ▶ while inactive, ■ while active).
+    pub glyph: SharedString,
+    /// Logical (unscaled, board-content) coordinates of the placement's
+    /// top-left corner — the anchor the button strip derives from.
+    pub anchor_logical: (f32, f32),
+    /// Logical (unscaled) size of the placement.
+    pub frame_logical_size: (f32, f32),
+    /// Opaque button background (semantic chip token, contrast-aware
+    /// like the label chip).
+    pub button_bg: Hsla,
+    /// Glyph color (semantic foreground token).
+    pub glyph_color: Hsla,
+    /// Glyph font size ratio, resolved against `Window::rem_size()` at
+    /// prepaint (constant screen px at every zoom).
+    pub font_size_rem: f32,
+    /// The run font; `Font::default()` like the other chrome.
+    pub font: Font,
+    /// Sink the prepaint publishes this frame's button hit rect into
+    /// (shared with the view's click router; cleared by the view at
+    /// render time, republished every prepaint).
+    pub hits: Rc<RefCell<Vec<PlayerButtonHit>>>,
+}
+
+/// The player-chrome input of one `prototype_content` build (issue #42).
+/// `None` (the [`prototype_content`] parameter) builds no player chrome
+/// at all — every pre-issue-#42 test path. When present, chrome nodes
+/// are built only for the placement whose injective key
+/// ([`super::player::placement_key`]) equals `hovered_key` (hover-revealed
+/// chrome); `view_states` supplies that placement's play flag (the
+/// play/stop glyph) and `hits` is the sink the prepaints publish the
+/// frame's button hit rects into.
+pub struct PlayerChromeInput<'a> {
+    /// Injective key of the hovered placement, or `None` when the
+    /// pointer is over no placement (board background, app chrome).
+    pub hovered_key: Option<&'a str>,
+    /// The project's per-placement play view states.
+    pub view_states: &'a super::player::FrameViewStore,
+    /// The sink for this frame's published button hit rects.
+    pub hits: Rc<RefCell<Vec<PlayerButtonHit>>>,
 }
 
 /// The rect-only placement label chip:
@@ -852,6 +932,11 @@ const TITLE_LINE_HEIGHT_REM: f32 = 1.0;
 /// Frame-title gap (issue #41): constant screen px between the title's
 /// bottom edge and the placement's top edge.
 const TITLE_GAP_SCREEN: f32 = 2.0;
+/// Player-button glyph font size ratio (issue #42): 0.75rem = 12px at
+/// the default rem, matching the frame title's subordinate size.
+const PLAYER_GLYPH_FONT_SIZE_REM: f32 = 0.75;
+/// Player-button corner radius (issue #42): constant screen px.
+const PLAYER_BUTTON_RADIUS_SCREEN: f32 = 4.0;
 
 /// App-chrome colors captured for one conversion pass. Placeholder labels
 /// are the only converted content that uses the live app foreground;
@@ -3603,6 +3688,19 @@ fn prepaint_chrome(
             logical_rects,
             screen_rects,
         ),
+        ChromeKind::PlayerButton(button) => prepaint_player_button(
+            node,
+            chrome,
+            button,
+            window,
+            root_origin,
+            element_origin,
+            scale,
+            scroll_offset,
+            hitboxes,
+            logical_rects,
+            screen_rects,
+        ),
     }
 }
 
@@ -3789,6 +3887,107 @@ fn prepaint_frame_title(
         screen,
         paint: node.paint.clone(),
         shaped: Some((lines.into_iter().collect(), origin)),
+        scrollbar: None,
+        children: Vec::new(),
+    }
+}
+
+/// Prepaint one frame player button (issue #42): map the placement's
+/// logical top-left anchor to screen with the standard logical→screen
+/// mapping (the same mapping the placement box itself uses, so the
+/// button tracks the frame at every zoom and scroll offset), derive the
+/// button's rect from the frame's screen rect via the pure strip layout
+/// ([`super::player::player_button_rects`]), insert a hitbox for the
+/// BUTTON ITSELF (the strip background is not hit-tested), publish the
+/// rect into the plan's `hits` sink for the view's click router, and
+/// shape the glyph once at the SCREEN font size, centered in the button.
+#[allow(clippy::too_many_arguments)]
+fn prepaint_player_button(
+    node: &LogicalNode,
+    _chrome: &ProtoChrome,
+    plan: &PlayerButtonPlan,
+    window: &mut Window,
+    root_origin: Point<Pixels>,
+    element_origin: Point<Pixels>,
+    scale: f32,
+    scroll_offset: Point<Pixels>,
+    hitboxes: &mut Vec<Hitbox>,
+    logical_rects: &mut Vec<(String, Bounds<Pixels>)>,
+    screen_rects: &mut Vec<(String, Bounds<Pixels>)>,
+) -> PaintNode {
+    let rem = window.rem_size().as_f32();
+    let font_size = px(plan.font_size_rem * rem);
+    let line_height = font_size;
+    // The frame's screen rect: logical anchor mapped like the placement
+    // box, size scaled (the strip layout is constant SCREEN px).
+    let anchor = map_point_with_offset(
+        point(px(plan.anchor_logical.0), px(plan.anchor_logical.1)),
+        root_origin,
+        element_origin,
+        scale,
+        scroll_offset,
+    );
+    let frame_screen = (
+        anchor.x.as_f32(),
+        anchor.y.as_f32(),
+        plan.frame_logical_size.0 * scale,
+        plan.frame_logical_size.1 * scale,
+    );
+    // This button's rect from the shared pure strip layout (the single
+    // source of truth for the strip geometry).
+    let (_, rect) = super::player::player_button_rects(frame_screen)
+        .into_iter()
+        .find(|(button, _)| *button == plan.button)
+        .unwrap_or((plan.button, (0.0, 0.0, 0.0, 0.0)));
+    let screen = Bounds {
+        origin: point(px(rect.0), px(rect.1)),
+        size: size(px(rect.2), px(rect.3)),
+    };
+    // Hitbox for the button itself, in the CURRENT ancestor mask, so
+    // hit-testing matches paint; published for the view's capture-phase
+    // click router (which hit-tests the published rects directly).
+    let hitbox = window.insert_hitbox(screen, HitboxBehavior::Normal);
+    hitboxes.push(hitbox);
+    plan.hits.borrow_mut().push(PlayerButtonHit {
+        board_path: plan.board_path.clone(),
+        placement_id: plan.placement_id.clone(),
+        button: plan.button,
+        rect,
+    });
+    // Probe rects: the logical rect is the zero-size absolute placeholder
+    // LayoutId (structure only); the screen rect is the derived button
+    // rect.
+    logical_rects.push((node.path.clone(), window.layout_bounds(node.layout_id)));
+    screen_rects.push((node.path.clone(), screen));
+    // Shape the glyph once at the SCREEN font size with no wrap width
+    // (a single glyph), then center it in the button rect. Same total
+    // fallback as every other text path: unshapeable text yields no
+    // lines and paints nothing, never a panic.
+    let run = TextRun {
+        len: plan.glyph.len(),
+        font: plan.font.clone(),
+        color: plan.glyph_color,
+        ..Default::default()
+    };
+    let lines = window
+        .text_system()
+        .shape_text(plan.glyph.clone(), font_size, &[run], None, None)
+        .unwrap_or_default();
+    let mut text_size: Size<Pixels> = Size::default();
+    for line in &lines {
+        let line_size = line.size(line_height);
+        text_size.height += line_size.height;
+        text_size.width = text_size.width.max(line_size.width).ceil();
+    }
+    let text_origin = point(
+        px(rect.0 + (rect.2 - text_size.width.as_f32()) / 2.0),
+        px(rect.1 + (rect.3 - text_size.height.as_f32()) / 2.0),
+    );
+    PaintNode {
+        path: node.path.clone(),
+        screen,
+        paint: node.paint.clone(),
+        shaped: Some((lines.into_iter().collect(), text_origin)),
         scrollbar: None,
         children: Vec::new(),
     }
@@ -4250,6 +4449,57 @@ fn paint_tree(
                     );
                 }
             }
+            ChromeKind::PlayerButton(plan) => {
+                // Frame player button (issue #42): a rounded background
+                // quad plus the centered glyph, both at CONSTANT screen
+                // size, painted in tree order right after its placement
+                // (the nodes are the placement's next siblings). The
+                // rect and the shaped glyph were derived at prepaint; a
+                // hitbox was inserted for the button itself and its rect
+                // published to the view's click router.
+                let rem = window.rem_size().as_f32();
+                let font_size = px(plan.font_size_rem * rem);
+                let line_height = font_size;
+                if let Some(probe) = probe {
+                    probe
+                        .paint_order
+                        .borrow_mut()
+                        .push((node.path.clone(), PaintPhase::ChromeChip));
+                    probe
+                        .paint_clips
+                        .borrow_mut()
+                        .push((node.path.clone(), window.content_mask().bounds));
+                }
+                window.paint_quad(gpui_kit::quad(
+                    node.screen,
+                    Corners::all(px(PLAYER_BUTTON_RADIUS_SCREEN)),
+                    Background::from(plan.button_bg),
+                    Edges::all(px(0.0)),
+                    transparent_black(),
+                    gpui_kit::BorderStyle::Solid,
+                ));
+                if let Some((lines, text_origin)) = &node.shaped {
+                    if let Some(probe) = probe {
+                        probe
+                            .paint_order
+                            .borrow_mut()
+                            .push((node.path.clone(), PaintPhase::ChromeText));
+                    }
+                    // Chrome metrics are already screen px, so the shared
+                    // wrapped-line painter receives scale 1.0.
+                    paint_text_lines(
+                        window,
+                        probe.as_ref(),
+                        &node.path,
+                        lines,
+                        *text_origin,
+                        font_size,
+                        line_height,
+                        plan.glyph_color,
+                        1.0,
+                    );
+                }
+            }
         },
 
         // Pure layout scaffolding: no quad, no mask, no probe paint
@@ -4670,6 +4920,73 @@ fn frame_title_chrome(
     }))
 }
 
+/// Build the paint-only frame player buttons for one placement (issue
+/// #42): three sibling chrome nodes — play/stop toggle, reset,
+/// fullscreen — anchored at the placement's logical top-left, laid out
+/// at prepaint into a constant-screen-size strip inside the frame's
+/// top-right corner ([`super::player::player_button_rects`]).
+///
+/// HOVER-REVEALED: the caller builds these nodes only for the hovered
+/// placement (`PlayerChromeInput::hovered_key`), so the chrome exists
+/// only while the pointer is over the frame. Returns an empty vector for
+/// unresolved placements (no frame document exists to play; the rect-only
+/// label chip already identifies them) and for non-hovered placements.
+///
+/// The play flag derives from the CURRENT view state at every build, so
+/// toggling play repaints the glyph (▶ inactive / ■ active) on the next
+/// render. Colors are the same contrast-aware semantic pair as the
+/// label chip (opaque `background` chip + `foreground` glyph), so the
+/// buttons stay legible over any IR fill and follow the active app
+/// appearance like every other piece of editor chrome. The nodes are
+/// appended as the placement's NEXT siblings under the content root
+/// (like the title overlay), so the placement's content clip never clips
+/// them and they paint above the frame content.
+fn player_controls_chrome(
+    id_prefix: &str,
+    board_path: &str,
+    placement: &Placement,
+    rect: &PlacementRect,
+    play_active: bool,
+    colors: &ColorTokens,
+    hits: Rc<RefCell<Vec<PlayerButtonHit>>>,
+) -> Vec<ProtoNode> {
+    if !rect.resolved {
+        return Vec::new();
+    }
+    PlayerButton::ALL
+        .iter()
+        .map(|button| {
+            let path = namespaced_element_id(
+                id_prefix,
+                match button {
+                    PlayerButton::Play => "player-play",
+                    PlayerButton::Reset => "player-reset",
+                    PlayerButton::Fullscreen => "player-fullscreen",
+                },
+            );
+            ProtoNode::Chrome(ProtoChrome {
+                path,
+                // Unused by the PlayerButton kind (it derives its rect
+                // from `anchor_logical` + `frame_logical_size`).
+                offset_screen: (0.0, 0.0),
+                kind: ChromeKind::PlayerButton(PlayerButtonPlan {
+                    board_path: board_path.to_string(),
+                    placement_id: placement.id.clone(),
+                    button: *button,
+                    glyph: SharedString::from(button.glyph(play_active)),
+                    anchor_logical: (rect.x, rect.y),
+                    frame_logical_size: (rect.w, rect.h),
+                    button_bg: colors.background,
+                    glyph_color: colors.foreground,
+                    font_size_rem: PLAYER_GLYPH_FONT_SIZE_REM,
+                    font: Font::default(),
+                    hits: hits.clone(),
+                }),
+            })
+        })
+        .collect()
+}
+
 /// Build the [`CustomCanvas`] for ALL placements of the board, in board
 /// order. Every placement becomes one child of the logical content root,
 /// so paint/hit order equals tree order (later siblings on top), in
@@ -4704,6 +5021,10 @@ fn frame_title_chrome(
 /// writer since the native emitter was deleted) with its custom metrics
 /// override, and the canvas shares the registry's owner counter so router
 /// sequences order against the board's `OwnerHitbox`.
+/// Issue #42: `player` carries the hover-revealed player-chrome input —
+/// `None` builds no player chrome (every pre-issue-#42 path); when
+/// present, the placement whose injective key equals `hovered_key` gets
+/// its three player buttons as next siblings after the title overlay.
 pub fn prototype_content(
     project: &LoadedProject,
     board: &Board,
@@ -4715,35 +5036,57 @@ pub fn prototype_content(
     generation: u64,
     colors: &ColorTokens,
     scrolls: &mut ScrollRegistry<'_>,
+    player: Option<PlayerChromeInput<'_>>,
 ) -> CustomCanvas {
     #[cfg(test)]
     PROTOTYPE_CONTENT_CALLS.with(|c| c.set(c.get() + 1));
     // Every placement in board order; paint/hit order = tree order.
     // Each resolved placement's frame title overlay (issue #41) follows
-    // its placement node as the next sibling.
-    let mut children = Vec::with_capacity(board.frames.len() * 2);
+    // its placement node as the next sibling, and (issue #42) the
+    // hovered placement's player buttons follow as the next siblings
+    // after the title.
+    let mut children = Vec::with_capacity(board.frames.len() * 5);
     for (placement, rect) in board.frames.iter().zip(rects.iter()) {
         let id_prefix = placement_id_prefix(generation, board_path, &placement.id);
-        let build = build_placement(project, &id_prefix, placement, rect, colors);
+        let mut build = build_placement(project, &id_prefix, placement, rect, colors);
         // Per-placement plan diagnostics log (preserved): runs after
         // build_placement, so even the defensive-guard
         // PrototypeUnsupported entry would be logged too.
         super::log_render_diagnostics(&build.diags, &id_prefix);
+        // Item 5: register every scroller in the shared registry and wire
+        // the retained runtime state (handle, owner hitbox state, metrics
+        // override) into the scroll plans. patch_scroll_handles is the
+        // registry's only writer since the native emitter was deleted;
+        // with a single total engine no override-clearing semantics are
+        // needed. Patched per placement inside the build loop (issue
+        // #42): the entry records its owning placement id for the
+        // router's play gate and the reset action. Chrome siblings carry
+        // no scrollers, so patching only the placement node is
+        // equivalent to patching the whole child list.
+        patch_scroll_handles(&mut build.node, scrolls, &placement.id);
         children.push(build.node);
         if let Some(title) =
             frame_title_chrome(&project.workspace, &id_prefix, placement, rect, colors)
         {
             children.push(title);
         }
-    }
-
-    // Item 5: register every scroller in the shared registry and wire
-    // the retained runtime state (handle, owner hitbox state, metrics
-    // override) into the scroll plans. patch_scroll_handles is the
-    // registry's only writer since the native emitter was deleted; with
-    // a single total engine no override-clearing semantics are needed.
-    for child in &mut children {
-        patch_scroll_handles(child, scrolls);
+        // Issue #42: hover-revealed player chrome for the hovered
+        // placement only.
+        let key = super::player::placement_key(board_path, &placement.id);
+        if let Some(player) = &player
+            && player.hovered_key == Some(key.as_str())
+        {
+            let play_active = player.view_states.is_play_active(&key);
+            children.extend(player_controls_chrome(
+                &id_prefix,
+                board_path,
+                placement,
+                rect,
+                play_active,
+                colors,
+                player.hits.clone(),
+            ));
+        }
     }
 
     // Logical content root at (0,0) with the unscaled content size;
@@ -4780,6 +5123,80 @@ pub fn prototype_content(
     .with_owner_counter(scrolls.owner_counter.clone())
 }
 
+/// Build the [`CustomCanvas`] for ONE frame placement (issue #42): the
+/// content the native fullscreen window shows ([`super::fullscreen`]).
+/// The placement renders at logical origin (0, 0) with its effective
+/// viewport size, planned and converted through the same pipeline as
+/// [`prototype_content`] (`build_placement`), at the caller's `scale`
+/// (the letterbox fit scale). No title overlay, no label chip, no player
+/// chrome: the fullscreen window shows ONLY the frame content.
+///
+/// Returns `None` when the placement's frame reference does not resolve
+/// (the caller renders an identified fallback label — never a panic).
+/// `scrolls` is the FULLSCREEN WINDOW'S OWN scroll registry (its own
+/// retained entries and owner counter): hitboxes are window-scoped, so
+/// the board window's registry must never be shared into another window
+/// (its router would read the other window's hitboxes). Inner scroll
+/// offsets therefore start at (0, 0) in the fullscreen session; the
+/// fullscreen window has no scroll router yet (documented limitation —
+/// inner scrollers do not capture gestures there).
+pub(crate) fn prototype_frame_content(
+    project: &LoadedProject,
+    board_path: &str,
+    placement: &Placement,
+    scale: f32,
+    colors: &ColorTokens,
+    scrolls: &mut ScrollRegistry<'_>,
+) -> Option<CustomCanvas> {
+    let frame = project
+        .workspace
+        .frames
+        .iter()
+        .find(|(path, _)| path == &placement.frame)
+        .map(|(_, frame)| frame)?;
+    let (w, h) = super::board_canvas::effective_viewport(placement, frame).size();
+    let rect = PlacementRect {
+        id: placement.id.clone(),
+        x: 0.0,
+        y: 0.0,
+        w: w as f32,
+        h: h as f32,
+        label: String::new(),
+        resolved: true,
+    };
+    // The fullscreen window is its own element-id space; a fixed
+    // generation keeps ids stable across the session's frames.
+    let id_prefix = placement_id_prefix(0, board_path, &placement.id);
+    let mut build = build_placement(project, &id_prefix, placement, &rect, colors);
+    super::log_render_diagnostics(&build.diags, &id_prefix);
+    patch_scroll_handles(&mut build.node, scrolls, &placement.id);
+
+    let mut content_style = base_style();
+    content_style.display = Display::Flex;
+    content_style.flex_direction = FlexDirection::Column;
+    content_style.size = size(Length::from(px(w as f32)), Length::from(px(h as f32)));
+    let root = ProtoNode::Box(ProtoBox {
+        path: format!("{id_prefix}/fullscreen-content"),
+        style: content_style,
+        background: None,
+        border: None,
+        radius: 0.0,
+        shadows: Vec::new(),
+        clip_children: true,
+        scroll: None,
+        children: vec![build.node],
+    });
+    Some(
+        CustomCanvas::new(
+            namespaced_element_id(&id_prefix, "fullscreen-canvas"),
+            scale,
+            size(px(w as f32), px(h as f32)),
+            root,
+        )
+        .with_owner_counter(scrolls.owner_counter.clone()),
+    )
+}
+
 /// Item 5: register one built subtree's scrollers in the view-owned
 /// scroll registry and wire the retained runtime state into their
 /// [`ProtoScroll`] plans. Since canvas-engine migration phase 3 this is
@@ -4793,7 +5210,11 @@ pub fn prototype_content(
 /// there is no second writer and no fallback frame that skips registry
 /// writes — [`prototype_content`] is total and re-publishes the override
 /// for every scroller it builds, every frame.
-fn patch_scroll_handles(node: &mut ProtoNode, scrolls: &mut ScrollRegistry<'_>) {
+fn patch_scroll_handles(
+    node: &mut ProtoNode,
+    scrolls: &mut ScrollRegistry<'_>,
+    placement_id: &str,
+) {
     match node {
         ProtoNode::Box(b) => {
             if let Some(scroll) = &mut b.scroll {
@@ -4805,26 +5226,29 @@ fn patch_scroll_handles(node: &mut ProtoNode, scrolls: &mut ScrollRegistry<'_>) 
                         handle: ScrollHandle::new(),
                         mode: scroll.mode,
                         board_path,
+                        placement_id: placement_id.to_string(),
                         owner: Rc::new(RefCell::new(OwnerHitState::default())),
                         custom_metrics: None,
                     });
-                // Refresh the mode on REUSE as well as on insert:
-                // identical to the old semantics and unreachable in
-                // practice with static IR (a node's overflow axis never
-                // changes between frames), but harmless — and it keeps
-                // the entry correct if conversion ever becomes dynamic.
+                // Refresh the mode and placement on REUSE as well as on
+                // insert: identical to the old semantics and unreachable
+                // in practice with static IR (a node's overflow axis and
+                // owning placement never change between frames), but
+                // harmless — and it keeps the entry correct if conversion
+                // ever becomes dynamic.
                 entry.mode = scroll.mode;
+                entry.placement_id = placement_id.to_string();
                 entry.custom_metrics = Some(scroll.metrics.clone());
                 scroll.handle = entry.handle.clone();
                 scroll.owner = entry.owner.clone();
             }
             for child in &mut b.children {
-                patch_scroll_handles(child, scrolls);
+                patch_scroll_handles(child, scrolls, placement_id);
             }
         }
         ProtoNode::Group(g) => {
             for child in &mut g.children {
-                patch_scroll_handles(child, scrolls);
+                patch_scroll_handles(child, scrolls, placement_id);
             }
         }
         ProtoNode::Text(_) | ProtoNode::Chrome(_) | ProtoNode::Image(_) => {}
@@ -7694,6 +8118,7 @@ mod tests {
                     1,
                     &colors,
                     scrolls,
+                    None,
                 )
             });
             let mut texts = Vec::new();
@@ -7730,6 +8155,7 @@ mod tests {
                 7,
                 &colors,
                 scrolls,
+                None,
             )
         });
         let root = canvas_root(&canvas);
@@ -7787,6 +8213,227 @@ mod tests {
         }
     }
 
+    // --- issue #42: hover-revealed player chrome (tree-build level) ---
+
+    /// Collect the player-button chrome nodes of a built canvas, in tree
+    /// order.
+    fn player_buttons_of(canvas: &CustomCanvas) -> Vec<&ProtoChrome> {
+        canvas_root(canvas)
+            .children
+            .iter()
+            .filter_map(|child| match child {
+                ProtoNode::Chrome(c) => match &c.kind {
+                    ChromeKind::PlayerButton(_) => Some(c),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Build the hello board content with the given player input.
+    fn build_with_player(
+        project: &LoadedProject,
+        hovered_key: Option<&str>,
+        view_states: &super::super::player::FrameViewStore,
+        hits: Rc<RefCell<Vec<super::super::player::PlayerButtonHit>>>,
+    ) -> CustomCanvas {
+        let board = board_of(project, "hello.board.json");
+        let rects = super::super::board_canvas::placement_rects(&project.workspace, board);
+        let colors = gpui_kit::component::ColorTokens::light();
+        with_test_registry("hello.board.json", |scrolls| {
+            prototype_content(
+                &project,
+                board,
+                "hello.board.json",
+                &rects,
+                1.0,
+                2000.0,
+                2000.0,
+                7,
+                &colors,
+                scrolls,
+                Some(PlayerChromeInput {
+                    hovered_key,
+                    view_states,
+                    hits,
+                }),
+            )
+        })
+    }
+
+    #[test]
+    fn player_chrome_builds_only_for_the_hovered_placement() {
+        // Issue #42: hover-revealed chrome — only the hovered placement
+        // gets the three player buttons, as next siblings after its
+        // title overlay; the other placement gets none.
+        let project = example_project("hello_tabs_proto");
+        let view_states = super::super::player::FrameViewStore::new();
+        let hits = Rc::new(RefCell::new(Vec::new()));
+        let hovered = super::super::player::placement_key("hello.board.json", "hello-mobile");
+        let canvas = build_with_player(&project, Some(&hovered), &view_states, hits);
+        let buttons = player_buttons_of(&canvas);
+        assert_eq!(buttons.len(), 3, "play, reset, fullscreen");
+        let mobile = placement_id_prefix(7, "hello.board.json", "hello-mobile");
+        for (button, suffix) in
+            buttons
+                .iter()
+                .zip(["player-play", "player-reset", "player-fullscreen"])
+        {
+            assert_eq!(button.path, namespaced_element_id(&mobile, suffix));
+            let ChromeKind::PlayerButton(plan) = &button.kind else {
+                panic!("expected a player button plan")
+            };
+            assert_eq!(plan.board_path, "hello.board.json");
+            assert_eq!(plan.placement_id, "hello-mobile");
+            // The strip anchors at the placement's logical rect.
+            assert_eq!(plan.anchor_logical, (0.0, 0.0));
+            assert_eq!(plan.frame_logical_size, (390.0, 844.0));
+        }
+        // Strip order: play, reset, fullscreen.
+        let kinds: Vec<PlayerButton> = buttons
+            .iter()
+            .map(|b| {
+                let ChromeKind::PlayerButton(plan) = &b.kind else {
+                    panic!()
+                };
+                plan.button
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                PlayerButton::Play,
+                PlayerButton::Reset,
+                PlayerButton::Fullscreen
+            ]
+        );
+
+        // No hover: no player chrome at all.
+        let canvas = build_with_player(
+            &project,
+            None,
+            &view_states,
+            Rc::new(RefCell::new(Vec::new())),
+        );
+        assert!(player_buttons_of(&canvas).is_empty());
+
+        // Hover over the OTHER placement: its buttons, not the first's.
+        let hovered = super::super::player::placement_key("hello.board.json", "hello-watch");
+        let canvas = build_with_player(
+            &project,
+            Some(&hovered),
+            &view_states,
+            Rc::new(RefCell::new(Vec::new())),
+        );
+        let buttons = player_buttons_of(&canvas);
+        assert_eq!(buttons.len(), 3);
+        assert!(
+            buttons.iter().all(|b| {
+                let ChromeKind::PlayerButton(plan) = &b.kind else {
+                    panic!()
+                };
+                plan.placement_id == "hello-watch"
+            }),
+            "the hovered placement owns the chrome"
+        );
+    }
+
+    #[test]
+    fn player_chrome_play_glyph_follows_the_view_state() {
+        // Issue #42: the play button paints ▶ while play is inactive and
+        // ■ while active; reset and fullscreen glyphs are constant.
+        let project = example_project("hello_tabs_proto");
+        let hovered = super::super::player::placement_key("hello.board.json", "hello-mobile");
+        let mut view_states = super::super::player::FrameViewStore::new();
+        let canvas = build_with_player(
+            &project,
+            Some(&hovered),
+            &view_states,
+            Rc::new(RefCell::new(Vec::new())),
+        );
+        let glyph_of = |canvas: &CustomCanvas, button: PlayerButton| {
+            player_buttons_of(canvas)
+                .iter()
+                .find_map(|b| {
+                    let ChromeKind::PlayerButton(plan) = &b.kind else {
+                        panic!()
+                    };
+                    (plan.button == button).then(|| plan.glyph.to_string())
+                })
+                .expect("button present")
+        };
+        assert_eq!(
+            glyph_of(&canvas, PlayerButton::Play),
+            super::super::player::PLAY_GLYPH
+        );
+        assert_eq!(
+            glyph_of(&canvas, PlayerButton::Reset),
+            super::super::player::RESET_GLYPH
+        );
+        assert_eq!(
+            glyph_of(&canvas, PlayerButton::Fullscreen),
+            super::super::player::FULLSCREEN_GLYPH
+        );
+
+        view_states.set_play_active(&hovered, true);
+        let canvas = build_with_player(
+            &project,
+            Some(&hovered),
+            &view_states,
+            Rc::new(RefCell::new(Vec::new())),
+        );
+        assert_eq!(
+            glyph_of(&canvas, PlayerButton::Play),
+            super::super::player::STOP_GLYPH
+        );
+    }
+
+    #[test]
+    fn player_chrome_skips_unresolved_placements() {
+        // Issue #42: a dangling frame reference renders the rect-only
+        // label chip and NO player chrome (no frame document to play),
+        // even when hovered.
+        let project = example_project("hello_tabs_proto");
+        // Point the first placement at a missing frame.
+        let mut board = board_of(&project, "hello.board.json").clone();
+        board.frames[0].frame = "frames/missing.frame.json".to_string();
+        let rects = super::super::board_canvas::placement_rects(&project.workspace, &board);
+        assert!(!rects[0].resolved, "precondition: unresolved");
+        let colors = gpui_kit::component::ColorTokens::light();
+        let view_states = super::super::player::FrameViewStore::new();
+        let hovered = super::super::player::placement_key("hello.board.json", "hello-mobile");
+        let canvas = with_test_registry("hello.board.json", |scrolls| {
+            prototype_content(
+                &project,
+                &board,
+                "hello.board.json",
+                &rects,
+                1.0,
+                2000.0,
+                2000.0,
+                7,
+                &colors,
+                scrolls,
+                Some(PlayerChromeInput {
+                    hovered_key: Some(&hovered),
+                    view_states: &view_states,
+                    hits: Rc::new(RefCell::new(Vec::new())),
+                }),
+            )
+        });
+        let buttons = player_buttons_of(&canvas);
+        assert!(
+            buttons.iter().all(|b| {
+                let ChromeKind::PlayerButton(plan) = &b.kind else {
+                    panic!()
+                };
+                plan.placement_id != "hello-mobile"
+            }),
+            "the unresolved placement gets no player chrome"
+        );
+    }
+
     /// Construct a frame document inline (the live_update tests' shape):
     /// a minimal envelope with a `page` root, used by the issue-#41
     /// title overlay tests.
@@ -7813,7 +8460,7 @@ mod tests {
             .filter_map(|child| match child {
                 ProtoNode::Chrome(c) => match &c.kind {
                     ChromeKind::FrameTitle(plan) => Some(plan.text.to_string()),
-                    ChromeKind::LabelChip(_) => None,
+                    ChromeKind::LabelChip(_) | ChromeKind::PlayerButton(_) => None,
                 },
                 _ => None,
             })
@@ -7890,6 +8537,7 @@ mod tests {
                 3,
                 &colors,
                 scrolls,
+                None,
             )
         });
         assert_eq!(
@@ -7924,6 +8572,7 @@ mod tests {
                     7,
                     &colors,
                     scrolls,
+                    None,
                 )
             });
             title_texts_of(&canvas)
@@ -7994,6 +8643,7 @@ mod tests {
                 3,
                 &colors,
                 scrolls,
+                None,
             )
         });
         let root = canvas_root(&canvas);
@@ -8183,6 +8833,7 @@ mod tests {
                 7,
                 &colors,
                 scrolls,
+                None,
             )
         });
         assert_eq!(
@@ -8222,6 +8873,7 @@ mod tests {
                 1,
                 &colors,
                 scrolls,
+                None,
             )
         });
         let root = canvas_root(&canvas);
@@ -8406,6 +9058,7 @@ mod tests {
                 1,
                 &colors,
                 scrolls,
+                None,
             )
         });
         assert_eq!(PROTOTYPE_CANVAS_BUILT.with(|c| c.get()), built_before + 1);
@@ -8487,6 +9140,7 @@ mod tests {
                 5,
                 &colors,
                 scrolls,
+                None,
             )
         });
         let root = canvas_root(&canvas);
@@ -9339,6 +9993,7 @@ mod tests {
                 1,
                 &colors,
                 &mut registry,
+                None,
             )
         };
         let root = canvas_root(&canvas);
@@ -9393,6 +10048,7 @@ mod tests {
                 1,
                 &colors,
                 &mut registry,
+                None,
             );
         }
         assert!(
@@ -9442,10 +10098,10 @@ mod tests {
                 owner_counter: Rc::new(Cell::new(0)),
             };
             let mut first = scroll_box(OverflowMode::ScrollY);
-            patch_scroll_handles(&mut first, &mut registry);
+            patch_scroll_handles(&mut first, &mut registry, "main");
             // Second pass: same registry key, different mode -> REUSE.
             let mut second = scroll_box(OverflowMode::ScrollX);
-            patch_scroll_handles(&mut second, &mut registry);
+            patch_scroll_handles(&mut second, &mut registry, "main");
             (first, second)
         };
         assert_eq!(entries.len(), 1, "reuse must not create a second entry");
@@ -12961,6 +13617,7 @@ mod tests {
                     7,
                     &colors,
                     scrolls,
+                    None,
                 )
             });
             let (handle, _view) = open_host_canvas(cx, canvas).await;
@@ -13038,6 +13695,7 @@ mod tests {
                     5,
                     &colors,
                     scrolls,
+                    None,
                 )
             })
             .with_probe(probe.clone());
@@ -14991,6 +15649,7 @@ mod tests {
                     3,
                     &colors,
                     scrolls,
+                    None,
                 )
             })
             .with_probe(probe.clone());
