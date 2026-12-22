@@ -211,22 +211,29 @@
 //! placements get no title (no frame document exists; their label chip
 //! already identifies them).
 //!
-//! Issue #42 — frame player controls: the HOVERED resolved placement
-//! also gets three paint-only screen-space player-button chrome nodes
+//! Issue #42/#46 — frame player controls: EVERY resolved placement also
+//! gets three paint-only screen-space player-button chrome nodes
 //! ([`ChromeKind::PlayerButton`]) — play/stop, reset, fullscreen —
 //! appended as next siblings after its title overlay
-//! ([`prototype_content`], gated on `PlayerChromeInput::hovered_key`).
-//! Each button derives its rect at prepaint from the placement's logical
-//! anchor mapped through the standard logical→screen mapping plus the
-//! pure strip layout ([`super::player::player_button_rects`]): square
-//! constant-screen-size buttons in a row inside the frame's top-right
-//! corner. Unlike the title, buttons ARE intercepting: prepaint inserts
-//! one hitbox per button (nothing else) and publishes the button's
-//! screen rect into the plan's `hits` sink, which the view's
-//! capture-phase click router ([`super::PlayerChromeCapture`])
-//! hit-tests at event time. The play glyph follows the placement's
-//! current play view state ([`super::player::FrameViewStore`]) at build
-//! time. Unresolved placements get no player chrome.
+//! ([`prototype_content`], when `PlayerChromeInput` is present). Since
+//! issue #46 the chrome is ALWAYS VISIBLE (issue #42 hover-revealed it
+//! inside the frame's top-right corner): each button derives its rect at
+//! prepaint from the placement's logical anchor mapped through the
+//! standard logical→screen mapping plus the pure strip layout
+//! ([`super::player::player_button_rects`]) — square constant-screen-size
+//! buttons in a row on the frame-title line ABOVE the frame's top edge,
+//! the strip's bottom edge aligned with the title's bottom edge and its
+//! right edge flush with the frame's right edge. On a frame narrower
+//! than the strip, the strip overhangs the frame's left edge and
+//! overlaps the title text; the tree order (placement, title, then the
+//! button siblings) paints the buttons above the title. Unlike the
+//! title, buttons ARE intercepting: prepaint inserts one hitbox per
+//! button (nothing else) and publishes the button's screen rect into
+//! the plan's `hits` sink, which the view's capture-phase click router
+//! ([`super::PlayerChromeCapture`]) hit-tests at event time. The play
+//! glyph follows the placement's current play view state
+//! ([`super::player::FrameViewStore`]) at build time. Unresolved
+//! placements get no player chrome.
 //!
 //! Item 5 — inner scrolling, scrollbars and Wave A2 routing:
 //! - A box whose IR `scroll` prop is not `none` converts with the same
@@ -305,7 +312,7 @@ use super::frame_plan::{
     hoist_overlays, is_single_adaptive_track, namespaced_element_id, overflow_mode,
     placement_id_prefix, plan_frame, scroll_registry_key, scrollbar_mode,
 };
-use super::player::{PlayerButton, PlayerButtonHit};
+use super::player::{PlayerButton, PlayerButtonHit, TITLE_GAP_SCREEN};
 use super::presentation::FALLBACK_TEXT_COLOR;
 use super::{CustomScrollMetrics, LoadedProject, OwnerHitState};
 use crate::primitives::{Align, GridCell, Justify, Layout, Scroll, TextWrap};
@@ -774,8 +781,9 @@ pub struct ProtoChrome {
     pub path: String,
     /// Constant screen-px offset from the parent box's screen origin.
     /// The label chip uses (1, 1): the 1px outline inset of the
-    /// rect-only placement box. Unused by the frame title overlay,
-    /// which anchors at its plan's `anchor_logical` instead.
+    /// rect-only placement box. Unused by the frame title overlay and
+    /// the player buttons, which anchor at their plans'
+    /// `anchor_logical` instead.
     pub offset_screen: (f32, f32),
     pub kind: ChromeKind,
 }
@@ -824,11 +832,14 @@ pub struct FrameTitlePlan {
     pub anchor_logical: (f32, f32),
 }
 
-/// One frame player button (issue #42): a square constant-screen-size
-/// button at the top-right of its frame, hover-revealed (the view builds
-/// these nodes only for the hovered placement). Three sibling chrome
-/// nodes per frame — play/stop toggle, reset, fullscreen — each painting
-/// a rounded quad plus its glyph, centered. Unlike the frame title, this
+/// One frame player button (issue #42, always visible since issue #46):
+/// a square constant-screen-size button on the frame-title line above
+/// its frame's top edge, right-aligned flush with the frame's right
+/// edge (the pure strip layout lives in
+/// [`super::player::player_button_rects`]). Three sibling chrome nodes
+/// per resolved frame — play/stop toggle, reset, fullscreen — each
+/// painting a rounded quad plus its glyph, centered; every resolved
+/// placement builds them (no hover gate). Unlike the frame title, this
 /// kind IS intercepting: prepaint inserts one hitbox for the button
 /// itself (nothing else — the strip background is not hit-tested) and
 /// publishes the button's screen rect into [`PlayerButtonPlan::hits`],
@@ -870,15 +881,12 @@ pub struct PlayerButtonPlan {
 /// The player-chrome input of one `prototype_content` build (issue #42).
 /// `None` (the [`prototype_content`] parameter) builds no player chrome
 /// at all — every pre-issue-#42 test path. When present, chrome nodes
-/// are built only for the placement whose injective key
-/// ([`super::player::placement_key`]) equals `hovered_key` (hover-revealed
-/// chrome); `view_states` supplies that placement's play flag (the
-/// play/stop glyph) and `hits` is the sink the prepaints publish the
-/// frame's button hit rects into.
+/// are built for EVERY resolved placement (issue #46: the chrome is
+/// always visible, no hover gate); `view_states` supplies each
+/// placement's play flag (the play/stop glyph, keyed by
+/// [`super::player::placement_key`]) and `hits` is the sink the
+/// prepaints publish every frame's button hit rects into.
 pub struct PlayerChromeInput<'a> {
-    /// Injective key of the hovered placement, or `None` when the
-    /// pointer is over no placement (board background, app chrome).
-    pub hovered_key: Option<&'a str>,
     /// The project's per-placement play view states.
     pub view_states: &'a super::player::FrameViewStore,
     /// The sink for this frame's published button hit rects.
@@ -933,9 +941,6 @@ const LABEL_LINE_HEIGHT_REM: f32 = 1.25;
 const TITLE_FONT_SIZE_REM: f32 = 0.75;
 /// Frame-title line height ratio (issue #41): 1.0rem.
 const TITLE_LINE_HEIGHT_REM: f32 = 1.0;
-/// Frame-title gap (issue #41): constant screen px between the title's
-/// bottom edge and the placement's top edge.
-const TITLE_GAP_SCREEN: f32 = 2.0;
 /// Player-button glyph font size ratio (issue #42): 0.75rem = 12px at
 /// the default rem, matching the frame title's subordinate size.
 const PLAYER_GLYPH_FONT_SIZE_REM: f32 = 0.75;
@@ -3905,15 +3910,18 @@ fn prepaint_frame_title(
     }
 }
 
-/// Prepaint one frame player button (issue #42): map the placement's
-/// logical top-left anchor to screen with the standard logical→screen
-/// mapping (the same mapping the placement box itself uses, so the
-/// button tracks the frame at every zoom and scroll offset), derive the
-/// button's rect from the frame's screen rect via the pure strip layout
-/// ([`super::player::player_button_rects`]), insert a hitbox for the
-/// BUTTON ITSELF (the strip background is not hit-tested), publish the
-/// rect into the plan's `hits` sink for the view's click router, and
-/// shape the glyph once at the SCREEN font size, centered in the button.
+/// Prepaint one frame player button (issue #42, always visible since
+/// issue #46): map the placement's logical top-left anchor to screen
+/// with the standard logical→screen mapping (the same mapping the
+/// placement box itself uses, so the button tracks the frame at every
+/// zoom and scroll offset), derive the button's rect from the frame's
+/// screen rect via the pure strip layout
+/// ([`super::player::player_button_rects`]) — on the frame-title line
+/// ABOVE the frame's top edge, right-aligned flush with the frame's
+/// right edge —, insert a hitbox for the BUTTON ITSELF (the strip
+/// background is not hit-tested), publish the rect into the plan's
+/// `hits` sink for the view's click router, and shape the glyph once at
+/// the SCREEN font size, centered in the button.
 #[allow(clippy::too_many_arguments)]
 fn prepaint_player_button(
     node: &LogicalNode,
@@ -4943,16 +4951,17 @@ fn frame_title_chrome(
 }
 
 /// Build the paint-only frame player buttons for one placement (issue
-/// #42): three sibling chrome nodes — play/stop toggle, reset,
-/// fullscreen — anchored at the placement's logical top-left, laid out
-/// at prepaint into a constant-screen-size strip inside the frame's
-/// top-right corner ([`super::player::player_button_rects`]).
+/// #42, always visible since issue #46): three sibling chrome nodes —
+/// play/stop toggle, reset, fullscreen — anchored at the placement's
+/// logical top-left, laid out at prepaint into a constant-screen-size
+/// strip on the frame-title line ABOVE the frame's top edge, right edge
+/// flush with the frame's right edge
+/// ([`super::player::player_button_rects`]).
 ///
-/// HOVER-REVEALED: the caller builds these nodes only for the hovered
-/// placement (`PlayerChromeInput::hovered_key`), so the chrome exists
-/// only while the pointer is over the frame. Returns an empty vector for
-/// unresolved placements (no frame document exists to play; the rect-only
-/// label chip already identifies them) and for non-hovered placements.
+/// The caller builds these nodes for EVERY resolved placement (no hover
+/// gate since issue #46). Returns an empty vector for unresolved
+/// placements (no frame document exists to play; the rect-only label
+/// chip already identifies them).
 ///
 /// The play flag derives from the CURRENT view state at every build, so
 /// toggling play repaints the glyph (▶ inactive / ■ active) on the next
@@ -4961,8 +4970,10 @@ fn frame_title_chrome(
 /// buttons stay legible over any IR fill and follow the active app
 /// appearance like every other piece of editor chrome. The nodes are
 /// appended as the placement's NEXT siblings under the content root
-/// (like the title overlay), so the placement's content clip never clips
-/// them and they paint above the frame content.
+/// (right after the title overlay), so the placement's content clip
+/// never clips them and they paint above the frame content — and above
+/// the title text on narrow frames where the strip overhangs left over
+/// the title (tree order: placement, title, then the buttons).
 fn player_controls_chrome(
     id_prefix: &str,
     board_path: &str,
@@ -5043,10 +5054,10 @@ fn player_controls_chrome(
 /// writer since the native emitter was deleted) with its custom metrics
 /// override, and the canvas shares the registry's owner counter so router
 /// sequences order against the board's `OwnerHitbox`.
-/// Issue #42: `player` carries the hover-revealed player-chrome input —
-/// `None` builds no player chrome (every pre-issue-#42 path); when
-/// present, the placement whose injective key equals `hovered_key` gets
-/// its three player buttons as next siblings after the title overlay.
+/// Issue #42/#46: `player` carries the player-chrome input — `None`
+/// builds no player chrome (every pre-issue-#42 path); when present,
+/// EVERY resolved placement gets its three player buttons as next
+/// siblings after the title overlay (always visible since issue #46).
 pub fn prototype_content(
     project: &LoadedProject,
     board: &Board,
@@ -5064,9 +5075,10 @@ pub fn prototype_content(
     PROTOTYPE_CONTENT_CALLS.with(|c| c.set(c.get() + 1));
     // Every placement in board order; paint/hit order = tree order.
     // Each resolved placement's frame title overlay (issue #41) follows
-    // its placement node as the next sibling, and (issue #42) the
-    // hovered placement's player buttons follow as the next siblings
-    // after the title.
+    // its placement node as the next sibling, and (issue #46) its
+    // always-visible player buttons follow as the next siblings after
+    // the title — on narrow frames the strip overhangs left over the
+    // title and the buttons paint above it (tree order).
     let mut children = Vec::with_capacity(board.frames.len() * 5);
     for (placement, rect) in board.frames.iter().zip(rects.iter()) {
         let id_prefix = placement_id_prefix(generation, board_path, &placement.id);
@@ -5092,12 +5104,11 @@ pub fn prototype_content(
         {
             children.push(title);
         }
-        // Issue #42: hover-revealed player chrome for the hovered
-        // placement only.
-        let key = super::player::placement_key(board_path, &placement.id);
-        if let Some(player) = &player
-            && player.hovered_key == Some(key.as_str())
-        {
+        // Issue #46: always-visible player chrome for every resolved
+        // placement (player_controls_chrome builds no nodes for
+        // unresolved ones).
+        if let Some(player) = &player {
+            let key = super::player::placement_key(board_path, &placement.id);
             let play_active = player.view_states.is_play_active(&key);
             children.extend(player_controls_chrome(
                 &id_prefix,
@@ -5159,9 +5170,12 @@ pub fn prototype_content(
 /// retained entries and owner counter): hitboxes are window-scoped, so
 /// the board window's registry must never be shared into another window
 /// (its router would read the other window's hitboxes). Inner scroll
-/// offsets therefore start at (0, 0) in the fullscreen session; the
-/// fullscreen window has no scroll router yet (documented limitation —
-/// inner scrollers do not capture gestures there).
+/// offsets therefore start at (0, 0) in the fullscreen session. Since
+/// issue #46 step 2 the fullscreen window routes scroll gestures over
+/// this registry through the same single-owner policy as the board
+/// ([`super::fullscreen::FullscreenFrameView`]): the scrollers' registered
+/// hitboxes feed its router, gated by the SHARED play flag (entering
+/// fullscreen activated play on the board).
 pub(crate) fn prototype_frame_content(
     project: &LoadedProject,
     board_path: &str,
@@ -8235,7 +8249,7 @@ mod tests {
         }
     }
 
-    // --- issue #42: hover-revealed player chrome (tree-build level) ---
+    // --- issue #42/#46: always-visible player chrome (tree-build level) ---
 
     /// Collect the player-button chrome nodes of a built canvas, in tree
     /// order.
@@ -8261,7 +8275,6 @@ mod tests {
     /// production builds instead of the unshifted board offsets.
     fn build_with_player(
         project: &LoadedProject,
-        hovered_key: Option<&str>,
         view_states: &super::super::player::FrameViewStore,
         hits: Rc<RefCell<Vec<super::super::player::PlayerButtonHit>>>,
     ) -> CustomCanvas {
@@ -8289,151 +8302,172 @@ mod tests {
                 7,
                 &colors,
                 scrolls,
-                Some(PlayerChromeInput {
-                    hovered_key,
-                    view_states,
-                    hits,
-                }),
+                Some(PlayerChromeInput { view_states, hits }),
             )
         })
     }
 
     #[test]
-    fn player_chrome_builds_only_for_the_hovered_placement() {
-        // Issue #42: hover-revealed chrome — only the hovered placement
-        // gets the three player buttons, as next siblings after its
-        // title overlay; the other placement gets none.
+    fn player_chrome_builds_for_every_resolved_placement() {
+        // Issue #46: always-visible chrome — EVERY resolved placement
+        // gets the three player buttons (no hover gate), as next
+        // siblings after its title overlay, in strip order.
         let project = example_project("hello_tabs_proto");
         let view_states = super::super::player::FrameViewStore::new();
-        let hits = Rc::new(RefCell::new(Vec::new()));
-        let hovered = super::super::player::placement_key("hello.board.json", "hello-mobile");
-        let canvas = build_with_player(&project, Some(&hovered), &view_states, hits);
+        let canvas = build_with_player(&project, &view_states, Rc::new(RefCell::new(Vec::new())));
         let buttons = player_buttons_of(&canvas);
-        assert_eq!(buttons.len(), 3, "play, reset, fullscreen");
-        let mobile = placement_id_prefix(7, "hello.board.json", "hello-mobile");
-        for (button, suffix) in
-            buttons
+        assert_eq!(buttons.len(), 6, "three buttons per resolved placement");
+
+        // Both hello placements are resolved and own their strip.
+        for (placement_id, anchor, size) in [
+            ("hello-mobile", (800.0, 600.0), (390.0, 844.0)),
+            ("hello-watch", (1250.0, 600.0), (396.0, 484.0)),
+        ] {
+            let prefix = placement_id_prefix(7, "hello.board.json", placement_id);
+            let owned: Vec<&&ProtoChrome> = buttons
                 .iter()
-                .zip(["player-play", "player-reset", "player-fullscreen"])
-        {
-            assert_eq!(button.path, namespaced_element_id(&mobile, suffix));
-            let ChromeKind::PlayerButton(plan) = &button.kind else {
-                panic!("expected a player button plan")
-            };
-            assert_eq!(plan.board_path, "hello.board.json");
-            assert_eq!(plan.placement_id, "hello-mobile");
-            // The strip anchors at the placement's logical rect,
-            // shifted into the virtual content bounds like production
-            // (issue #45): the hello placements span (0,0)-(846,844),
-            // so one 800x600 viewport of margin per side puts the
-            // mobile placement's top-left at (800, 600).
-            assert_eq!(plan.anchor_logical, (800.0, 600.0));
-            assert_eq!(plan.frame_logical_size, (390.0, 844.0));
-        }
-        // Strip order: play, reset, fullscreen.
-        let kinds: Vec<PlayerButton> = buttons
-            .iter()
-            .map(|b| {
-                let ChromeKind::PlayerButton(plan) = &b.kind else {
-                    panic!()
+                .filter(|b| {
+                    let ChromeKind::PlayerButton(plan) = &b.kind else {
+                        panic!()
+                    };
+                    plan.placement_id == placement_id
+                })
+                .collect();
+            assert_eq!(owned.len(), 3, "{placement_id} owns its strip");
+            for (button, suffix) in
+                owned
+                    .iter()
+                    .zip(["player-play", "player-reset", "player-fullscreen"])
+            {
+                assert_eq!(button.path, namespaced_element_id(&prefix, suffix));
+                let ChromeKind::PlayerButton(plan) = &button.kind else {
+                    panic!("expected a player button plan")
                 };
-                plan.button
+                assert_eq!(plan.board_path, "hello.board.json");
+                // The strip anchors at the placement's logical rect,
+                // shifted into the virtual content bounds like production
+                // (issue #45): the hello placements span (0,0)-(846,844),
+                // so one 800x600 viewport of margin per side puts the
+                // mobile placement's top-left at (800, 600) and the watch
+                // placement's at (1250, 600).
+                assert_eq!(plan.anchor_logical, anchor);
+                assert_eq!(plan.frame_logical_size, size);
+            }
+            // Strip order: play, reset, fullscreen.
+            let kinds: Vec<PlayerButton> = owned
+                .iter()
+                .map(|b| {
+                    let ChromeKind::PlayerButton(plan) = &b.kind else {
+                        panic!()
+                    };
+                    plan.button
+                })
+                .collect();
+            assert_eq!(
+                kinds,
+                vec![
+                    PlayerButton::Play,
+                    PlayerButton::Reset,
+                    PlayerButton::Fullscreen
+                ]
+            );
+        }
+
+        // Tree order per placement: the placement node, then its title
+        // overlay, then the three button siblings — so on narrow frames
+        // the overhanging strip paints ABOVE the title text. Each
+        // placement's strip also precedes the next placement's title.
+        let paths: Vec<String> = canvas_root(&canvas)
+            .children
+            .iter()
+            .map(|child| match child {
+                ProtoNode::Chrome(c) => c.path.clone(),
+                _ => String::new(),
             })
             .collect();
-        assert_eq!(
-            kinds,
-            vec![
-                PlayerButton::Play,
-                PlayerButton::Reset,
-                PlayerButton::Fullscreen
-            ]
-        );
-
-        // No hover: no player chrome at all.
-        let canvas = build_with_player(
-            &project,
-            None,
-            &view_states,
-            Rc::new(RefCell::new(Vec::new())),
-        );
-        assert!(player_buttons_of(&canvas).is_empty());
-
-        // Hover over the OTHER placement: its buttons, not the first's.
-        let hovered = super::super::player::placement_key("hello.board.json", "hello-watch");
-        let canvas = build_with_player(
-            &project,
-            Some(&hovered),
-            &view_states,
-            Rc::new(RefCell::new(Vec::new())),
-        );
-        let buttons = player_buttons_of(&canvas);
-        assert_eq!(buttons.len(), 3);
-        assert!(
-            buttons.iter().all(|b| {
-                let ChromeKind::PlayerButton(plan) = &b.kind else {
-                    panic!()
-                };
-                plan.placement_id == "hello-watch"
-            }),
-            "the hovered placement owns the chrome"
-        );
+        let index_of = |path: &str| {
+            paths
+                .iter()
+                .position(|p| p == path)
+                .unwrap_or_else(|| panic!("missing chrome node {path}"))
+        };
+        let mut previous_strip_end = 0;
+        for placement_id in ["hello-mobile", "hello-watch"] {
+            let prefix = placement_id_prefix(7, "hello.board.json", placement_id);
+            let title = index_of(&namespaced_element_id(&prefix, "frame-title"));
+            let play = index_of(&namespaced_element_id(&prefix, "player-play"));
+            let reset = index_of(&namespaced_element_id(&prefix, "player-reset"));
+            let fullscreen = index_of(&namespaced_element_id(&prefix, "player-fullscreen"));
+            assert!(
+                title < play && play < reset && reset < fullscreen,
+                "title, then the button siblings in strip order for {placement_id}"
+            );
+            assert!(
+                paths[title - 1].is_empty(),
+                "the placement node (not chrome) precedes its title for {placement_id}"
+            );
+            assert!(
+                previous_strip_end < title,
+                "each placement's strip precedes the next placement's title"
+            );
+            previous_strip_end = fullscreen;
+        }
     }
 
     #[test]
     fn player_chrome_play_glyph_follows_the_view_state() {
         // Issue #42: the play button paints ▶ while play is inactive and
-        // ■ while active; reset and fullscreen glyphs are constant.
+        // ■ while active; reset and fullscreen glyphs are constant. The
+        // play state is per placement (issue #46: every placement builds
+        // its strip, each reading its own state).
         let project = example_project("hello_tabs_proto");
-        let hovered = super::super::player::placement_key("hello.board.json", "hello-mobile");
+        let mobile = super::super::player::placement_key("hello.board.json", "hello-mobile");
         let mut view_states = super::super::player::FrameViewStore::new();
-        let canvas = build_with_player(
-            &project,
-            Some(&hovered),
-            &view_states,
-            Rc::new(RefCell::new(Vec::new())),
-        );
-        let glyph_of = |canvas: &CustomCanvas, button: PlayerButton| {
+        let canvas = build_with_player(&project, &view_states, Rc::new(RefCell::new(Vec::new())));
+        let glyph_of = |canvas: &CustomCanvas, placement_id: &str, button: PlayerButton| {
             player_buttons_of(canvas)
                 .iter()
                 .find_map(|b| {
                     let ChromeKind::PlayerButton(plan) = &b.kind else {
                         panic!()
                     };
-                    (plan.button == button).then(|| plan.glyph.to_string())
+                    (plan.button == button && plan.placement_id == placement_id)
+                        .then(|| plan.glyph.to_string())
                 })
                 .expect("button present")
         };
         assert_eq!(
-            glyph_of(&canvas, PlayerButton::Play),
+            glyph_of(&canvas, "hello-mobile", PlayerButton::Play),
             super::super::player::PLAY_GLYPH
         );
         assert_eq!(
-            glyph_of(&canvas, PlayerButton::Reset),
+            glyph_of(&canvas, "hello-mobile", PlayerButton::Reset),
             super::super::player::RESET_GLYPH
         );
         assert_eq!(
-            glyph_of(&canvas, PlayerButton::Fullscreen),
+            glyph_of(&canvas, "hello-mobile", PlayerButton::Fullscreen),
             super::super::player::FULLSCREEN_GLYPH
         );
 
-        view_states.set_play_active(&hovered, true);
-        let canvas = build_with_player(
-            &project,
-            Some(&hovered),
-            &view_states,
-            Rc::new(RefCell::new(Vec::new())),
+        view_states.set_play_active(&mobile, true);
+        let canvas = build_with_player(&project, &view_states, Rc::new(RefCell::new(Vec::new())));
+        assert_eq!(
+            glyph_of(&canvas, "hello-mobile", PlayerButton::Play),
+            super::super::player::STOP_GLYPH
         );
         assert_eq!(
-            glyph_of(&canvas, PlayerButton::Play),
-            super::super::player::STOP_GLYPH
+            glyph_of(&canvas, "hello-watch", PlayerButton::Play),
+            super::super::player::PLAY_GLYPH,
+            "the other placement's glyph is untouched"
         );
     }
 
     #[test]
     fn player_chrome_skips_unresolved_placements() {
-        // Issue #42: a dangling frame reference renders the rect-only
+        // Issue #42/#46: a dangling frame reference renders the rect-only
         // label chip and NO player chrome (no frame document to play),
-        // even when hovered.
+        // while every OTHER resolved placement still builds its strip
+        // (always visible).
         let project = example_project("hello_tabs_proto");
         // Point the first placement at a missing frame.
         let mut board = board_of(&project, "hello.board.json").clone();
@@ -8442,7 +8476,6 @@ mod tests {
         assert!(!rects[0].resolved, "precondition: unresolved");
         let colors = gpui_kit::component::ColorTokens::light();
         let view_states = super::super::player::FrameViewStore::new();
-        let hovered = super::super::player::placement_key("hello.board.json", "hello-mobile");
         let canvas = with_test_registry("hello.board.json", |scrolls| {
             prototype_content(
                 &project,
@@ -8456,21 +8489,25 @@ mod tests {
                 &colors,
                 scrolls,
                 Some(PlayerChromeInput {
-                    hovered_key: Some(&hovered),
                     view_states: &view_states,
                     hits: Rc::new(RefCell::new(Vec::new())),
                 }),
             )
         });
         let buttons = player_buttons_of(&canvas);
+        assert_eq!(
+            buttons.len(),
+            3,
+            "only the resolved placement builds a strip"
+        );
         assert!(
             buttons.iter().all(|b| {
                 let ChromeKind::PlayerButton(plan) = &b.kind else {
                     panic!()
                 };
-                plan.placement_id != "hello-mobile"
+                plan.placement_id == "hello-watch"
             }),
-            "the unresolved placement gets no player chrome"
+            "the unresolved placement gets no player chrome; the resolved one keeps its strip"
         );
     }
 
@@ -13905,11 +13942,13 @@ mod tests {
         /// a native board scroll area with a tracked handle, so
         /// `root_origin` != (0,0) and varies with the scroll offset —
         /// the geometry every older window test masked by hosting the
-        /// canvas at the window origin. The frame titles and the
-        /// hovered placement's player buttons must track their
-        /// placement's screen rect (the ground truth, mapped from
-        /// `window.layout_bounds`) at scales 1.0 and 2.0, unscrolled
-        /// and scrolled; button hitboxes and the published
+        /// canvas at the window origin. The frame titles and every
+        /// resolved placement's player buttons (always visible since
+        /// issue #46) must track their placement's screen rect (the
+        /// ground truth, mapped from `window.layout_bounds`) at scales
+        /// 1.0 and 2.0, unscrolled and scrolled; the buttons sit OUTSIDE
+        /// the frame on the title line, right-aligned to the frame's
+        /// right edge, and button hitboxes and the published
         /// click-router rects must agree with the painted rects.
         #[gpui_kit::test]
         async fn chrome_tracks_placements_at_nonzero_origin_and_scroll(
@@ -13927,7 +13966,6 @@ mod tests {
             // This host's scroll viewport: the 800x600 window minus the
             // 24px left panel and the 140px top bar.
             let (viewport_w, viewport_h) = (776.0, 460.0);
-            let hovered = super::super::super::player::placement_key("board.json", "p-good");
             let eps = 0.01;
             let close = |a: f32, b: f32| (a - b).abs() < eps;
 
@@ -13961,7 +13999,6 @@ mod tests {
                         &colors,
                         scrolls,
                         Some(PlayerChromeInput {
-                            hovered_key: Some(&hovered),
                             view_states: &view_states,
                             hits: hits.clone(),
                         }),
@@ -13992,9 +14029,8 @@ mod tests {
                             // screen origin is the scroll viewport
                             // origin (24, 140) plus the board scroll
                             // offset plus the shifted logical offset
-                            // times the zoom — the same formula the
-                            // hover path uses
-                            // (player::placement_screen_rect).
+                            // times the zoom — the standard
+                            // logical→screen mapping.
                             let expected_x = 24.0 + ox + shifted[index].x * scale;
                             let expected_y = 140.0 + oy + shifted[index].y * scale;
                             assert!(
@@ -14026,74 +14062,97 @@ mod tests {
                             );
                         }
 
-                        // Player buttons: only the hovered placement
-                        // (p-good) builds them; their rects derive from
-                        // the placement's own screen rect via the shared
-                        // pure strip layout.
-                        let id_prefix = placement_id_prefix(5, "board.json", "p-good");
-                        let placement = rect(&format!("{id_prefix}/placement"));
-                        let frame_screen = (
-                            placement.origin.x.as_f32(),
-                            placement.origin.y.as_f32(),
-                            placement.size.width.as_f32(),
-                            placement.size.height.as_f32(),
-                        );
-                        let expected_buttons =
-                            super::super::super::player::player_button_rects(frame_screen);
+                        // Player buttons (issue #46): EVERY resolved
+                        // placement builds its strip; the rects derive
+                        // from the placement's own screen rect via the
+                        // shared pure strip layout.
                         let published = hits.borrow().clone();
                         let hitboxes = probe.hitboxes.borrow().clone();
-                        for (button, suffix) in [
-                            (PlayerButton::Play, "player-play"),
-                            (PlayerButton::Reset, "player-reset"),
-                            (PlayerButton::Fullscreen, "player-fullscreen"),
-                        ] {
-                            let (_, expected) = expected_buttons
+                        for placement_id in ["p-good", "p-unsupported"] {
+                            let id_prefix = placement_id_prefix(5, "board.json", placement_id);
+                            let placement = rect(&format!("{id_prefix}/placement"));
+                            let frame_screen = (
+                                placement.origin.x.as_f32(),
+                                placement.origin.y.as_f32(),
+                                placement.size.width.as_f32(),
+                                placement.size.height.as_f32(),
+                            );
+                            let expected_buttons =
+                                super::super::super::player::player_button_rects(frame_screen);
+                            // Issue #46 geometry: the strip sits OUTSIDE
+                            // the frame, on the title line — its bottom
+                            // edge the constant screen gap above the
+                            // frame's top edge (the title's bottom edge).
+                            let (_, first) = expected_buttons
                                 .iter()
-                                .find(|(b, _)| *b == button)
+                                .find(|(b, _)| *b == PlayerButton::Play)
                                 .expect("strip layout entry");
-                            let matches = |x: f32, y: f32, w: f32, h: f32| {
-                                close(x, expected.0)
-                                    && close(y, expected.1)
-                                    && close(w, expected.2)
-                                    && close(h, expected.3)
-                            };
-                            let painted = rect(&namespaced_element_id(&id_prefix, suffix));
                             assert!(
-                                matches(
-                                    painted.origin.x.as_f32(),
-                                    painted.origin.y.as_f32(),
-                                    painted.size.width.as_f32(),
-                                    painted.size.height.as_f32()
+                                close(
+                                    first.1 + first.3,
+                                    placement.origin.y.as_f32() - TITLE_GAP_SCREEN
                                 ),
-                                "scale {scale} scroll ({ox}, {oy}): {suffix} paint {:?} != strip layout {expected:?}",
-                                painted.origin
+                                "scale {scale} scroll ({ox}, {oy}): {placement_id} strip not on the title line above the frame: {first:?}"
                             );
-                            // Hitbox and click-router rect agree with
-                            // the paint (issue #42 contract).
-                            assert!(
-                                hitboxes.iter().any(|h| matches(
-                                    h.bounds.origin.x.as_f32(),
-                                    h.bounds.origin.y.as_f32(),
-                                    h.bounds.size.width.as_f32(),
-                                    h.bounds.size.height.as_f32()
-                                )),
-                                "scale {scale} scroll ({ox}, {oy}): {suffix} hitbox missing at {expected:?}"
-                            );
-                            assert!(
-                                published.iter().any(|h| h.button == button
-                                    && matches(h.rect.0, h.rect.1, h.rect.2, h.rect.3)),
-                                "scale {scale} scroll ({ox}, {oy}): {suffix} click-router rect missing at {expected:?}"
-                            );
-                        }
-                        // The non-hovered placement builds no player
-                        // chrome.
-                        let other = placement_id_prefix(5, "board.json", "p-unsupported");
-                        assert!(
-                            !screen
+                            // Right-aligned: the last button's right edge
+                            // is flush with the frame's right edge.
+                            let (_, last) = expected_buttons
                                 .iter()
-                                .any(|(p, _)| p.starts_with(&other) && p.contains("player-")),
-                            "scale {scale}: non-hovered placement must not build player chrome"
-                        );
+                                .find(|(b, _)| *b == PlayerButton::Fullscreen)
+                                .expect("strip layout entry");
+                            assert!(
+                                close(
+                                    last.0 + last.2,
+                                    placement.origin.x.as_f32()
+                                        + placement.size.width.as_f32()
+                                ),
+                                "scale {scale} scroll ({ox}, {oy}): {placement_id} strip not right-aligned to the frame: {last:?}"
+                            );
+                            for (button, suffix) in [
+                                (PlayerButton::Play, "player-play"),
+                                (PlayerButton::Reset, "player-reset"),
+                                (PlayerButton::Fullscreen, "player-fullscreen"),
+                            ] {
+                                let (_, expected) = expected_buttons
+                                    .iter()
+                                    .find(|(b, _)| *b == button)
+                                    .expect("strip layout entry");
+                                let matches = |x: f32, y: f32, w: f32, h: f32| {
+                                    close(x, expected.0)
+                                        && close(y, expected.1)
+                                        && close(w, expected.2)
+                                        && close(h, expected.3)
+                                };
+                                let painted = rect(&namespaced_element_id(&id_prefix, suffix));
+                                assert!(
+                                    matches(
+                                        painted.origin.x.as_f32(),
+                                        painted.origin.y.as_f32(),
+                                        painted.size.width.as_f32(),
+                                        painted.size.height.as_f32()
+                                    ),
+                                    "scale {scale} scroll ({ox}, {oy}): {placement_id} {suffix} paint {:?} != strip layout {expected:?}",
+                                    painted.origin
+                                );
+                                // Hitbox and click-router rect agree with
+                                // the paint (issue #42 contract).
+                                assert!(
+                                    hitboxes.iter().any(|h| matches(
+                                        h.bounds.origin.x.as_f32(),
+                                        h.bounds.origin.y.as_f32(),
+                                        h.bounds.size.width.as_f32(),
+                                        h.bounds.size.height.as_f32()
+                                    )),
+                                    "scale {scale} scroll ({ox}, {oy}): {placement_id} {suffix} hitbox missing at {expected:?}"
+                                );
+                                assert!(
+                                    published.iter().any(|h| h.placement_id == placement_id
+                                        && h.button == button
+                                        && matches(h.rect.0, h.rect.1, h.rect.2, h.rect.3)),
+                                    "scale {scale} scroll ({ox}, {oy}): {placement_id} {suffix} click-router rect missing at {expected:?}"
+                                );
+                            }
+                        }
                     };
 
                     // Unscrolled, then scrolled: the scroll offset must

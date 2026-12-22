@@ -11,7 +11,11 @@
 //! `Hitbox::is_hovered_at` respects content masks — ancestor clipping —
 //! and paint order with BlockMouse occlusion), passes
 //! the hover results into [`select_owner`], and applies the resulting
-//! delta to the selected owner's `ScrollHandle`.
+//! delta to the selected owner's `ScrollHandle`. Since issue #46 step 2
+//! the fullscreen frame window (`src/canvas/fullscreen.rs`) runs the same
+//! policy over its OWN scroll registry with `board_hovered = false` (no
+//! board pan exists in that window): play-active inner scrollers capture
+//! gestures there too, and everything else propagates untouched.
 //!
 //! Policy (maintainer-approved, Wave A2 + axis-aware routing): each
 //! physical scroll gesture has exactly one owner, fixed by where the

@@ -1,11 +1,12 @@
 //! Pure frame-player model and geometry (issue #42): the per-placement
-//! play view state, the hover hit-test that reveals the player chrome,
-//! the player-chrome button strip layout, and the fullscreen letterbox
-//! fit. No GPUI window is involved: every function here is pure and
-//! unit-tested in this file; the canvas view ([`super::CanvasView`]) and
-//! the paint engine ([`super::custom_canvas`]) wire them into the window.
+//! play view state, the player-chrome button strip layout, and the
+//! fullscreen letterbox fit. No GPUI window is involved: every function
+//! here is pure and unit-tested in this file; the canvas view
+//! ([`super::CanvasView`]) and the paint engine
+//! ([`super::custom_canvas`]) wire them into the window.
 //!
-//! Locked product decisions (issue #42):
+//! Locked product decisions (issue #42; chrome placement updated by
+//! issue #46):
 //!
 //! - **Play is a preview-mode toggle**, not an animation transport (no
 //!   animations exist yet — issue #18 is Backlog; the same gate is
@@ -23,7 +24,23 @@
 //!   it.
 //! - **Fullscreen** is a native fullscreen window showing only the
 //!   frame, aspect ratio preserved via [`letterbox_fit`] (fit the
-//!   largest side, letterbox the other), Esc exits.
+//!   largest side, letterbox the other), Esc exits. Issue #46 step 2:
+//!   ENTERING fullscreen activates play for the placement on the board
+//!   (one-way door — exiting keeps play active, nothing syncs back),
+//!   and the fullscreen window shares this store (via an `Rc` clone of
+//!   the project's [`FrameViewStore`]) so its own scroll router applies
+//!   the same play gate to the frame's inner scrollers.
+//! - **The player chrome is ALWAYS VISIBLE (issue #46)**: every resolved
+//!   placement shows its three buttons on the frame-title line ABOVE the
+//!   frame's top edge — the strip's bottom edge aligns with the title's
+//!   bottom edge ([`TITLE_GAP_SCREEN`] above the frame top) and its
+//!   right edge is flush with the frame's right edge. (Issue #42
+//!   originally hover-revealed the strip inside the frame's top-right
+//!   corner; issue #46 moved it out onto the title line and made it
+//!   permanent.) On a frame narrower than the strip, the strip overhangs
+//!   the frame's LEFT edge and overlaps the title text; the tree order
+//!   (placement, title, then the button siblings) paints the buttons
+//!   above the title there.
 
 use super::frame_plan::namespaced_element_id;
 
@@ -152,8 +169,14 @@ pub const FULLSCREEN_GLYPH: &str = "\u{26F6}";
 pub const PLAYER_BUTTON_SIZE: f32 = 20.0;
 /// Horizontal gap between buttons in SCREEN px.
 pub const PLAYER_BUTTON_GAP: f32 = 4.0;
-/// Inset of the strip from the frame's top and right edges in SCREEN px.
-pub const PLAYER_BUTTON_INSET: f32 = 4.0;
+/// Vertical gap in SCREEN px between the frame's top edge and the
+/// bottom edge of the chrome line above it: the frame title's bottom
+/// edge (issue #41) and — since issue #46 — the player strip's bottom
+/// edge, which sits on the same title line. Lives in this pure geometry
+/// module so the strip layout ([`player_button_rects`]) and the paint
+/// engine's title prepaint share ONE constant (`custom_canvas` imports
+/// it from here).
+pub const TITLE_GAP_SCREEN: f32 = 2.0;
 
 /// The full strip width in SCREEN px (three buttons plus two gaps).
 pub fn player_strip_width() -> f32 {
@@ -185,22 +208,30 @@ pub fn rect_contains(rect: (f32, f32, f32, f32), point: (f32, f32)) -> bool {
 
 /// Compute the player button strip rects for a frame whose SCREEN rect
 /// is `frame_screen` = `(x, y, w, h)`: three square constant-screen-size
-/// buttons in a row ([`PlayerButton::ALL`] order, left to right),
-/// anchored INSIDE the frame's top-right corner with
-/// [`PLAYER_BUTTON_INSET`] on the top and right edges.
+/// buttons in a row ([`PlayerButton::ALL`] order, left to right), laid
+/// out ON THE FRAME-TITLE LINE above the frame's top edge (issue #46,
+/// always visible): the strip's bottom edge aligns with the title's
+/// bottom edge ([`TITLE_GAP_SCREEN`] above the frame top, so
+/// `y = fy - TITLE_GAP_SCREEN - PLAYER_BUTTON_SIZE`) and its right edge
+/// is flush with the frame's right edge (right-aligned: `strip_left =
+/// fx + fw - strip width`). The single source of truth for the strip
+/// geometry — prepaint, hitboxes and the view's click router all derive
+/// from these rects.
 ///
-/// KNOWN RESIDUAL (documented like the other engine residuals): a frame
-/// narrower than [`player_strip_width`] plus two insets lets the strip
-/// overhang the frame's LEFT edge (the strip stays anchored top-right;
-/// it is never clamped or wrapped). Frames that narrow are rare on the
-/// board and the chrome is hover-revealed only.
+/// OVERHANG (documented like the other engine residuals): a frame
+/// narrower than [`player_strip_width`] lets the strip overhang the
+/// frame's LEFT edge (the strip stays right-aligned; it is never
+/// clamped or wrapped). The overhanging buttons overlap the title text
+/// (left-aligned at the frame's left edge on the same line) and paint
+/// ABOVE it — the tree order is placement, title, then the button
+/// siblings.
 pub fn player_button_rects(
     frame_screen: (f32, f32, f32, f32),
 ) -> [(PlayerButton, (f32, f32, f32, f32)); 3] {
     let (fx, fy, fw, _) = frame_screen;
     let strip_w = player_strip_width();
-    let strip_left = fx + fw - PLAYER_BUTTON_INSET - strip_w;
-    let y = fy + PLAYER_BUTTON_INSET;
+    let strip_left = fx + fw - strip_w;
+    let y = fy - TITLE_GAP_SCREEN - PLAYER_BUTTON_SIZE;
     let mut out = Vec::with_capacity(3);
     for (index, button) in PlayerButton::ALL.iter().enumerate() {
         let x = strip_left + index as f32 * (PLAYER_BUTTON_SIZE + PLAYER_BUTTON_GAP);
@@ -208,45 +239,6 @@ pub fn player_button_rects(
     }
     // PlayerButton::ALL has exactly three entries (pinned by test).
     [out[0], out[1], out[2]]
-}
-
-/// The screen rect of one placement on the board canvas (issue #42
-/// hover math): the placement's shifted logical rect `(x, y, w, h)`
-/// (already adjusted by the virtual-bounds origin, like the rects
-/// `prototype_content` receives), mapped with the same logical→screen
-/// mapping the paint engine uses (`screen = element_origin +
-/// logical * scale`, [ `super::custom_canvas::map_point` ]), where the
-/// canvas element's screen origin is the scroll viewport origin plus
-/// the board scroll offset.
-///
-/// `viewport_origin` is the board scroll area's screen origin and
-/// `scroll_offset` the board's current scroll offset (negative when
-/// scrolled right/down), both in screen px.
-pub fn placement_screen_rect(
-    shifted_rect: (f32, f32, f32, f32),
-    scale: f32,
-    scroll_offset: (f32, f32),
-    viewport_origin: (f32, f32),
-) -> (f32, f32, f32, f32) {
-    (
-        viewport_origin.0 + scroll_offset.0 + shifted_rect.0 * scale,
-        viewport_origin.1 + scroll_offset.1 + shifted_rect.1 * scale,
-        shifted_rect.2 * scale,
-        shifted_rect.3 * scale,
-    )
-}
-
-/// The topmost hovered placement: the LAST index (paint order equals
-/// board order — later siblings paint on top) whose screen rect contains
-/// the mouse point. `None` when no rect contains it (board background,
-/// app chrome).
-pub fn hovered_placement(
-    screen_rects: &[(f32, f32, f32, f32)],
-    mouse: (f32, f32),
-) -> Option<usize> {
-    screen_rects
-        .iter()
-        .rposition(|rect| rect_contains(*rect, mouse))
 }
 
 /// The letterbox geometry of the fullscreen frame window (issue #42):
@@ -383,11 +375,12 @@ mod tests {
     }
 
     #[test]
-    fn button_strip_anchors_inside_the_frames_top_right() {
+    fn button_strip_sits_on_the_title_line_right_aligned() {
         // Frame at (100, 50) size 400x300 on screen.
         let rects = player_button_rects((100.0, 50.0, 400.0, 300.0));
         let strip_w = player_strip_width();
-        let strip_left = 100.0 + 400.0 - PLAYER_BUTTON_INSET - strip_w;
+        let strip_left = 100.0 + 400.0 - strip_w;
+        let strip_y = 50.0 - TITLE_GAP_SCREEN - PLAYER_BUTTON_SIZE;
         // Left-to-right order: Play, Reset, Fullscreen.
         assert_eq!(rects[0].0, PlayerButton::Play);
         assert_eq!(rects[1].0, PlayerButton::Reset);
@@ -395,31 +388,38 @@ mod tests {
         for (index, (_, rect)) in rects.iter().enumerate() {
             let expected_x = strip_left + index as f32 * (PLAYER_BUTTON_SIZE + PLAYER_BUTTON_GAP);
             assert_eq!(rect.0, expected_x, "button {index} x");
-            assert_eq!(rect.1, 50.0 + PLAYER_BUTTON_INSET, "button {index} y");
+            assert_eq!(rect.1, strip_y, "button {index} y");
             assert_eq!(rect.2, PLAYER_BUTTON_SIZE);
             assert_eq!(rect.3, PLAYER_BUTTON_SIZE);
         }
-        // The last button's right edge sits one inset inside the frame's
-        // right edge; the whole strip is inside the frame vertically.
+        // The last button's right edge is FLUSH with the frame's right
+        // edge (right-aligned, no inset).
         let last = rects[2].1;
-        assert_eq!(last.0 + last.2, 100.0 + 400.0 - PLAYER_BUTTON_INSET);
-        assert!(last.1 + last.3 <= 50.0 + 300.0);
+        assert_eq!(last.0 + last.2, 100.0 + 400.0);
+        // The whole strip sits ABOVE the frame's top edge, its bottom
+        // edge on the title line (the title's bottom edge).
+        assert_eq!(last.1 + last.3, 50.0 - TITLE_GAP_SCREEN);
+        assert!(last.1 + last.3 < 50.0, "the strip is outside the frame");
     }
 
     #[test]
     fn button_strip_overhangs_left_on_very_narrow_frames() {
-        // KNOWN RESIDUAL (documented on `player_button_rects`): a frame
-        // narrower than the strip plus insets lets the strip overhang
-        // the left edge; the strip stays anchored top-right.
+        // OVERHANG (documented on `player_button_rects`): a frame
+        // narrower than the strip lets the strip overhang the left edge;
+        // the strip stays right-aligned and the overhanging buttons
+        // paint above the title text they overlap (tree order).
         let frame_w = 40.0;
         let rects = player_button_rects((0.0, 0.0, frame_w, 100.0));
         let strip_w = player_strip_width();
-        assert!(strip_w + 2.0 * PLAYER_BUTTON_INSET > frame_w);
-        assert_eq!(rects[0].1.0, frame_w - PLAYER_BUTTON_INSET - strip_w);
+        assert!(strip_w > frame_w);
+        assert_eq!(rects[0].1.0, frame_w - strip_w);
         assert!(
             rects[0].1.0 < 0.0,
             "the strip overhangs the left edge on narrow frames"
         );
+        // The right edge stays flush with the frame's right edge.
+        let last = rects[2].1;
+        assert_eq!(last.0 + last.2, frame_w);
     }
 
     #[test]
@@ -431,27 +431,6 @@ mod tests {
         assert!(!rect_contains(rect, (15.0, 30.0)), "bottom edge exclusive");
         assert!(!rect_contains(rect, (9.9, 15.0)));
         assert!(!rect_contains(rect, (15.0, 9.9)));
-    }
-
-    // --- hover hit-testing -------------------------------------------------
-
-    #[test]
-    fn placement_screen_rect_maps_like_the_paint_engine() {
-        // screen = viewport_origin + scroll_offset + logical * scale.
-        let rect =
-            placement_screen_rect((10.0, 20.0, 100.0, 50.0), 2.0, (-30.0, -40.0), (5.0, 7.0));
-        assert_eq!(rect, (5.0 - 30.0 + 20.0, 7.0 - 40.0 + 40.0, 200.0, 100.0));
-    }
-
-    #[test]
-    fn hovered_placement_picks_the_topmost_containing_rect() {
-        // Two overlapping placements: the LATER one (board order = paint
-        // order) wins where they overlap.
-        let rects = [(0.0, 0.0, 100.0, 100.0), (50.0, 50.0, 100.0, 100.0)];
-        assert_eq!(hovered_placement(&rects, (25.0, 25.0)), Some(0));
-        assert_eq!(hovered_placement(&rects, (75.0, 75.0)), Some(1));
-        assert_eq!(hovered_placement(&rects, (400.0, 400.0)), None);
-        assert_eq!(hovered_placement(&[], (0.0, 0.0)), None);
     }
 
     // --- fullscreen letterbox fit -------------------------------------------

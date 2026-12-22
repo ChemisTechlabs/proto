@@ -225,14 +225,16 @@
 //! pipeline above. The canvas remains read-only apart from this creation
 //! flow; editions stay MCP-only.
 //!
-//! Issue #42 (frame player controls): each frame on the board carries a
-//! hover-revealed player chrome at its top-right — play/stop, reset and
-//! fullscreen buttons, painted by the canvas engine as screen-space chrome
-//! ([`custom_canvas::ChromeKind::PlayerButton`]) with hitboxes for the
-//! buttons themselves. The pure model and geometry live in [`player`]:
-//! the per-placement play view state ([`player::FrameViewStore`]), the
-//! hover hit-test, the button strip layout and the fullscreen letterbox
-//! fit. Play is a PREVIEW-MODE TOGGLE, not an animation transport (no
+//! Issue #42/#46 (frame player controls): each resolved frame on the
+//! board carries an ALWAYS-VISIBLE player chrome on its frame-title line
+//! above the frame's top edge (issue #46; issue #42 originally
+//! hover-revealed it inside the frame's top-right corner) — play/stop,
+//! reset and fullscreen buttons, painted by the canvas engine as
+//! screen-space chrome ([`custom_canvas::ChromeKind::PlayerButton`])
+//! with hitboxes for the buttons themselves. The pure model and geometry
+//! live in [`player`]: the per-placement play view state
+//! ([`player::FrameViewStore`]), the button strip layout and the
+//! fullscreen letterbox fit. Play is a PREVIEW-MODE TOGGLE, not an animation transport (no
 //! animations exist yet — issue #18 is Backlog): with play INACTIVE (the
 //! default), scroll gestures over a frame fall through to the board pan;
 //! with play ACTIVE, the frame's inner scrollers own the gesture — the
@@ -244,7 +246,14 @@
 //! BOARD-scoped shared state — is deliberately untouched. Fullscreen
 //! opens a NATIVE fullscreen window showing only the frame
 //! ([`fullscreen::FullscreenFrameView`]): aspect ratio preserved
-//! (letterboxed on the other axis), Esc exits. Clicks route through
+//! (letterboxed on the other axis), Esc exits. Issue #46 step 2:
+//! ENTERING fullscreen activates play for the placement ON THE BOARD
+//! (one-way door — Esc keeps it active), and the fullscreen window
+//! shares this project's [`player::FrameViewStore`] (via an `Rc` clone)
+//! and routes scroll gestures over its OWN scroll registry through the
+//! same [`scroll_router::select_owner`] policy — play-active inner
+//! scrollers capture gestures there too; play-inactive propagates
+//! untouched (no board pan exists in that window). Clicks route through
 //! [`PlayerChromeCapture`], a capture-phase mouse-down listener that
 //! hit-tests the button rects the engine publishes at prepaint.
 //!
@@ -865,8 +874,12 @@ pub struct ProjectState {
         std::cell::RefCell<std::collections::HashMap<String, frame_plan::FrameScrollEntry>>,
     /// Issue #42: per-placement player view state (play active), keyed
     /// by [`player::placement_key`]. Behind a `RefCell` so the `&self`
-    /// render path reads the play flag for the hover-revealed chrome.
-    pub(crate) frame_view: std::cell::RefCell<player::FrameViewStore>,
+    /// render path reads the play flag for the always-visible chrome.
+    /// Shared through `Rc` (issue #46 step 2): the fullscreen window
+    /// clones this `Rc` into its [`fullscreen::FullscreenFrameView`], so
+    /// both windows' scroll routers read the SAME play flags (entering
+    /// fullscreen activates play on the board; Esc never writes back).
+    pub(crate) frame_view: std::rc::Rc<std::cell::RefCell<player::FrameViewStore>>,
     /// Issue #42: the player-button hit rects the canvas engine
     /// publishes at prepaint (cleared by the view at render time,
     /// republished every frame), read by the capture-phase click router
@@ -922,7 +935,7 @@ impl ProjectState {
                 std::collections::HashSet::new(),
             )),
             frame_scroll_handles: std::cell::RefCell::new(std::collections::HashMap::new()),
-            frame_view: std::cell::RefCell::new(player::FrameViewStore::new()),
+            frame_view: std::rc::Rc::new(std::cell::RefCell::new(player::FrameViewStore::new())),
             player_button_hits: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
             board_owner: std::rc::Rc::new(std::cell::RefCell::new(OwnerHitState::default())),
             tree: std::collections::HashMap::new(),
@@ -1250,19 +1263,6 @@ pub struct CanvasView {
     /// applies to this board for its entire duration, even if the active
     /// tab changes mid-drag. Prevents pan migration to another board.
     pan_board_path: Option<String>,
-    /// Issue #42: the last known mouse position in window coordinates,
-    /// tracked on every mouse move over the root div (always hovered).
-    /// Feeds the hover-revealed player chrome: the hovered placement is
-    /// recomputed at render time from this position plus the current
-    /// scroll offset and zoom, so scrolling under a stationary pointer
-    /// updates the hover too.
-    last_mouse_position: Option<gpui_kit::Point<gpui_kit::Pixels>>,
-    /// Issue #42: the injective key ([`player::placement_key`]) of the
-    /// placement the pointer currently hovers, or `None`. Updated on
-    /// mouse move (and recomputed at render time); a change re-renders
-    /// so the hover-revealed player chrome appears/disappears. Behind a
-    /// `RefCell` because the `&self` render path refreshes it too.
-    hovered_placement: std::cell::RefCell<Option<String>>,
     /// Scroll gesture owner latch: the owner selected at the start of the
     /// current scroll gesture, kept fixed for the whole gesture so that
     /// content moving under the pointer (board pan, inner scroll) cannot
@@ -1464,8 +1464,6 @@ impl CanvasView {
             pan_last_position: None,
             last_pinch_instant: None,
             pan_board_path: None,
-            last_mouse_position: None,
-            hovered_placement: std::cell::RefCell::new(None),
             scroll_gesture_owner: None,
             scroll_gesture_last_instant: None,
             _appearance_subscription: appearance_subscription,
@@ -2322,31 +2320,18 @@ impl CanvasView {
         cx.notify();
     }
 
-    /// Handle mouse move on the root view (wave 7 + issue #42 hover).
+    /// Handle mouse move on the root view (wave 7).
     ///
     /// Registered on the root div (which is always hovered) so pan tracking
     /// continues even when the pointer leaves the canvas region. Applies
     /// the pan delta to the active board's scroll offset. Also detects and
     /// clears a stuck pan state if the pressed button is no longer down.
-    ///
-    /// Issue #42: every move also records the pointer position and
-    /// re-evaluates the hovered placement; when the hover changes, the
-    /// view re-renders so the hover-revealed player chrome appears or
-    /// disappears. (Scroll-driven hover changes need no mouse move: the
-    /// scroll handler notifies, and the render path recomputes the hover
-    /// from the recorded position plus the new scroll offset.)
     fn handle_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.last_mouse_position = Some(event.position);
-        let hovered = self.compute_hovered_placement();
-        if hovered != *self.hovered_placement.borrow() {
-            *self.hovered_placement.borrow_mut() = hovered;
-            cx.notify();
-        }
         if !self.pan_active {
             return;
         }
@@ -2384,74 +2369,6 @@ impl CanvasView {
         let (nx, ny) = Viewport::pan_offset(offset.x.as_f32(), offset.y.as_f32(), dx, dy);
         scroll_handle.set_offset(gpui_kit::point(gpui_kit::px(nx), gpui_kit::px(ny)));
         cx.notify();
-    }
-
-    /// Issue #42: the injective key of the placement the recorded mouse
-    /// position currently hovers on the active board, or `None` (board
-    /// background, app chrome, no project, no recorded position).
-    ///
-    /// Replicates the render path's geometry with the same pure helpers:
-    /// placement rects → virtual-bounds shift → screen rects via
-    /// [`player::placement_screen_rect`] (the same logical→screen mapping
-    /// the paint engine uses: the canvas element's screen origin is the
-    /// scroll viewport origin plus the board scroll offset) → topmost
-    /// containing rect via [`player::hovered_placement`]. The viewport
-    /// size falls back exactly like `render_board_canvas` (resolved
-    /// bounds → cached size → [`FALLBACK_VIEWPORT_SIZE`]).
-    ///
-    /// Called on every mouse move (hover change detection) and at render
-    /// time (chrome build), so both always agree. For store-opened
-    /// projects the geometry is recomputed directly (not through the
-    /// render cache); a live geometry update can therefore lag the hover
-    /// by one frame — acceptable for hover reveal.
-    fn compute_hovered_placement(&self) -> Option<String> {
-        let mouse = self.last_mouse_position?;
-        let state = self.active_project_state()?;
-        let board_path = state.tabs.active_path()?;
-        let board = state
-            .loaded
-            .workspace
-            .boards
-            .iter()
-            .find(|(path, _)| path == board_path)
-            .map(|(_, board)| board)?;
-        let scale = state.viewports.get_or_default(board_path).scale();
-        let scroll_handle = state.scroll_handles.get(board_path)?;
-        let offset = scroll_handle.offset();
-        let bounds = scroll_handle.bounds();
-        let (viewport_w, viewport_h) =
-            if bounds.size.width.as_f32() > 0.0 && bounds.size.height.as_f32() > 0.0 {
-                (bounds.size.width.as_f32(), bounds.size.height.as_f32())
-            } else {
-                state
-                    .viewport_sizes
-                    .borrow()
-                    .get(board_path)
-                    .copied()
-                    .unwrap_or(FALLBACK_VIEWPORT_SIZE)
-            };
-        let rects = board_canvas::placement_rects(&state.loaded.workspace, board);
-        let virtual_bounds =
-            board_canvas::virtual_content_bounds(&rects, viewport_w, viewport_h, scale);
-        let screen_rects: Vec<(f32, f32, f32, f32)> = rects
-            .iter()
-            .map(|rect| {
-                player::placement_screen_rect(
-                    (
-                        rect.x - virtual_bounds.origin_x,
-                        rect.y - virtual_bounds.origin_y,
-                        rect.w,
-                        rect.h,
-                    ),
-                    scale,
-                    (offset.x.as_f32(), offset.y.as_f32()),
-                    (bounds.origin.x.as_f32(), bounds.origin.y.as_f32()),
-                )
-            })
-            .collect();
-        let index = player::hovered_placement(&screen_rects, (mouse.x.as_f32(), mouse.y.as_f32()))?;
-        let placement = board.frames.get(index)?;
-        Some(player::placement_key(board_path, &placement.id))
     }
 
     /// Handle mouse up on the root view (wave 7).
@@ -2573,7 +2490,7 @@ impl CanvasView {
     /// VIEW-STATE toggle, not an animation transport (no animations exist
     /// yet — issue #18 is Backlog): it gates scroll capture
     /// ([`scroll_router::select_owner`]) and selects the play/stop glyph
-    /// of the hover-revealed chrome. The scroll gesture latch is cleared
+    /// of the always-visible chrome. The scroll gesture latch is cleared
     /// so the next gesture re-selects its owner under the new gate state
     /// (a gesture latched to an inner scroller must not survive the toggle).
     fn toggle_frame_play(&mut self, board_path: &str, placement_id: &str, cx: &mut Context<Self>) {
@@ -2610,9 +2527,19 @@ impl CanvasView {
     /// platform fullscreen state (Esc exits), shows ONLY the frame, and
     /// keeps its aspect ratio (letterboxed on the other axis — the
     /// geometry lives in [`player::letterbox_fit`] and
-    /// [`fullscreen::FullscreenFrameView`]). The board window is
-    /// untouched. No-op for dangling frame references or unknown
-    /// placements (never a panic).
+    /// [`fullscreen::FullscreenFrameView`]).
+    ///
+    /// Issue #46 step 2: ENTERING fullscreen activates play (preview
+    /// mode) for the placement ON THE BOARD — the board chrome turns to
+    /// its stop glyph and the board frame's inner scrollers own scroll
+    /// gestures — and the fullscreen window shares this project's
+    /// [`player::FrameViewStore`] (via an `Rc` clone) so its own scroll
+    /// router reads the same flag. EXITING (Esc) is a one-way door: play
+    /// stays active on the board, nothing syncs back on exit.
+    ///
+    /// No-op for dangling frame references or unknown placements (never
+    /// a panic) — and those no-ops leave the play flag untouched (the
+    /// activation below runs only when the open actually proceeds).
     fn open_frame_fullscreen(
         &mut self,
         board_path: &str,
@@ -2653,7 +2580,23 @@ impl CanvasView {
             themes: state.loaded.themes.clone(),
             source_dir: state.loaded.source_dir.clone(),
         };
+        // Issue #46 step 2: the fullscreen window shares the board's
+        // play view-state store, so both windows' scroll routers read
+        // the same flags.
+        let frame_view = state.frame_view.clone();
         let board_path = board_path.to_string();
+        // Issue #46 step 2: ENTERING fullscreen activates play mode for
+        // the placement ON THE BOARD (one-way door — Esc keeps it
+        // active). Mirrors toggle_frame_play: clear the scroll-gesture
+        // latch so no in-flight gesture keeps its pre-fullscreen owner,
+        // set the flag, and notify so the board chrome repaints with the
+        // stop glyph and the board router's play gate opens. Runs only
+        // here, after the no-op guards above.
+        self.scroll_gesture_owner = None;
+        self.scroll_gesture_last_instant = None;
+        let key = player::placement_key(&board_path, &placement.id);
+        frame_view.borrow_mut().set_play_active(&key, true);
+        cx.notify();
         // The restore bounds are the current window's bounds; the
         // platform takes care of the fullscreen transition and Esc.
         let restore = window.window_bounds().get_bounds();
@@ -2663,7 +2606,9 @@ impl CanvasView {
         };
         gpui_kit::open_window(options, cx, move |window, cx| {
             cx.new(|cx| {
-                fullscreen::FullscreenFrameView::new(project, board_path, placement, window, cx)
+                fullscreen::FullscreenFrameView::new(
+                    project, board_path, placement, frame_view, window, cx,
+                )
             })
         })
         .detach();
@@ -3208,11 +3153,9 @@ impl CanvasView {
                 board_path,
                 owner_counter: self.owner_counter.clone(),
             };
-            // Issue #42: hover-revealed player chrome. The hovered
-            // placement is recomputed here (not just on mouse move), so
-            // scrolling under a stationary pointer updates the hover.
-            let hovered_key = self.compute_hovered_placement();
-            *self.hovered_placement.borrow_mut() = hovered_key.clone();
+            // Issue #42/#46: always-visible player chrome — every
+            // resolved placement builds its three buttons and publishes
+            // their rects at prepaint.
             let view_states = state.frame_view.borrow();
             custom_canvas::prototype_content(
                 project,
@@ -3226,7 +3169,6 @@ impl CanvasView {
                 colors,
                 &mut registry,
                 Some(custom_canvas::PlayerChromeInput {
-                    hovered_key: hovered_key.as_deref(),
                     view_states: &view_states,
                     hits: state.player_button_hits.clone(),
                 }),
@@ -3279,7 +3221,7 @@ impl CanvasView {
                 initialized: state.offset_initialized.clone(),
             }),
         );
-        // Issue #42: capture-phase click routing for the hover-revealed
+        // Issue #42/#46: capture-phase click routing for the always-visible
         // player buttons. The callback hit-tests the left mouse-down
         // position against the button rects the canvas engine published
         // at prepaint (topmost = last published = latest painted) and
@@ -3426,7 +3368,7 @@ impl CanvasView {
 
     /// Test helper: access the active project's player view states
     /// (issue #42).
-    fn test_frame_view(&self) -> &std::cell::RefCell<player::FrameViewStore> {
+    fn test_frame_view(&self) -> &std::rc::Rc<std::cell::RefCell<player::FrameViewStore>> {
         &self
             .active_project_state()
             .expect("no active project in test")
@@ -6796,12 +6738,13 @@ mod tests {
             .unwrap();
         }
 
-        /// Issue #42 hover-revealed chrome: moving the pointer over a
-        /// frame publishes its three player-button hit rects at prepaint;
-        /// moving away to the board background hides the chrome again
-        /// (the sink is cleared at render and nothing republishes).
+        /// Issue #42/#46 always-visible chrome: every render publishes
+        /// the resolved placement's three player-button hit rects at
+        /// prepaint — no hover needed — and moving the pointer away to
+        /// the board background does NOT hide the chrome (the sink is
+        /// cleared at render and republished every frame).
         #[gpui_kit::test]
-        async fn hover_reveals_player_chrome_and_publishes_button_hits_production(
+        async fn always_visible_player_chrome_publishes_button_hits_production(
             cx: &mut TestAppContext,
         ) {
             let dir = super::temp_dir("player-hover");
@@ -6810,12 +6753,6 @@ mod tests {
 
             cx.update_window(window_handle, |_any_view, window, cx| {
                 settle_board(window, cx, &view, "router.board.json");
-                let generation = view.read(cx).active_project_state().unwrap().generation;
-                let inner_bounds = router_bounds(&view, cx, generation, "root/outer/inner");
-                let at = point(
-                    px(inner_bounds.origin.x.as_f32() + inner_bounds.size.width.as_f32() / 2.0),
-                    px(inner_bounds.origin.y.as_f32() + inner_bounds.size.height.as_f32() / 2.0),
-                );
                 let hits = |cx: &gpui_kit::App| {
                     view.read(cx)
                         .active_project_state()
@@ -6825,12 +6762,9 @@ mod tests {
                         .clone()
                 };
 
-                // No hover yet: no buttons published.
-                window.render_frame(cx);
-                assert!(hits(cx).is_empty(), "no hover: no player chrome");
-
-                // Hover the frame: three buttons published for it.
-                dispatch_mouse_move(window, at, None, gpui_kit::Modifiers::none(), cx);
+                // No pointer interaction at all: the chrome is always
+                // visible, so the first render already publishes the
+                // placement's three buttons.
                 window.render_frame(cx);
                 let published = hits(cx);
                 assert_eq!(published.len(), 3, "play, reset, fullscreen");
@@ -6838,7 +6772,7 @@ mod tests {
                     published
                         .iter()
                         .all(|h| h.board_path == "router.board.json" && h.placement_id == "main"),
-                    "hits belong to the hovered placement"
+                    "hits belong to the placement"
                 );
                 for button in [
                     player::PlayerButton::Play,
@@ -6850,8 +6784,28 @@ mod tests {
                         "{button:?} published"
                     );
                 }
+                // Strip layout consistency at the production level: three
+                // square constant-size buttons in a row sharing one y (the
+                // exact geometry is pinned by player::tests and the
+                // custom_canvas window tests).
+                assert!(
+                    published.iter().all(|h| h.rect.1 == published[0].rect.1),
+                    "all buttons share the strip's y"
+                );
+                for h in &published {
+                    assert_eq!(h.rect.2, player::PLAYER_BUTTON_SIZE);
+                    assert_eq!(h.rect.3, player::PLAYER_BUTTON_SIZE);
+                }
+                let mut xs: Vec<f32> = published.iter().map(|h| h.rect.0).collect();
+                xs.sort_by(f32::total_cmp);
+                let gap = player::PLAYER_BUTTON_SIZE + player::PLAYER_BUTTON_GAP;
+                assert!(
+                    (xs[1] - xs[0] - gap).abs() < 0.01 && (xs[2] - xs[1] - gap).abs() < 0.01,
+                    "buttons laid out in a row with the strip gap: {xs:?}"
+                );
 
-                // Move away to the board background: the chrome hides.
+                // Move the pointer away to the board background: the
+                // chrome stays (always visible), republished every frame.
                 let board_bounds = scroll_bounds(&view, cx, "router.board.json");
                 let away = point(
                     px(board_bounds.origin.x.as_f32() + 1000.0),
@@ -6859,14 +6813,14 @@ mod tests {
                 );
                 dispatch_mouse_move(window, away, None, gpui_kit::Modifiers::none(), cx);
                 window.render_frame(cx);
-                assert!(hits(cx).is_empty(), "hover left: the chrome hides again");
+                assert_eq!(hits(cx).len(), 3, "pointer left: the chrome stays visible");
             })
             .unwrap();
         }
 
-        /// Issue #42 click routing: clicking the published play button
+        /// Issue #42/#46 click routing: clicking the published play button
         /// toggles the placement's play state through the capture-phase
-        /// click router (the full path: hover → prepaint publishes →
+        /// click router (the full path: prepaint publishes every frame →
         /// mouse-down hit-test → action).
         #[gpui_kit::test]
         async fn player_button_click_toggles_play_production(cx: &mut TestAppContext) {
@@ -6876,12 +6830,6 @@ mod tests {
 
             cx.update_window(window_handle, |_any_view, window, cx| {
                 settle_board(window, cx, &view, "router.board.json");
-                let generation = view.read(cx).active_project_state().unwrap().generation;
-                let inner_bounds = router_bounds(&view, cx, generation, "root/outer/inner");
-                let at = point(
-                    px(inner_bounds.origin.x.as_f32() + inner_bounds.size.width.as_f32() / 2.0),
-                    px(inner_bounds.origin.y.as_f32() + inner_bounds.size.height.as_f32() / 2.0),
-                );
                 let play_active = |cx: &gpui_kit::App| {
                     view.read(cx)
                         .test_frame_view()
@@ -6904,8 +6852,8 @@ mod tests {
                     point(px(rect.0 + rect.2 / 2.0), px(rect.1 + rect.3 / 2.0))
                 };
 
-                // Hover the frame so the chrome builds and publishes.
-                dispatch_mouse_move(window, at, None, gpui_kit::Modifiers::none(), cx);
+                // The chrome is always visible (issue #46): the first
+                // render already publishes the buttons.
                 window.render_frame(cx);
                 assert!(!play_active(cx), "play starts inactive");
 
@@ -6921,7 +6869,7 @@ mod tests {
                 window.render_frame(cx);
                 assert!(play_active(cx), "clicking play activates preview mode");
 
-                // Click again (the chrome republished on the hover):
+                // Click again (the chrome republished on the render):
                 // play toggles off.
                 let center = play_button_center(cx);
                 dispatch_mouse_down(
@@ -6942,6 +6890,12 @@ mod tests {
         /// fullscreen window). Headless the platform transition itself
         /// is not drivable (recorded in `fullscreen` module docs); this
         /// pins the click → action → `open_window` path end to end.
+        ///
+        /// Issue #46 step 2: entering fullscreen also ACTIVATES play for
+        /// the placement on the board — pinned here through the shared
+        /// store flag and through the board router's behavior (a wheel
+        /// over the board frame's inner scroller now captures instead of
+        /// panning the board).
         #[gpui_kit::test]
         async fn fullscreen_button_opens_a_second_window_production(cx: &mut TestAppContext) {
             let dir = super::temp_dir("player-fullscreen");
@@ -6951,14 +6905,8 @@ mod tests {
 
             cx.update_window(window_handle, |_any_view, window, cx| {
                 settle_board(window, cx, &view, "router.board.json");
-                let generation = view.read(cx).active_project_state().unwrap().generation;
-                let inner_bounds = router_bounds(&view, cx, generation, "root/outer/inner");
-                let at = point(
-                    px(inner_bounds.origin.x.as_f32() + inner_bounds.size.width.as_f32() / 2.0),
-                    px(inner_bounds.origin.y.as_f32() + inner_bounds.size.height.as_f32() / 2.0),
-                );
-                // Hover the frame so the chrome builds and publishes.
-                dispatch_mouse_move(window, at, None, gpui_kit::Modifiers::none(), cx);
+                // The chrome is always visible (issue #46): the first
+                // render already publishes the buttons.
                 window.render_frame(cx);
                 let center = {
                     let hits = view
@@ -6993,6 +6941,99 @@ mod tests {
                 cx.windows().len(),
                 windows_before + 1,
                 "clicking fullscreen opens the fullscreen window"
+            );
+
+            // Issue #46 step 2: entering fullscreen activated play for
+            // the placement ON THE BOARD (the fullscreen window shares
+            // the same store, so both routers read this flag).
+            cx.update_window(window_handle, |_any_view, window, cx| {
+                settle_board(window, cx, &view, "router.board.json");
+                let play_key = player::placement_key("router.board.json", "main");
+                assert!(
+                    view.read(cx)
+                        .test_frame_view()
+                        .borrow()
+                        .is_play_active(&play_key),
+                    "entering fullscreen activated play on the board"
+                );
+                // The board router's play gate is open: a wheel over the
+                // board frame's inner scroller is captured by that
+                // scroller now (not by the board pan).
+                let generation = view.read(cx).active_project_state().unwrap().generation;
+                let inner = router_handle(&view, cx, generation, "root/outer/inner");
+                let inner_bounds = router_bounds(&view, cx, generation, "root/outer/inner");
+                let at = point(
+                    px(inner_bounds.origin.x.as_f32() + inner_bounds.size.width.as_f32() / 2.0),
+                    px(inner_bounds.origin.y.as_f32() + inner_bounds.size.height.as_f32() / 2.0),
+                );
+                let board_start = view
+                    .read(cx)
+                    .scroll_handle_read("router.board.json")
+                    .expect("board handle")
+                    .offset();
+                let result = dispatch_scroll(
+                    window,
+                    at,
+                    gpui_kit::Modifiers::none(),
+                    gpui_kit::ScrollDelta::Pixels(point(px(0.0), px(-30.0))),
+                    cx,
+                );
+                window.render_frame(cx);
+                assert!(!result.propagate, "the board router consumes the gesture");
+                assert_eq!(
+                    inner.offset(),
+                    point(px(0.0), px(-30.0)),
+                    "the board frame's inner scroller owns scroll now"
+                );
+                assert_eq!(
+                    view.read(cx)
+                        .scroll_handle_read("router.board.json")
+                        .expect("board handle")
+                        .offset(),
+                    board_start,
+                    "the board must not move"
+                );
+            })
+            .unwrap();
+        }
+
+        /// Issue #46 step 2: the fullscreen open NO-OPS (unknown
+        /// placement, unknown board) must not activate play — the
+        /// activation runs only when the open actually proceeds.
+        #[gpui_kit::test]
+        async fn fullscreen_open_noop_leaves_play_inactive_production(cx: &mut TestAppContext) {
+            let dir = super::temp_dir("player-fullscreen-noop");
+            write_router_project(&dir);
+            let (window_handle, view) = open_project_dir(cx, dir).await;
+            let windows_before = cx.windows().len();
+
+            cx.update_window(window_handle, |_any_view, window, cx| {
+                settle_board(window, cx, &view, "router.board.json");
+                // Unknown placement id: no-op.
+                view.update(cx, |v, vcx| {
+                    v.open_frame_fullscreen("router.board.json", "nope", window, vcx)
+                });
+                // Unknown board path: no-op.
+                view.update(cx, |v, vcx| {
+                    v.open_frame_fullscreen("other.board.json", "main", window, vcx)
+                });
+                window.render_frame(cx);
+                assert!(
+                    !view
+                        .read(cx)
+                        .test_frame_view()
+                        .borrow()
+                        .is_play_active(&player::placement_key("router.board.json", "main")),
+                    "no-op opens leave play inactive"
+                );
+            })
+            .unwrap();
+
+            cx.run_until_parked();
+            assert_eq!(
+                cx.windows().len(),
+                windows_before,
+                "no-op opens open no window"
             );
         }
 
@@ -8539,6 +8580,11 @@ mod tests {
         /// unit-tested in `player::tests` and `fullscreen::tests`) and
         /// Esc closes the window through the key binding + action path.
         ///
+        /// Issue #46 step 2: the view shares the board's play store (here
+        /// a standalone `Rc` clone, as production passes the project's
+        /// store). Esc is a ONE-WAY DOOR — exiting fullscreen keeps play
+        /// active; nothing syncs back on exit.
+        ///
         /// NOT drivable headless (recorded limitation): the platform
         /// fullscreen transition itself — the window opens WINDOWED here
         /// (`WindowBounds::Fullscreen` is the production open path, read
@@ -8549,44 +8595,57 @@ mod tests {
             let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("examples/hello_tabs_proto")
                 .to_path_buf();
+            // The shared play store: entering fullscreen activated play
+            // for this placement (production sets the flag in
+            // `open_frame_fullscreen` before opening the window).
+            let frame_view =
+                std::rc::Rc::new(std::cell::RefCell::new(player::FrameViewStore::new()));
+            let play_key = player::placement_key("hello.board.json", "hello-mobile");
+            frame_view.borrow_mut().set_play_active(&play_key, true);
             let (handle, _view) = cx
-                .update(move |cx| {
-                    let workspace = load_project(&dir).expect("load hello_tabs_proto");
-                    let themes = ThemeSet::new(&workspace.themes).expect("build theme set");
-                    let project = LoadedProject {
-                        workspace,
-                        themes,
-                        source_dir: Some(dir),
-                    };
-                    let placement = project
-                        .workspace
-                        .boards
-                        .iter()
-                        .find(|(path, _)| path == "hello.board.json")
-                        .and_then(|(_, board)| board.frames.iter().find(|p| p.id == "hello-mobile"))
-                        .expect("placement exists")
-                        .clone();
-                    gpui_kit::open_window(
-                        WindowOptions {
-                            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                                Default::default(),
-                                size(px(1440.0), px(900.0)),
-                            ))),
-                            ..Default::default()
-                        },
-                        cx,
-                        move |window, cx| {
-                            cx.new(|cx| {
-                                fullscreen::FullscreenFrameView::new(
-                                    project,
-                                    "hello.board.json".to_string(),
-                                    placement,
-                                    window,
-                                    cx,
-                                )
+                .update({
+                    let frame_view = frame_view.clone();
+                    move |cx| {
+                        let workspace = load_project(&dir).expect("load hello_tabs_proto");
+                        let themes = ThemeSet::new(&workspace.themes).expect("build theme set");
+                        let project = LoadedProject {
+                            workspace,
+                            themes,
+                            source_dir: Some(dir),
+                        };
+                        let placement = project
+                            .workspace
+                            .boards
+                            .iter()
+                            .find(|(path, _)| path == "hello.board.json")
+                            .and_then(|(_, board)| {
+                                board.frames.iter().find(|p| p.id == "hello-mobile")
                             })
-                        },
-                    )
+                            .expect("placement exists")
+                            .clone();
+                        gpui_kit::open_window(
+                            WindowOptions {
+                                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                                    Default::default(),
+                                    size(px(1440.0), px(900.0)),
+                                ))),
+                                ..Default::default()
+                            },
+                            cx,
+                            move |window, cx| {
+                                cx.new(|cx| {
+                                    fullscreen::FullscreenFrameView::new(
+                                        project,
+                                        "hello.board.json".to_string(),
+                                        placement,
+                                        frame_view,
+                                        window,
+                                        cx,
+                                    )
+                                })
+                            },
+                        )
+                    }
                 })
                 .await
                 .expect("open fullscreen view window");
@@ -8619,6 +8678,203 @@ mod tests {
                 .is_err(),
                 "Esc removed the fullscreen window"
             );
+            // Issue #46 step 2, one-way door: Esc kept play active in
+            // the shared store (no sync-back on exit).
+            assert!(
+                frame_view.borrow().is_play_active(&play_key),
+                "Esc keeps play active on the board"
+            );
+        }
+
+        /// Issue #46 step 2: the fullscreen window's OWN scroll router.
+        /// With the shared play flag ACTIVE, a wheel over the frame's
+        /// inner scroller is captured by that scroller (event consumed,
+        /// offset applied to its retained handle, no double scroll); with
+        /// play INACTIVE no owner exists in the window (there is no board
+        /// pan there), so the gesture propagates UNTOUCHED and nothing
+        /// scrolls — uniform with the board's play gate.
+        #[gpui_kit::test]
+        async fn fullscreen_scroll_router_routes_inner_gestures_production(
+            cx: &mut TestAppContext,
+        ) {
+            cx.update(gpui_kit::init);
+            let dir = super::temp_dir("fullscreen-router");
+            write_router_project(&dir);
+            // The shared play store (production clones the board
+            // project's store into the fullscreen view by Rc).
+            let frame_view =
+                std::rc::Rc::new(std::cell::RefCell::new(player::FrameViewStore::new()));
+            let play_key = player::placement_key("router.board.json", "main");
+            frame_view.borrow_mut().set_play_active(&play_key, true);
+
+            let (handle, fs_view) = cx
+                .update({
+                    let frame_view = frame_view.clone();
+                    move |cx| {
+                        let workspace = load_project(&dir).expect("load router project");
+                        let themes = ThemeSet::new(&workspace.themes).expect("build theme set");
+                        let project = LoadedProject {
+                            workspace,
+                            themes,
+                            source_dir: Some(dir),
+                        };
+                        let placement = project
+                            .workspace
+                            .boards
+                            .iter()
+                            .find(|(path, _)| path == "router.board.json")
+                            .and_then(|(_, board)| board.frames.iter().find(|p| p.id == "main"))
+                            .expect("placement exists")
+                            .clone();
+                        gpui_kit::open_window(
+                            WindowOptions {
+                                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                                    Default::default(),
+                                    size(px(1440.0), px(900.0)),
+                                ))),
+                                ..Default::default()
+                            },
+                            cx,
+                            move |window, cx| {
+                                cx.new(|cx| {
+                                    fullscreen::FullscreenFrameView::new(
+                                        project,
+                                        "router.board.json".to_string(),
+                                        placement,
+                                        frame_view,
+                                        window,
+                                        cx,
+                                    )
+                                })
+                            },
+                        )
+                    }
+                })
+                .await
+                .expect("open fullscreen view window");
+
+            cx.update_window(handle, |_any_view, window, cx| {
+                // The fullscreen content fixes generation 0 in its
+                // element-id prefix (`prototype_frame_content`), so the
+                // router-fixture keys apply with generation 0.
+                let inner_key = router_scroll_key(0, "root/outer/inner");
+                let outer_key = router_scroll_key(0, "root/outer");
+                // Settle frames until the inner scroller's published
+                // metrics resolve (the paint engine publishes viewport
+                // bounds and max offset at prepaint).
+                let mut inner_bounds = None;
+                for _ in 0..8 {
+                    window.render_frame(cx);
+                    let entries = fs_view.read(cx).test_scroll_entries().borrow();
+                    if let Some(entry) = entries.get(&inner_key) {
+                        let bounds = scroller_viewport_bounds(entry);
+                        if bounds.size.width.as_f32() > 0.0 && bounds.size.height.as_f32() > 0.0 {
+                            inner_bounds = Some(bounds);
+                        }
+                    }
+                    if inner_bounds.is_some() {
+                        break;
+                    }
+                }
+                let inner_bounds =
+                    inner_bounds.expect("inner scroller bounds resolved in fullscreen");
+                let (inner, outer, inner_max_y) = {
+                    let entries = fs_view.read(cx).test_scroll_entries().borrow();
+                    let inner_entry = entries.get(&inner_key).expect("inner entry retained");
+                    (
+                        inner_entry.handle.clone(),
+                        entries
+                            .get(&outer_key)
+                            .expect("outer entry retained")
+                            .handle
+                            .clone(),
+                        inner_entry.effective_max_offset().y.as_f32(),
+                    )
+                };
+                let at = point(
+                    px(inner_bounds.origin.x.as_f32() + inner_bounds.size.width.as_f32() / 2.0),
+                    px(inner_bounds.origin.y.as_f32() + inner_bounds.size.height.as_f32() / 2.0),
+                );
+
+                // Play ACTIVE: the inner scroller owns the gesture. The
+                // delta stays inside the scroller's range (the letterbox
+                // scale shrinks the screen-px range — see the clamp
+                // assertion below).
+                let result = dispatch_scroll(
+                    window,
+                    at,
+                    gpui_kit::Modifiers::none(),
+                    gpui_kit::ScrollDelta::Pixels(point(px(0.0), px(-10.0))),
+                    cx,
+                );
+                window.render_frame(cx);
+                assert!(
+                    !result.propagate,
+                    "play active: the fullscreen router consumes the gesture"
+                );
+                assert_eq!(
+                    inner.offset(),
+                    point(px(0.0), px(-10.0)),
+                    "the inner scroller owns the gesture in fullscreen"
+                );
+                assert_eq!(
+                    outer.offset(),
+                    point(px(0.0), px(0.0)),
+                    "the outer scroller must not also scroll (no double scroll)"
+                );
+
+                // Same gesture (the latch keeps the owner): a larger
+                // delta clamps at the scroller's effective max offset —
+                // published in SCREEN px at the letterbox scale (the
+                // 600x2000 logical frame in a 1440x900 window fits at
+                // scale 0.45, so the inner scroller's 60 logical px
+                // range is ~27 screen px, not 60).
+                dispatch_scroll(
+                    window,
+                    at,
+                    gpui_kit::Modifiers::none(),
+                    gpui_kit::ScrollDelta::Pixels(point(px(0.0), px(-1000.0))),
+                    cx,
+                );
+                window.render_frame(cx);
+                assert_eq!(
+                    inner.offset(),
+                    point(px(0.0), px(-inner_max_y)),
+                    "the routed delta clamps at the effective max offset"
+                );
+
+                // End the gesture (a zero-delta event clears the latch),
+                // then deactivate play in the SHARED store.
+                dispatch_scroll(
+                    window,
+                    at,
+                    gpui_kit::Modifiers::none(),
+                    gpui_kit::ScrollDelta::Pixels(point(px(0.0), px(0.0))),
+                    cx,
+                );
+                frame_view.borrow_mut().set_play_active(&play_key, false);
+
+                // Play INACTIVE: no owner exists in this window — the
+                // gesture propagates untouched and nothing scrolls.
+                let result = dispatch_scroll(
+                    window,
+                    at,
+                    gpui_kit::Modifiers::none(),
+                    gpui_kit::ScrollDelta::Pixels(point(px(0.0), px(-10.0))),
+                    cx,
+                );
+                window.render_frame(cx);
+                assert!(
+                    result.propagate,
+                    "play inactive: the gesture propagates untouched"
+                );
+                assert_eq!(
+                    inner.offset(),
+                    point(px(0.0), px(-inner_max_y)),
+                    "play inactive: nothing scrolled"
+                );
+            })
+            .unwrap();
         }
     }
 }
