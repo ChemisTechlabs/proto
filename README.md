@@ -1,35 +1,33 @@
 # Chemis Proto
 
-A native design tool written in Rust. Proto renders UI projects directly on a
-custom GPU-accelerated canvas — no browser engine, no DOM, no HTML intermediate
-step. What you see on the canvas is the actual render output, not a web
-approximation of it.
+Native design tool written in Rust. Proto renders UI projects directly on custom
+GPU-accelerated canvas — no browser engine, no DOM, no HTML intermediate step.
+What you see on canvas is actual render output, not web approximation.
 
-The performance model is deliberate: a closed, typed specification is parsed and
-validated once at load time, resolved into render plans by a pure evaluation
-layer, and painted by a custom engine that emits scaled geometry at paint time.
-There is no runtime interpretation overhead, no layout thrashing, and no
-framework tax between the specification and the pixels.
+Performance model is deliberate: closed, typed specification parsed and
+validated once at load time, resolved into render plans by pure evaluation
+layer, and painted by custom engine emitting scaled geometry at paint time. No
+runtime interpretation overhead, no layout thrashing, and no framework tax
+between specification and pixels.
 
 Projects are versioned JSON documents, intended to be exportable to any target
-from the same single source of truth.
+from same single source of truth.
 
 ## Status
 
-Implemented: the versioned IR layer (typed structs, validation, combined JSON
-Schema, themes, project loading), a CLI, and a canvas that creates empty
-projects and renders board placements and structural frame content read-only.
+Implemented: versioned IR layer (typed structs, validation, combined JSON
+Schema, themes, project loading), CLI, and canvas that creates empty projects
+and renders board placements and structural frame content read-only.
 
-Planned: the full IR node-tree renderer (component instances, images,
-interactive primitives), cloud collaboration, embedded scripting, and exporters.
+Planned: full IR node-tree renderer (component instances, images, interactive
+primitives), cloud collaboration, embedded scripting, and exporters.
 
-The normative IR specification lives in [docs/](docs/README.md); the history of
-changes lives in [CHANGELOG.md](CHANGELOG.md).
+Normative IR specification: [docs/](docs/README.md). Change history:
+[CHANGELOG.md](CHANGELOG.md).
 
 ## Build and run
 
-Requires a Rust toolchain. Common entry points are collected in the `justfile`
-(run `just --list`).
+Requires Rust toolchain. Common entry points in `justfile` (run `just --list`).
 
 ### CLI
 
@@ -45,25 +43,25 @@ cargo run -- schema                               # print the combined JSON Sche
 cargo run --features gui --bin proto-canvas
 ```
 
-Opens the canvas window: **New Project** creates an empty project from a title
-and opens it; **Open** lists projects in the embedded store and offers directory
-import. Project boards render read-only. `just canvas-open <dir>` opens a
-project directory directly at startup.
+Opens canvas window: **New Project** creates an empty project from a title and
+opens it; **Open** lists projects in embedded store and offers directory import.
+Project boards render read-only. `just canvas-open <dir>` opens project
+directory directly at startup.
 
 ### Development
 
-- `just test` / `just test-gui` — run the test suites (IR layer / full suite
+- `just test` / `just test-gui` — run test suites (IR layer / full suite
   including GUI).
 - `just check` — compile every target under each feature set.
-- `just schema` — regenerate `schemas/ir.schema.json` from the structs; the
-  schema is a generated artifact, never edited manually.
+- `just schema` — regenerate `schemas/ir.schema.json` from structs; schema is
+  generated artifact, never edited manually.
 - `just fmt` / `just fmt-check` — format / verify formatting of all supported
   files.
-- `just validate` — validate the example projects with the CLI.
+- `just validate` — validate example projects with the CLI.
 
 ## Contributing
 
-Read [AGENTS.md](AGENTS.md) for the project rules and
-[AI_POLICY.md](AI_POLICY.md) for the AI contribution policy before changing
-anything in this repository. Tasks and work items are tracked in the
-[Proto GitHub Project](https://github.com/orgs/ChemisTechlabs/projects/8).
+Read [AGENTS.md](AGENTS.md) for project rules and [AI_POLICY.md](AI_POLICY.md)
+for AI contribution policy before changing anything in this repository. Tasks
+and work items tracked in
+[issue tracker](https://github.com/ChemisTechlabs/proto/issues).

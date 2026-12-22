@@ -4,7 +4,13 @@
   "overrides": [
     {
       "files": ["*.md"],
-      "excludeFiles": ["CHANGELOG.md", "AGENTS.md"],
+      "excludeFiles": [
+        "CHANGELOG.md",
+        "AGENTS.md",
+        "AI_POLICY.md",
+        ".github/PULL_REQUEST_TEMPLATE.md",
+        ".github/ISSUE_TEMPLATE.md"
+      ],
       "options": {
         "printWidth": 80,
         "proseWrap": "always"
