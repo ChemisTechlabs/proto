@@ -75,7 +75,8 @@
 //! rect + contrast-aware hairline outline +
 //! IR surface fill + a screen-space label chip ([`ProtoNode::Chrome`]).
 //! Boxes support row/column/grid/stack layout, fixed/fill/hug sizing,
-//! padding, margin, gap, align/justify, wrap, gradients, drop shadows,
+//! padding, margin, gap, align/justify, wrap, explicit grid child placement
+//! (`span`), gradients, drop shadows,
 //! opacity, per-box border-inset overflow clipping and — since item 5 —
 //! INNER SCROLLING with native gpui-base scrollbars routed through the
 //! Wave A2 scroll router; text leaves support multiline
@@ -281,7 +282,7 @@ use super::frame_plan::{
 };
 use super::presentation::FALLBACK_TEXT_COLOR;
 use super::{CustomScrollMetrics, LoadedProject, OwnerHitState};
-use crate::primitives::{Align, Justify, Layout, Scroll, TextWrap};
+use crate::primitives::{Align, GridCell, Justify, Layout, Scroll, TextWrap};
 use crate::{Board, Placement, Workspace};
 
 // Test-only observation counters for the full-path hook test:
@@ -1509,6 +1510,13 @@ fn build_native_scrollbar(
 /// Groups, mirroring production's grid emit arm of the legacy Div
 /// emitter (removed).
 ///
+/// Three arms, in order: a SINGLE adaptive track converts to one flex-wrap
+/// row ([`adaptive_wrap_row_to_proto`]); a grid carrying an explicit cell
+/// assignment ([`BoxRender::grid_cells`], planned when at least one child
+/// declares `span`) converts through [`grid_placed_children_to_proto`]; any
+/// other grid keeps the declaration-authoritative source-order chunking
+/// below.
+///
 /// Chunking runs over the PLAN child list (`render.children`) — hidden
 /// children were already filtered at plan time
 /// (the shared planner, frame_plan.rs), so they consume no cell — never over the
@@ -1549,6 +1557,18 @@ fn grid_children_to_proto(
             render, layout, min, opacity, colors,
         )];
     }
+    // Explicit placement (docs/ir-primitives.md, "Grid child placement"):
+    // the planner assigned every cell-consuming child a concrete cell;
+    // emit the rows/cells from the assignment, auto-placed children flowing
+    // around the explicit claims. The assignment is aligned with the
+    // post-hoist child list (overlay children consume no cell); a
+    // hand-built plan whose assignment does not align keeps the chunking
+    // below (defensive totality).
+    if let Some(cells) = &layout.grid_cells
+        && cells.len() == render.children.len()
+    {
+        return grid_placed_children_to_proto(render, layout, cells, opacity, colors);
+    }
     let columns = layout.columns.len().max(1);
     let mut rows = Vec::new();
     for (start, count) in grid_row_chunks(render.children.len(), columns) {
@@ -1572,25 +1592,7 @@ fn grid_children_to_proto(
                 .get(offset)
                 .copied()
                 .unwrap_or(TrackSpec::Fill);
-            let mut cell_style = base_style();
-            cell_style.display = Display::Flex;
-            cell_style.flex_direction = FlexDirection::Column;
-            // Production cell: `w(px(v))` / `flex_1()` /
-            // `min_w(px(min)).flex_1()`, always `flex_shrink(0.0)`
-            // (legacy Div emitter, removed). base_style already disables
-            // shrinking; `flex_1` semantics are grow 1 + zero basis.
-            match track {
-                TrackSpec::Fixed(v) => cell_style.size.width = Length::from(px(v)),
-                TrackSpec::Fill => {
-                    cell_style.flex_grow = 1.0;
-                    cell_style.flex_basis = Length::Definite(DefiniteLength::Fraction(0.0));
-                }
-                TrackSpec::AdaptiveMin(min) => {
-                    cell_style.min_size.width = Length::from(px(min));
-                    cell_style.flex_grow = 1.0;
-                    cell_style.flex_basis = Length::Definite(DefiniteLength::Fraction(0.0));
-                }
-            }
+            let cell_style = grid_cell_style(track);
             // A child that fails conversion keeps its cell as an empty
             // Group; placeholders convert and fill their cell (see the
             // doc comment above).
@@ -1607,6 +1609,126 @@ fn grid_children_to_proto(
             path: format!("{}/row:{}", render.node_path, start),
             style: row_style,
             children: cells,
+        }));
+    }
+    rows
+}
+
+/// The style of one grid cell wrapper from its track: a fixed track sets
+/// the cell width, a fill track grows with zero basis, an adaptive track
+/// clamps the min-width and grows (production cell: `w(px(v))` / `flex_1()`
+/// / `min_w(px(min)).flex_1()`, always `flex_shrink(0.0)` — legacy Div
+/// emitter, removed; `base_style` already disables shrinking and `flex_1`
+/// semantics are grow 1 + zero basis). Shared by the chunked emit and the
+/// explicit-placement emit.
+fn grid_cell_style(track: TrackSpec) -> Style {
+    let mut cell_style = base_style();
+    cell_style.display = Display::Flex;
+    cell_style.flex_direction = FlexDirection::Column;
+    match track {
+        TrackSpec::Fixed(v) => cell_style.size.width = Length::from(px(v)),
+        TrackSpec::Fill => {
+            cell_style.flex_grow = 1.0;
+            cell_style.flex_basis = Length::Definite(DefiniteLength::Fraction(0.0));
+        }
+        TrackSpec::AdaptiveMin(min) => {
+            cell_style.min_size.width = Length::from(px(min));
+            cell_style.flex_grow = 1.0;
+            cell_style.flex_basis = Length::Definite(DefiniteLength::Fraction(0.0));
+        }
+    }
+    cell_style
+}
+
+/// Convert the children of a grid box that carries an explicit cell
+/// assignment ([`BoxRender::grid_cells`], planned by
+/// `frame_plan::plan_box_like`) into row/cell wrapper Groups.
+///
+/// The assignment holds one 0-based cell per child, aligned with
+/// `render.children` (overlay children consume no cell and were excluded at
+/// plan time — the same set `hoist_overlays` removes, so the alignment
+/// holds here). Rows emit in order `0..=max row`; a row emits cells
+/// `0..=max occupied column` of that row: interior gaps render as EMPTY
+/// cell Groups carrying their track sizing (a child declared at column 3
+/// needs columns 1-2 to hold their track widths), while trailing empty
+/// cells are omitted (nothing places there — an all-auto last row stays
+/// short, exactly like the chunked emit). Rows with no child at all (a
+/// child declared several rows down) emit as empty row Groups so the
+/// declared row position holds; like CSS implicit tracks they collapse to
+/// zero height, separated by the box-level `row_gap`.
+///
+/// Cell path scheme: an occupied cell is `{path}/cell:{child index}` (the
+/// same convention as the chunked emit — the cell wrapping child N is
+/// `cell:N`); an empty interior cell is `{path}/cell:{row}:{col}`. Row
+/// groups are `{path}/row:{row index}`. A child that fails conversion
+/// keeps its cell as an empty Group (the same totality guard as the
+/// chunked emit).
+fn grid_placed_children_to_proto(
+    render: &NodeRender,
+    layout: &BoxRender,
+    cells: &[GridCell],
+    opacity: f32,
+    colors: ConvertColors,
+) -> Vec<ProtoNode> {
+    let row_count = cells.iter().map(|c| c.row).max().map_or(0, |m| m + 1);
+    let mut rows = Vec::new();
+    for row in 0..row_count {
+        let mut row_style = base_style();
+        row_style.display = Display::Flex;
+        row_style.flex_direction = FlexDirection::Row;
+        // Production row div: `.flex().flex_row().flex_shrink(0.0)` plus
+        // `gap_x(col_gap)` (legacy Div emitter, removed); base_style
+        // already disables shrinking.
+        if let Some(col_gap) = layout.col_gap {
+            row_style.gap.width = DefiniteLength::from(px(col_gap));
+        }
+        // The children occupying this row and its last occupied column.
+        let row_children: Vec<usize> = cells
+            .iter()
+            .enumerate()
+            .filter(|(_, cell)| cell.row == row)
+            .map(|(index, _)| index)
+            .collect();
+        let max_col = row_children.iter().map(|&i| cells[i].col).max();
+        let mut cell_nodes = Vec::new();
+        if let Some(max_col) = max_col {
+            for col in 0..=max_col {
+                // Track lookup by column — the track list repeats per row;
+                // the `unwrap_or` is the same totality guard the chunked
+                // emit uses for hand-built plans.
+                let track = layout.columns.get(col).copied().unwrap_or(TrackSpec::Fill);
+                let cell_style = grid_cell_style(track);
+                match row_children.iter().find(|&&i| cells[i].col == col) {
+                    Some(&index) => {
+                        let children = plan_to_proto_with_colors(
+                            &render.children[index],
+                            &ParentCtx::Grid,
+                            opacity,
+                            colors,
+                        )
+                        .into_iter()
+                        .collect();
+                        cell_nodes.push(ProtoNode::Group(ProtoGroup {
+                            path: format!("{}/cell:{}", render.node_path, index),
+                            style: cell_style,
+                            children,
+                        }));
+                    }
+                    None => {
+                        // Interior gap: an empty cell holding its track size.
+                        cell_nodes.push(ProtoNode::Group(ProtoGroup {
+                            path: format!("{}/cell:{}:{}", render.node_path, row, col),
+                            style: cell_style,
+                            children: Vec::new(),
+                        }));
+                    }
+                }
+            }
+        }
+        rows.push(ProtoNode::Group(ProtoGroup {
+            path: format!("{}/row:{}", render.node_path, row),
+            style: row_style,
+            children: cell_nodes,
         }));
     }
     rows
@@ -4614,6 +4736,7 @@ mod tests {
                 columns: vec![],
                 row_gap: None,
                 col_gap: None,
+                grid_cells: None,
             }),
             stack: None,
             children: vec![],
@@ -4912,6 +5035,7 @@ mod tests {
                 columns: vec![],
                 row_gap: None,
                 col_gap: None,
+                grid_cells: None,
             }),
             stack: None,
             children: vec![NodePlan::Node(label)],
@@ -5263,6 +5387,7 @@ mod tests {
                 columns: vec![],
                 row_gap: None,
                 col_gap: None,
+                grid_cells: None,
             }),
             stack: None,
             children,
@@ -6030,6 +6155,7 @@ mod tests {
                 columns: vec![],
                 row_gap: None,
                 col_gap: None,
+                grid_cells: None,
             }),
             stack: None,
             children: vec![],
@@ -6062,6 +6188,7 @@ mod tests {
                 columns: vec![],
                 row_gap: None,
                 col_gap: None,
+                grid_cells: None,
             }),
             stack: None,
             children: vec![],
@@ -6192,6 +6319,211 @@ mod tests {
             panic!("cell child must be a box")
         };
         assert_eq!(child.path, "root/grid/c1");
+    }
+
+    #[test]
+    fn grid_placed_conversion_emits_rows_cells_and_interior_gaps() {
+        // Five children over three tracks with an explicit assignment:
+        // c2 declared at (row 0, col 2) leaves an interior gap at column 1;
+        // c3 declared at (row 2, col 1) leaves row 1 empty and a gap at
+        // row 2 column 0; row 3 omits its trailing empty cell.
+        let children = (1..=5)
+            .map(|i| {
+                NodePlan::Node(box_plan(
+                    &format!("root/grid/c{i}"),
+                    10.0,
+                    10.0,
+                    Layout::Column,
+                    None,
+                    vec![],
+                ))
+            })
+            .collect();
+        let mut grid = box_plan("root/grid", 500.0, 200.0, Layout::Grid, None, children);
+        {
+            let l = grid.layout.as_mut().unwrap();
+            l.columns = vec![
+                TrackSpec::Fixed(160.0),
+                TrackSpec::Fill,
+                TrackSpec::AdaptiveMin(120.0),
+            ];
+            l.row_gap = Some(8.0);
+            l.col_gap = Some(4.0);
+            l.grid_cells = Some(vec![
+                GridCell { row: 0, col: 0 }, // c1
+                GridCell { row: 0, col: 2 }, // c2 declared at column 3
+                GridCell { row: 2, col: 1 }, // c3 declared at row 3, column 2
+                GridCell { row: 3, col: 0 }, // c4
+                GridCell { row: 3, col: 1 }, // c5
+            ]);
+        }
+        let Some(ProtoNode::Box(b)) = plan_to_proto_in(&NodePlan::Node(grid), &col_parent(), 1.0)
+        else {
+            panic!("grid must convert")
+        };
+        // The grid box keeps the row_gap as its column gap.
+        assert_eq!(b.style.gap.height, DefiniteLength::from(px(8.0)));
+        // Four row groups: rows 0..=3 (row 1 empty but present).
+        assert_eq!(b.children.len(), 4);
+        fn row(b: &ProtoBox, i: usize) -> &ProtoGroup {
+            let ProtoNode::Group(g) = &b.children[i] else {
+                panic!("row wrapper must be a Group")
+            };
+            g
+        }
+        fn cell(row: &ProtoGroup, i: usize) -> &ProtoGroup {
+            let ProtoNode::Group(g) = &row.children[i] else {
+                panic!("cell wrapper must be a Group")
+            };
+            g
+        }
+        assert_eq!(row(&b, 0).path, "root/grid/row:0");
+        assert_eq!(row(&b, 1).path, "root/grid/row:1");
+        assert_eq!(row(&b, 2).path, "root/grid/row:2");
+        assert_eq!(row(&b, 3).path, "root/grid/row:3");
+        // Row 0: [c1, EMPTY gap, c2] — the gap keeps its track sizing.
+        assert_eq!(row(&b, 0).children.len(), 3);
+        assert_eq!(row(&b, 0).style.gap.width, DefiniteLength::from(px(4.0)));
+        let c0 = cell(row(&b, 0), 0);
+        assert_eq!(c0.path, "root/grid/cell:0");
+        assert_eq!(c0.style.size.width, Length::from(px(160.0)));
+        let gap = cell(row(&b, 0), 1);
+        assert_eq!(gap.path, "root/grid/cell:0:1");
+        assert!(gap.children.is_empty(), "gap cell must be empty");
+        assert_eq!(gap.style.flex_grow, 1.0, "gap keeps the fill track");
+        let c2 = cell(row(&b, 0), 2);
+        assert_eq!(c2.path, "root/grid/cell:1");
+        assert_eq!(c2.style.min_size.width, Length::from(px(120.0)));
+        // Row 1: no child declared there — an empty row group.
+        assert!(
+            row(&b, 1).children.is_empty(),
+            "empty row must emit no cells"
+        );
+        // Row 2: [EMPTY gap, c3] — gap at column 0 keeps the fixed track.
+        assert_eq!(row(&b, 2).children.len(), 2);
+        let gap0 = cell(row(&b, 2), 0);
+        assert_eq!(gap0.path, "root/grid/cell:2:0");
+        assert!(gap0.children.is_empty());
+        assert_eq!(gap0.style.size.width, Length::from(px(160.0)));
+        let c3 = cell(row(&b, 2), 1);
+        assert_eq!(c3.path, "root/grid/cell:2");
+        assert_eq!(c3.style.flex_grow, 1.0);
+        // Row 3: [c4, c5] — the trailing empty column 3 cell is omitted.
+        assert_eq!(row(&b, 3).children.len(), 2);
+        assert_eq!(cell(row(&b, 3), 0).path, "root/grid/cell:3");
+        assert_eq!(cell(row(&b, 3), 1).path, "root/grid/cell:4");
+        // Occupied cells hold their converted children.
+        let ProtoNode::Box(child) = &c0.children[0] else {
+            panic!("cell child must be a box")
+        };
+        assert_eq!(child.path, "root/grid/c1");
+    }
+
+    #[test]
+    fn grid_placed_conversion_falls_back_when_the_assignment_is_misaligned() {
+        // Defensive totality: a hand-built plan whose assignment does not
+        // align with the child list keeps the source-order chunking.
+        let children = (1..=3)
+            .map(|i| {
+                NodePlan::Node(box_plan(
+                    &format!("root/grid/c{i}"),
+                    10.0,
+                    10.0,
+                    Layout::Column,
+                    None,
+                    vec![],
+                ))
+            })
+            .collect();
+        let mut grid = box_plan("root/grid", 500.0, 200.0, Layout::Grid, None, children);
+        {
+            let l = grid.layout.as_mut().unwrap();
+            l.columns = vec![TrackSpec::Fill, TrackSpec::Fill];
+            l.grid_cells = Some(vec![GridCell { row: 0, col: 0 }]); // wrong length
+        }
+        let Some(ProtoNode::Box(b)) = plan_to_proto_in(&NodePlan::Node(grid), &col_parent(), 1.0)
+        else {
+            panic!("grid must convert")
+        };
+        // Legacy chunking: three children over two columns -> rows (0,2),
+        // (2,1) with the child-index cell paths.
+        assert_eq!(b.children.len(), 2);
+        let ProtoNode::Group(row0) = &b.children[0] else {
+            panic!()
+        };
+        assert_eq!(row0.path, "root/grid/row:0");
+        assert_eq!(row0.children.len(), 2);
+        let ProtoNode::Group(row1) = &b.children[1] else {
+            panic!()
+        };
+        assert_eq!(row1.path, "root/grid/row:2");
+        assert_eq!(row1.children.len(), 1);
+    }
+
+    #[test]
+    fn grid_span_end_to_end_plan_and_convert() {
+        use super::super::eval::support::{constructed_frame, example_project, parse_node};
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let mut frame = constructed_frame();
+        let mut root = frame.root.clone();
+        root.children = vec![parse_node(
+            r#"{ "id": "grid", "type": "container",
+                 "props": { "container": { "layout": "grid",
+                     "columns": [ { "track": "fixed", "value": 100 },
+                                  { "track": "fill" } ] } },
+                 "children": [
+                     { "id": "a", "type": "container" },
+                     { "id": "b", "type": "container",
+                       "props": { "container": { "span": [2, 1] } } },
+                     { "id": "c", "type": "container" }
+                 ] }"#,
+        )];
+        frame.root = root;
+        let ctx = EvalContext::new(&workspace, &themes, "constructed.frame.json", &frame, None);
+        let mut diags = super::super::diagnostics::RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "p", &mut diags);
+        let (plan, _overlays) = hoist_overlays(plan);
+        // Find the planned grid and convert it.
+        let NodePlan::Node(root_render) = &plan else {
+            panic!("root must plan")
+        };
+        let NodePlan::Node(grid_render) = &root_render.children[0] else {
+            panic!("grid must plan")
+        };
+        let Some(ProtoNode::Box(grid_box)) = plan_to_proto_in(
+            &NodePlan::Node(grid_render.clone()),
+            &ParentCtx::Viewport,
+            1.0,
+        ) else {
+            panic!("grid must convert")
+        };
+        // Assignment: b claims (0,1) first; a flows to (0,0); c to (1,0).
+        // Row 0: [a, b]; row 1: [c] with the trailing cell omitted.
+        assert_eq!(grid_box.children.len(), 2);
+        let ProtoNode::Group(row0) = &grid_box.children[0] else {
+            panic!()
+        };
+        assert_eq!(row0.path, "root/grid/row:0");
+        assert_eq!(row0.children.len(), 2);
+        let ProtoNode::Group(row1) = &grid_box.children[1] else {
+            panic!()
+        };
+        assert_eq!(row1.path, "root/grid/row:1");
+        assert_eq!(row1.children.len(), 1);
+        // Occupied cells keep the child-index path convention.
+        let ProtoNode::Group(cell0) = &row0.children[0] else {
+            panic!()
+        };
+        assert_eq!(cell0.path, "root/grid/cell:0");
+        let ProtoNode::Group(cell1) = &row0.children[1] else {
+            panic!()
+        };
+        assert_eq!(cell1.path, "root/grid/cell:1");
+        let ProtoNode::Group(cell2) = &row1.children[0] else {
+            panic!()
+        };
+        assert_eq!(cell2.path, "root/grid/cell:2");
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
     }
 
     #[test]

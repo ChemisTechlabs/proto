@@ -403,6 +403,17 @@
             }
           ]
         },
+        "span": {
+          "description": "Explicit grid cell placement `[col, row]` (1-based; null/omitted = auto for that axis); only valid inside a `layout: \"grid\"` parent.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_GridSpan"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "variant": {
           "description": "Typed look, mapped to theme tokens by the renderer.",
           "anyOf": [
@@ -640,6 +651,17 @@
           "anyOf": [
             {
               "$ref": "#/$defs/Prop_Scroll"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "span": {
+          "description": "Explicit grid cell placement `[col, row]` (1-based; null/omitted = auto for that axis); only valid inside a `layout: \"grid\"` parent.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_GridSpan"
             },
             {
               "type": "null"
@@ -939,6 +961,17 @@
           "anyOf": [
             {
               "$ref": "#/$defs/Prop_Scroll"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "span": {
+          "description": "Explicit grid cell placement `[col, row]` (1-based; null/omitted = auto for that axis); only valid inside a `layout: \"grid\"` parent.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_GridSpan"
             },
             {
               "type": "null"
@@ -1260,6 +1293,16 @@
       "additionalProperties": false,
       "required": ["size", "visible"]
     },
+    "GridSpan": {
+      "description": "Explicit grid cell placement `[col, row]` (1-based); a null or omitted element is auto for that axis. Only valid inside a `layout: \"grid\"` parent.",
+      "type": "array",
+      "items": {
+        "type": ["integer", "null"],
+        "minimum": 1
+      },
+      "maxItems": 2,
+      "minItems": 1
+    },
     "GridTrack": {
       "description": "One grid track: `{ \"track\": \"fill\" }`, `{ \"track\": \"fixed\", \"value\": 120 }`,\n`{ \"track\": \"adaptive\", \"min\": 140 }`.",
       "oneOf": [
@@ -1387,6 +1430,17 @@
           "anyOf": [
             {
               "$ref": "#/$defs/Prop_Point"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "span": {
+          "description": "Explicit grid cell placement `[col, row]` (1-based; null/omitted = auto for that axis); only valid inside a `layout: \"grid\"` parent.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_GridSpan"
             },
             {
               "type": "null"
@@ -1800,6 +1854,17 @@
           "anyOf": [
             {
               "$ref": "#/$defs/Prop_Scroll"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "span": {
+          "description": "Explicit grid cell placement `[col, row]` (1-based; null/omitted = auto for that axis); only valid inside a `layout: \"grid\"` parent.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_GridSpan"
             },
             {
               "type": "null"
@@ -2251,6 +2316,17 @@
         }
       ]
     },
+    "Prop_GridSpan": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/GridSpan"
+        },
+        {
+          "type": "string",
+          "pattern": "^@"
+        }
+      ]
+    },
     "Prop_InputType": {
       "anyOf": [
         {
@@ -2638,6 +2714,17 @@
             }
           ]
         },
+        "span": {
+          "description": "Explicit grid cell placement `[col, row]` (1-based; null/omitted = auto for that axis); only valid inside a `layout: \"grid\"` parent.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_GridSpan"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "value": {
           "description": "Payload written into state when selected.",
           "$ref": "#/$defs/Prop_string"
@@ -2885,6 +2972,17 @@
             }
           ]
         },
+        "span": {
+          "description": "Explicit grid cell placement `[col, row]` (1-based; null/omitted = auto for that axis); only valid inside a `layout: \"grid\"` parent.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_GridSpan"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "width": {
           "description": "Own width: a sizing composite (mode fixed/fill/hug) or a $size.* token ref.",
           "anyOf": [
@@ -3037,6 +3135,17 @@
           "anyOf": [
             {
               "$ref": "#/$defs/Prop_Measure"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "span": {
+          "description": "Explicit grid cell placement `[col, row]` (1-based; null/omitted = auto for that axis); only valid inside a `layout: \"grid\"` parent.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_GridSpan"
             },
             {
               "type": "null"
@@ -3488,6 +3597,17 @@
             }
           ]
         },
+        "span": {
+          "description": "Explicit grid cell placement `[col, row]` (1-based; null/omitted = auto for that axis); only valid inside a `layout: \"grid\"` parent.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_GridSpan"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "width": {
           "description": "Own width: a sizing composite (mode fixed/fill/hug) or a $size.* token ref.",
           "anyOf": [
@@ -3627,6 +3747,17 @@
             }
           ]
         },
+        "span": {
+          "description": "Explicit grid cell placement `[col, row]` (1-based; null/omitted = auto for that axis); only valid inside a `layout: \"grid\"` parent.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_GridSpan"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "validator": {
           "description": "Optional Rhai validator returning bool; drives the `invalid`\nstate. Written `fn:name`: the `fn:` prefix marks a function\nreference, distinct from the bare fn names used in `events`\nand from `@path` state refs.",
           "anyOf": [
@@ -3720,6 +3851,17 @@
           "anyOf": [
             {
               "$ref": "#/$defs/Prop_Token"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "span": {
+          "description": "Explicit grid cell placement `[col, row]` (1-based; null/omitted = auto for that axis); only valid inside a `layout: \"grid\"` parent.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prop_GridSpan"
             },
             {
               "type": "null"

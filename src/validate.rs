@@ -65,9 +65,25 @@
 //!
 //! **Parent-context rules.** `columns` is required when a box has
 //! `layout: "grid"`; `position` (stack placement) is only valid inside a
-//! `layout: "stack"` parent; `wrap` is only valid on `row`/`column` layouts;
+//! `layout: "stack"` parent; `span` (grid cell placement) is only valid
+//! inside a `layout: "grid"` parent, never on an `overlay` (it escapes the
+//! flow) and never combined with `repeat` (every instance would claim the
+//! same cell); `wrap` is only valid on `row`/`column` layouts;
 //! radios of one group bind the same state path (docs/ir-primitives.md).
 //! Context checks skip silently when the parent layout is a hole/ref.
+//!
+//! **Grid span checks.** For a statically-`grid` box with a statically-known
+//! track list, every direct child's literal `span` is checked against the
+//! declared tracks: a column beyond the track count, a cell another child's
+//! explicit span already claimed, a row claimed by more children than there
+//! are columns, and any span at all on an auto-fit grid (a single adaptive
+//! track — its column count resolves from the available width at layout
+//! time) are hard errors. The checks run the same placement algorithm the
+//! renderer uses ([`assign_grid_cells`]), over the declared child list —
+//! visibility-blind (a `visible` prop is runtime state) and excluding
+//! overlay children (they escape the flow and consume no cell). Spans
+//! holding a hole/ref are unresolved at validation time: the checks skip
+//! them and the renderer resolves them at render time.
 //!
 //! **Instance geometry.** `class`, `style`, `states` and `bindings` of an
 //! instance already merge onto the component root (docs/ir-components.md); the
@@ -129,7 +145,8 @@ use crate::document::{
 };
 use crate::node::{Node, NodePatch, NodeType, SelectOptions, StateLayer};
 use crate::primitives::{
-    Layout, PrimitiveProps, Props, Spacing, StackPosition, Token, accepted_props, is_geometry_prop,
+    GridRejectionReason, GridSpan, GridTrack, Layout, PrimitiveProps, Props, Spacing,
+    StackPosition, Token, accepted_props, assign_grid_cells, is_geometry_prop,
 };
 use crate::prop_schema::{ScalarKind, TypeExpr};
 use crate::style::Style;
@@ -2231,6 +2248,9 @@ struct BoxBlock<'a> {
     layout: Option<Layout>,
     wrap: Option<bool>,
     columns_present: bool,
+    /// The declared track list, when statically known (a literal value;
+    /// holes/refs read as `None`).
+    columns_value: Option<&'a [GridTrack]>,
     position: Option<&'a StackPosition>,
     gap: Option<&'a Token>,
     row_gap: Option<&'a Token>,
@@ -2250,6 +2270,10 @@ fn box_block(props: &PrimitiveProps) -> Option<BoxBlock<'_>> {
                     _ => None,
                 },
                 columns_present: $p.columns.is_some(),
+                columns_value: match &$p.columns {
+                    Some(Prop::Value(v)) => Some(v.as_slice()),
+                    _ => None,
+                },
                 position: match &$p.position {
                     Some(Prop::Value(v)) => Some(v),
                     _ => None,
@@ -2437,6 +2461,7 @@ impl<'a, 'e> Walker<'a, 'e> {
                 let requires_label = primitive.is_interactive();
                 self.check_a11y(node, path, requires_label);
                 self.check_box_props(node, path, parent);
+                self.check_span_prop(node, path, parent);
                 // Event names against the per-primitive contract (B3).
                 self.check_event_contract(node, primitive, path);
             }
@@ -2460,6 +2485,10 @@ impl<'a, 'e> Walker<'a, 'e> {
         }
 
         self.collect_radio(node, resolved, path);
+
+        // Grid child placement of this node's direct children (when the node
+        // is a statically-grid box with a statically-known track list).
+        self.check_grid_child_spans(node, resolved, path);
 
         // `node.class` against the frame's class declarations (frame bodies
         // only; a registry body's classes resolve at the using frame).
@@ -2652,6 +2681,172 @@ impl<'a, 'e> Walker<'a, 'e> {
         {
             self.id_refs
                 .push((path.to_vec(), anchor.clone(), "overlay `anchor`"));
+        }
+    }
+
+    /// Parent-context and combination rules of the `span` prop
+    /// (docs/ir-primitives.md, "Grid child placement"): only inside a
+    /// `layout: "grid"` parent, never on an `overlay` (it escapes the flow
+    /// and consumes no cell), never combined with `repeat` (every instance
+    /// would claim the same cell). Every primitive accepts the prop — a grid
+    /// child can be a leaf. A span holding a hole/ref is unresolved at
+    /// validation time: the checks skip it (the renderer resolves it at
+    /// render time).
+    fn check_span_prop(&mut self, node: &Node, path: &[String], parent: ParentCtx) {
+        let Props::Primitive(pp) = &node.props else {
+            return;
+        };
+        let Some(Prop::Value(_)) = pp.span_prop() else {
+            return;
+        };
+        if matches!(pp, PrimitiveProps::Overlay(_)) {
+            self.error(
+                path,
+                IrErrorKind::BadData,
+                "prop `span` is not valid on an `overlay` node: overlays escape the flow and consume no grid cell",
+            );
+            return;
+        }
+        if node.repeat.is_some() {
+            self.error(
+                path,
+                IrErrorKind::BadData,
+                "prop `span` cannot be combined with `repeat`: every instance would claim the same cell",
+            );
+        }
+        match parent {
+            ParentCtx::Layout(Layout::Grid) => {}
+            ParentCtx::Layout(layout) => {
+                self.error(
+                    path,
+                    IrErrorKind::BadData,
+                    format!(
+                        "prop `span` is only valid inside a `layout: \"grid\"` parent, found `{}`",
+                        layout_name(layout)
+                    ),
+                );
+            }
+            ParentCtx::Root => {
+                self.error(
+                    path,
+                    IrErrorKind::BadData,
+                    "prop `span` is only valid inside a `layout: \"grid\"` parent; the body root has no parent",
+                );
+            }
+            ParentCtx::Unknown => {}
+        }
+    }
+
+    /// Whether a direct child of a grid consumes a cell: overlays escape the
+    /// flow (hoisted out of the plan tree before conversion) and consume
+    /// none — the same set `hoist_overlays` removes at render time. A
+    /// component instance consumes a cell unless its root is an overlay.
+    fn consumes_grid_cell(&self, child: &Node) -> bool {
+        match self.scope.resolve(&child.kind) {
+            Some(Target::Primitive(NodeType::Overlay)) => false,
+            Some(Target::Component(component)) => !matches!(
+                self.scope.resolve(&component.root.kind),
+                Some(Target::Primitive(NodeType::Overlay))
+            ),
+            _ => true,
+        }
+    }
+
+    /// Hard-error checks of the direct children's literal `span` values
+    /// against a statically-`grid` parent's declared track list
+    /// (docs/ir-primitives.md, "Grid child placement"): out-of-range
+    /// columns, cells claimed by another child's explicit span, rows claimed
+    /// by more children than there are columns, and any span on an auto-fit
+    /// grid (a single adaptive track — its column count resolves from the
+    /// available width at layout time, so span can be neither validated nor
+    /// honored there).
+    ///
+    /// The checks run the same placement algorithm the renderer uses
+    /// ([`assign_grid_cells`]) over the declared child list: visibility-blind
+    /// (a `visible` prop is runtime state) and excluding overlay children.
+    /// Children whose span holds a hole/ref skip (unresolved at validation
+    /// time); a missing or unresolved `columns` list skips too (absent
+    /// `columns` on a grid is already a `MissingRequiredProp` error).
+    fn check_grid_child_spans(
+        &mut self,
+        node: &'a Node,
+        resolved: Option<Target>,
+        path: &mut Vec<String>,
+    ) {
+        let Some(Target::Primitive(_)) = resolved else {
+            return;
+        };
+        let Props::Primitive(pp) = &node.props else {
+            return;
+        };
+        let Some(block) = box_block(pp) else {
+            return;
+        };
+        if block.layout != Some(Layout::Grid) {
+            return;
+        }
+        let Some(tracks) = block.columns_value else {
+            return;
+        };
+
+        // The consuming children's literal spans, aligned with their index
+        // in `node.children`.
+        let mut spans: Vec<Option<GridSpan>> = Vec::new();
+        let mut owners: Vec<usize> = Vec::new();
+        for (i, child) in node.children.iter().enumerate() {
+            if !self.consumes_grid_cell(child) {
+                continue;
+            }
+            let span = match &child.props {
+                Props::Primitive(cpp) => match cpp.span_prop() {
+                    Some(Prop::Value(span)) => Some(*span),
+                    _ => None,
+                },
+                Props::Component(_) => None,
+            };
+            spans.push(span);
+            owners.push(i);
+        }
+
+        // Auto-fit grid: the column count is width-derived, not static.
+        if matches!(tracks, [GridTrack::Adaptive { .. }]) {
+            for (k, span) in spans.iter().enumerate() {
+                if span.is_some() {
+                    path.push(node.children[owners[k]].id.clone());
+                    self.error(
+                        path,
+                        IrErrorKind::BadData,
+                        "prop `span` is not valid on an auto-fit grid (a single adaptive track): the column count resolves from the available width at layout time",
+                    );
+                    path.pop();
+                }
+            }
+            return;
+        }
+
+        let assignment = assign_grid_cells(&spans, tracks.len());
+        for rejection in &assignment.rejected {
+            let child = &node.children[owners[rejection.child]];
+            let span = spans[rejection.child].expect("a rejected child declared a span");
+            let message = match rejection.reason {
+                GridRejectionReason::ColumnOutOfRange => format!(
+                    "span column {} exceeds the grid's {} declared column(s)",
+                    span.col.unwrap_or(0),
+                    tracks.len()
+                ),
+                GridRejectionReason::CellAlreadyClaimed => format!(
+                    "span [{}, {}] conflicts with another child's explicit span: the cell is already claimed",
+                    span.col.unwrap_or(0),
+                    span.row.unwrap_or(0)
+                ),
+                GridRejectionReason::RowFull => format!(
+                    "span row {} is already fully occupied by earlier children",
+                    span.row.unwrap_or(0)
+                ),
+            };
+            path.push(child.id.clone());
+            self.error(path, IrErrorKind::BadData, message);
+            path.pop();
         }
     }
 
@@ -4612,6 +4807,257 @@ mod tests {
         ))
         .unwrap_err();
         assert_message(&errors, "the body root has no parent");
+    }
+
+    // -- grid child placement (`span`) -------------------------------------
+
+    #[test]
+    fn span_is_only_valid_inside_a_grid_parent() {
+        // Outside a grid parent.
+        let errors = validate(&frame_with_root(
+            r#"{ "id": "root", "type": "page", "children": [
+                    { "id": "c", "type": "container", "props": { "container": { "layout": "column" } },
+                      "children": [
+                          { "id": "kid", "type": "container",
+                            "props": { "container": { "span": [1, 1] } } }
+                      ] }
+               ] }"#,
+        ))
+        .unwrap_err();
+        assert_message(
+            &errors,
+            "prop `span` is only valid inside a `layout: \"grid\"` parent",
+        );
+
+        // Inside a grid parent: valid — on a box child and on a leaf child
+        // (every primitive accepts the prop), null element included.
+        validate(&frame_with_root(
+            r#"{ "id": "root", "type": "page", "children": [
+                    { "id": "g", "type": "container", "props": { "container": { "layout": "grid",
+                      "columns": [ { "track": "fill" }, { "track": "fill" } ] } },
+                      "children": [
+                          { "id": "kid", "type": "container",
+                            "props": { "container": { "span": [2, 1] } } },
+                          { "id": "leaf", "type": "text",
+                            "props": { "text": { "content": "x", "span": [null, 2] } } }
+                      ] }
+               ] }"#,
+        ))
+        .unwrap_or_else(|e| panic!("{e:#?}"));
+
+        // On the body root: no parent exists.
+        let errors = validate(&frame_with_root(
+            r#"{ "id": "root", "type": "page",
+                  "props": { "page": { "span": [1, 1] } } }"#,
+        ))
+        .unwrap_err();
+        assert_message(&errors, "the body root has no parent");
+    }
+
+    #[test]
+    fn span_on_an_overlay_or_with_repeat_is_an_error() {
+        // Overlay: escapes the flow, consumes no grid cell.
+        let errors = validate(&frame_with_root(
+            r#"{ "id": "root", "type": "page", "children": [
+                    { "id": "g", "type": "container", "props": { "container": { "layout": "grid",
+                      "columns": [ { "track": "fill" } ] } },
+                      "children": [
+                          { "id": "ov", "type": "overlay",
+                            "props": { "overlay": { "span": [1, 1] } } }
+                      ] }
+               ] }"#,
+        ))
+        .unwrap_err();
+        assert_message(&errors, "prop `span` is not valid on an `overlay` node");
+
+        // Repeat: every instance would claim the same cell.
+        let errors = validate(&frame_with_root(
+            r#"{ "id": "root", "type": "page", "children": [
+                    { "id": "g", "type": "container", "props": { "container": { "layout": "grid",
+                      "columns": [ { "track": "fill" } ] } },
+                      "children": [
+                          { "id": "r", "type": "container",
+                            "props": { "container": { "span": [1, 1] } },
+                            "repeat": { "over": "@data.rows", "as": "row", "key": "id" } }
+                      ] }
+               ] }"#,
+        ))
+        .unwrap_err();
+        assert_message(&errors, "prop `span` cannot be combined with `repeat`");
+    }
+
+    #[test]
+    fn span_out_of_range_and_conflicting_spans_are_hard_errors() {
+        // Column beyond the declared track count.
+        let errors = validate(&frame_with_root(
+            r#"{ "id": "root", "type": "page", "children": [
+                    { "id": "g", "type": "container", "props": { "container": { "layout": "grid",
+                      "columns": [ { "track": "fill" }, { "track": "fill" } ] } },
+                      "children": [
+                          { "id": "kid", "type": "container",
+                            "props": { "container": { "span": [3, 1] } } }
+                      ] }
+               ] }"#,
+        ))
+        .unwrap_err();
+        assert_message(
+            &errors,
+            "span column 3 exceeds the grid's 2 declared column(s)",
+        );
+
+        // Two children claiming the same cell.
+        let errors = validate(&frame_with_root(
+            r#"{ "id": "root", "type": "page", "children": [
+                    { "id": "g", "type": "container", "props": { "container": { "layout": "grid",
+                      "columns": [ { "track": "fill" }, { "track": "fill" } ] } },
+                      "children": [
+                          { "id": "a", "type": "container",
+                            "props": { "container": { "span": [1, 1] } } },
+                          { "id": "b", "type": "container",
+                            "props": { "container": { "span": [1, 1] } } }
+                      ] }
+               ] }"#,
+        ))
+        .unwrap_err();
+        assert_message(&errors, "conflicts with another child's explicit span");
+
+        // A row claimed by more children than the grid has columns.
+        let errors = validate(&frame_with_root(
+            r#"{ "id": "root", "type": "page", "children": [
+                    { "id": "g", "type": "container", "props": { "container": { "layout": "grid",
+                      "columns": [ { "track": "fill" }, { "track": "fill" } ] } },
+                      "children": [
+                          { "id": "a", "type": "container",
+                            "props": { "container": { "span": [null, 1] } } },
+                          { "id": "b", "type": "container",
+                            "props": { "container": { "span": [null, 1] } } },
+                          { "id": "c", "type": "container",
+                            "props": { "container": { "span": [null, 1] } } }
+                      ] }
+               ] }"#,
+        ))
+        .unwrap_err();
+        assert_message(&errors, "span row 1 is already fully occupied");
+
+        // Partial spans that fit around each other: valid.
+        validate(&frame_with_root(
+            r#"{ "id": "root", "type": "page", "children": [
+                    { "id": "g", "type": "container", "props": { "container": { "layout": "grid",
+                      "columns": [ { "track": "fill" }, { "track": "fill" } ] } },
+                      "children": [
+                          { "id": "a", "type": "container",
+                            "props": { "container": { "span": [2, null] } } },
+                          { "id": "b", "type": "container",
+                            "props": { "container": { "span": [null, 2] } } },
+                          { "id": "c", "type": "container" }
+                      ] }
+               ] }"#,
+        ))
+        .unwrap_or_else(|e| panic!("{e:#?}"));
+    }
+
+    #[test]
+    fn span_on_an_auto_fit_grid_is_a_hard_error() {
+        // A single adaptive track resolves its column count from the
+        // available width at layout time: span can be neither validated nor
+        // honored there.
+        let errors = validate(&frame_with_root(
+            r#"{ "id": "root", "type": "page", "children": [
+                    { "id": "g", "type": "container", "props": { "container": { "layout": "grid",
+                      "columns": [ { "track": "adaptive", "min": 120 } ] } },
+                      "children": [
+                          { "id": "kid", "type": "container",
+                            "props": { "container": { "span": [1, 1] } } }
+                      ] }
+               ] }"#,
+        ))
+        .unwrap_err();
+        assert_message(&errors, "prop `span` is not valid on an auto-fit grid");
+
+        // A multi-track list containing an adaptive track is declaration-
+        // authoritative (the column count is the track count): span valid.
+        validate(&frame_with_root(
+            r#"{ "id": "root", "type": "page", "children": [
+                    { "id": "g", "type": "container", "props": { "container": { "layout": "grid",
+                      "columns": [ { "track": "fixed", "value": 160 },
+                                   { "track": "adaptive", "min": 120 } ] } },
+                      "children": [
+                          { "id": "kid", "type": "container",
+                            "props": { "container": { "span": [2, 1] } } }
+                      ] }
+               ] }"#,
+        ))
+        .unwrap_or_else(|e| panic!("{e:#?}"));
+    }
+
+    #[test]
+    fn span_checks_skip_unresolved_spans_and_are_visibility_blind() {
+        // A ref span is unresolved at validation time: the parent-context
+        // and placement checks skip it (the renderer resolves it at render
+        // time). The state var is declared, so the ref itself is in scope.
+        let source = r#"{ "Frame": {
+            "schema_version": "1.0.0", "id": "probe",
+            "theme": { "name": "brand", "mode": "light" },
+            "viewport": { "preset": "desktop" },
+            "state": { "ui.cell": { "type": "string", "default": "[1, 1]" } },
+            "root": { "id": "root", "type": "page", "children": [
+                { "id": "c", "type": "container", "props": { "container": { "layout": "column" } },
+                  "children": [
+                      { "id": "kid", "type": "container",
+                        "props": { "container": { "span": "@ui.cell" } } }
+                  ] }
+            ] }
+        } }"#;
+        validate(&Document::from_json(source).unwrap()).unwrap_or_else(|e| panic!("{e:#?}"));
+
+        // Visibility-blind: a child carrying a `visible` prop still
+        // participates in the conflict checks (visibility is runtime state).
+        let source = r#"{ "Frame": {
+            "schema_version": "1.0.0", "id": "probe",
+            "theme": { "name": "brand", "mode": "light" },
+            "viewport": { "preset": "desktop" },
+            "state": { "ui.hide": { "type": "bool", "default": false } },
+            "root": { "id": "root", "type": "page", "children": [
+                { "id": "g", "type": "container", "props": { "container": { "layout": "grid",
+                  "columns": [ { "track": "fill" } ] } },
+                  "children": [
+                      { "id": "a", "type": "container", "visible": "@ui.hide",
+                        "props": { "container": { "span": [1, 1] } } },
+                      { "id": "b", "type": "container",
+                        "props": { "container": { "span": [1, 1] } } }
+                  ] }
+            ] }
+        } }"#;
+        let errors = validate(&Document::from_json(source).unwrap()).unwrap_err();
+        assert_message(&errors, "conflicts with another child's explicit span");
+    }
+
+    #[test]
+    fn span_is_not_instance_placement_geometry() {
+        // Instance props are IrValue trees, which cannot represent the span
+        // shape's null elements: `span` is not placement geometry, so an
+        // instance prop of that name is rejected unless props_schema
+        // declares it.
+        let source = r#"{ "Frame": {
+            "schema_version": "1.0.0", "id": "probe",
+            "theme": { "name": "brand", "mode": "light" },
+            "viewport": { "preset": "desktop" },
+            "components": {
+                "tag": { "props_schema": { "label": "string" },
+                         "root": { "id": "self", "type": "container" } }
+            },
+            "root": { "id": "root", "type": "page", "children": [
+                { "id": "g", "type": "container", "props": { "container": { "layout": "grid",
+                  "columns": [ { "track": "fill" } ] } },
+                  "children": [
+                      { "id": "inst", "type": "tag",
+                        "props": { "label": "a", "span": [1, 1] } }
+                  ] }
+            ] }
+        } }"#;
+        let errors = validate(&Document::from_json(source).unwrap()).unwrap_err();
+        assert_eq!(errors[0].kind, IrErrorKind::UnknownProp);
+        assert_message(&errors, "instance prop `span`");
     }
 
     #[test]

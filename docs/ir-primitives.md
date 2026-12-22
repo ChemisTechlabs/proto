@@ -94,6 +94,11 @@ primitive of the stated layer:
   `max_height` are accepted by **every** node, leaves included: a `select`,
   `slider`, `text_input` or `image` has to declare its own size, and `style`
   holds no geometry ([ir-styles.md](ir-styles.md) §1).
+- **grid child placement** — `span` is accepted by **every** node, leaves
+  included (a grid child can be a leaf): `[col, row]`, 1-based, a `null` or
+  omitted element auto for that axis; only valid inside a `layout: "grid"`
+  parent (enforced) — semantics and error rules in the `container` section
+  below.
 - **layout / scroll / spacing** — `layout`, `scroll`, `gap`, `padding`,
   `margin`, `align`, `justify`, `columns`, `row_gap`, `col_gap`, `position`,
   `wrap` stay **box-only** (`container`, `overlay`, `button`, `checkbox`,
@@ -132,20 +137,20 @@ nodes** (Flutter's
 props; exporters re-inject wrappers at codegen). Details:
 [ir-styles.md](ir-styles.md).
 
-| prop                   | required                                            | type / valid values                                                                                                                                                     | description                                                                                                   |
-| ---------------------- | --------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
-| `layout`               | no (default `column`)                               | `row \| column \| grid \| stack`                                                                                                                                        | flex/grid/in-flow overlay; target mapping in [ir-styles.md](ir-styles.md)                                     |
-| `scroll`               | no (default `none`)                                 | `none \| vertical \| horizontal \| both`                                                                                                                                | canvas draws the scroll itself; scrollbar style in [ir-styles.md](ir-styles.md)                               |
-| `gap`                  | no                                                  | TokenRef `$space.*`                                                                                                                                                     | between children                                                                                              |
-| `padding`              | no                                                  | TokenRef `$space.*` or 1–4 `$space.*` refs                                                                                                                              | inside the box                                                                                                |
-| `margin`               | no                                                  | TokenRef `$space.*` or 1–4 `$space.*` refs                                                                                                                              | outer spacing; margin-box semantics, no collapsing/auto ([ir-styles.md](ir-styles.md) §1)                     |
-| `align`                | no                                                  | `start \| center \| end \| stretch`                                                                                                                                     | cross axis                                                                                                    |
-| `justify`              | no                                                  | `start \| center \| end \| between \| around`                                                                                                                           | main axis                                                                                                     |
-| `wrap`                 | no (default `false`)                                | bool                                                                                                                                                                    | wrap children onto multiple lines/columns; valid only on `row`/`column` layouts (enforced)                    |
-| `width` / `height`     | no                                                  | `{ "mode": "fixed", "value": n }` \| `{ "mode": "fill" }` \| `{ "mode": "hug" }`, or a `$size.*` ref                                                                    | own sizing; same enum for parent and children                                                                 |
-| `min/max_width/height` | no                                                  | TokenRef or number                                                                                                                                                      | constraints                                                                                                   |
-| `position`             | no                                                  | `{ "anchor"?: id, "offset"?: { "x": n, "y": n } }`                                                                                                                      | only inside a parent `layout: "stack"` (enforced); `anchor` optional — absent means the default center anchor |
-| grid props             | `columns` required when `layout: "grid"` (enforced) | `columns: [track...]`, `row_gap`, `col_gap`; child `span: (col, row)` **planned — not yet implemented** (no src support; product decision pending: implement vs remove) | track = `fixed` value \| `fill` \| `adaptive` (SwiftUI `GridItem` styles); column-count resolution below      |
+| prop                   | required                                            | type / valid values                                                                                  | description                                                                                                   |
+| ---------------------- | --------------------------------------------------- | ---------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| `layout`               | no (default `column`)                               | `row \| column \| grid \| stack`                                                                     | flex/grid/in-flow overlay; target mapping in [ir-styles.md](ir-styles.md)                                     |
+| `scroll`               | no (default `none`)                                 | `none \| vertical \| horizontal \| both`                                                             | canvas draws the scroll itself; scrollbar style in [ir-styles.md](ir-styles.md)                               |
+| `gap`                  | no                                                  | TokenRef `$space.*`                                                                                  | between children                                                                                              |
+| `padding`              | no                                                  | TokenRef `$space.*` or 1–4 `$space.*` refs                                                           | inside the box                                                                                                |
+| `margin`               | no                                                  | TokenRef `$space.*` or 1–4 `$space.*` refs                                                           | outer spacing; margin-box semantics, no collapsing/auto ([ir-styles.md](ir-styles.md) §1)                     |
+| `align`                | no                                                  | `start \| center \| end \| stretch`                                                                  | cross axis                                                                                                    |
+| `justify`              | no                                                  | `start \| center \| end \| between \| around`                                                        | main axis                                                                                                     |
+| `wrap`                 | no (default `false`)                                | bool                                                                                                 | wrap children onto multiple lines/columns; valid only on `row`/`column` layouts (enforced)                    |
+| `width` / `height`     | no                                                  | `{ "mode": "fixed", "value": n }` \| `{ "mode": "fill" }` \| `{ "mode": "hug" }`, or a `$size.*` ref | own sizing; same enum for parent and children                                                                 |
+| `min/max_width/height` | no                                                  | TokenRef or number                                                                                   | constraints                                                                                                   |
+| `position`             | no                                                  | `{ "anchor"?: id, "offset"?: { "x": n, "y": n } }`                                                   | only inside a parent `layout: "stack"` (enforced); `anchor` optional — absent means the default center anchor |
+| grid props             | `columns` required when `layout: "grid"` (enforced) | `columns: [track...]`, `row_gap`, `col_gap`; child `span: [col, row]` (placement semantics below)    | track = `fixed` value \| `fill` \| `adaptive` (SwiftUI `GridItem` styles); column-count resolution below      |
 
 Stacking order is **tree order** everywhere (GPUI paints later siblings above;
 Flutter `Stack` by index; SwiftUI by order). No `z_index`.
@@ -171,6 +176,58 @@ the rendered column count resolves from it as follows:
   contributes its `min` as that cell's min-width, so three adaptive tracks
   render three columns when the width allows; on a narrower width the cells
   honor their min-widths and the box clips or overflows per its `scroll`.
+
+**Grid child placement (`span`).** A child of a `layout: "grid"` box may declare
+`span: [col, row]` — a 1–2 element array of 1-based integers; a `null` or
+omitted element is auto for that axis. `"span": [2, 1]` places the child in
+column 2, row 1; `"span": [null, 2]` auto-places the column and fixes row 2;
+`"span": [3]` fixes column 3 and auto-places the row. Every primitive accepts
+the prop (a grid child can be a leaf). Malformed shapes (wrong arity,
+non-integer or non-positive elements, a non-array value) are parse errors.
+
+Placement runs in three passes, so explicit claims always win over auto flow
+regardless of source order:
+
+1. **Fully explicit** spans (both axes fixed) claim their declared cell, in
+   source order.
+2. **Partial** spans (exactly one axis fixed) take the first free cell
+   satisfying their fixed axis, in source order: a fixed column takes the
+   earliest row with that column free; a fixed row takes the first free column
+   in that row.
+3. Every remaining child auto-flows into the first free cell in row-major order.
+
+Rows are implicit and unbounded — placement extends the grid downward, and auto
+flow never runs out of cells. Cells no child occupies render as empty tracks:
+interior gaps keep their track sizing, trailing empty cells are not rendered,
+and fully empty rows collapse to zero height (like CSS implicit tracks). A child
+with `visible: false` consumes no cell at render time, and an `overlay` child
+never does (it escapes the flow).
+
+**Error rules — hard load/validation errors, no fallback, no overlap:**
+
+- `span` outside a `layout: "grid"` parent (the body root included);
+- `span` on an `overlay` node (overlays escape the flow and consume no cell);
+- `span` combined with `repeat` on the same node (every instance would claim the
+  same cell);
+- a column beyond the grid's declared track count;
+- two children whose explicit spans claim the same cell, or a row claimed by
+  more children than the grid has columns;
+- any `span` on an **auto-fit grid** (a single adaptive track): its column count
+  resolves from the available width at layout time, so span can be neither
+  validated nor honored there. A multi-track list containing an adaptive track
+  is declaration-authoritative (the column count is the track count) and accepts
+  `span`.
+
+The checks run the same placement algorithm the renderer uses
+(`assign_grid_cells` in `src/primitives.rs`) over the declared child list. They
+are **visibility-blind** (a `visible` prop is runtime state: a hidden child
+still participates in the static conflict checks) and skip spans holding a
+hole/ref (unresolved at validation time; the renderer resolves them at render
+time and diagnoses — never silently misplaces — any it cannot honor). `span` is
+not component-instance placement geometry: instance props are untyped value
+trees, which cannot represent the shape's null elements, so an instance prop
+named `span` is rejected unless the component declares it in `props_schema`; the
+null element form is available in literal typed props only.
 
 ### `text` — leaf
 

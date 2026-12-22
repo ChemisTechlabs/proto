@@ -407,7 +407,8 @@
               "type": "container",
               "props": {
                 "container": {
-                  "padding": "$space.2"
+                  "padding": "$space.2",
+                  "span": [3, 1]
                 }
               },
               "style": {
@@ -435,7 +436,8 @@
               "type": "container",
               "props": {
                 "container": {
-                  "padding": "$space.2"
+                  "padding": "$space.2",
+                  "span": [null, 2]
                 }
               },
               "style": {

@@ -93,6 +93,13 @@ pub enum DiagnosticKind {
     /// A stack child `position` prop outside a `layout: "stack"` parent
     /// (a validation Error; the renderer ignores it).
     MisplacedPosition,
+    /// A grid child `span` the renderer cannot honor: outside a
+    /// declaration-authoritative grid (an auto-fit grid resolves its column
+    /// count at layout time), or a cell/row/column conflict the load-time
+    /// validator could not see (a hole/ref span resolved at render time).
+    /// Load validation rejects literal-span conflicts as hard errors; the
+    /// renderer stays total, diagnoses here and auto-places the child.
+    InvalidGridSpan,
     /// A `dotted` border: GPUI paints solid and dashed borders only; the
     /// border renders dashed.
     UnsupportedBorderStyle,
@@ -155,6 +162,7 @@ impl DiagnosticKind {
             DiagnosticKind::UnsupportedStackAnchor => "unsupported-stack-anchor",
             DiagnosticKind::UnsupportedOverlayAnchor => "unsupported-overlay-anchor",
             DiagnosticKind::MisplacedPosition => "misplaced-position",
+            DiagnosticKind::InvalidGridSpan => "invalid-grid-span",
             DiagnosticKind::UnsupportedBorderStyle => "unsupported-border-style",
             DiagnosticKind::UnsupportedGradientPaint => "unsupported-gradient-paint",
             DiagnosticKind::UnsupportedLayoutProp => "unsupported-layout-prop",

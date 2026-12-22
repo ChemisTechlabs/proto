@@ -15,8 +15,9 @@
 //! ([`super::diagnostics`]) — and plans the frame root inside each board
 //! placement as real structural content: `page`/`container` boxes with
 //! row/column/grid/stack layout, fixed/fill/hug sizing, min/max sizes,
-//! gap/padding/margin, align/justify, stack anchor/offset, and
-//! none/vertical/horizontal/both scrolling with clipping and resolved
+//! gap/padding/margin, align/justify, stack anchor/offset, explicit grid
+//! child placement (`span`, docs/ir-primitives.md "Grid child placement"),
+//! and none/vertical/horizontal/both scrolling with clipping and resolved
 //! `style.scrollbar` presentation; `text` leaves with real content and
 //! resolved paint. Every IR geometry/metric (sizes, spacing, offsets,
 //! border widths, radii, shadows, font sizes, scrollbar metrics) is scaled
@@ -116,9 +117,10 @@ use super::presentation::{
 };
 use super::primitive_defaults::{self, PrimitiveLayoutDefaults};
 use crate::primitives::{
-    Align, ButtonProps, CheckboxProps, ContainerProps, GridTrack, InputType, Justify, Layout,
-    Measure, Number, OverlayProps, RadioProps, Scroll, SelectProps, Size, Sizing, SliderProps,
-    Spacing, StackPosition, SwitchProps, TextInputProps, TextWrap, Token,
+    Align, ButtonProps, CheckboxProps, ContainerProps, GridCell, GridRejectionReason, GridSpan,
+    GridTrack, InputType, Justify, Layout, Measure, Number, OverlayProps, RadioProps, Scroll,
+    SelectProps, Size, Sizing, SliderProps, Spacing, StackPosition, SwitchProps, TextInputProps,
+    TextWrap, Token, assign_grid_cells,
 };
 use crate::primitives::{PrimitiveProps, Props};
 use crate::{IrValue, Node, NodeType, Prop, SelectItem, SelectOptions, TokenError};
@@ -450,6 +452,15 @@ pub struct BoxRender {
     pub row_gap: Option<f32>,
     /// Grid column gap, scaled px.
     pub col_gap: Option<f32>,
+    /// Explicit cell assignment of a grid's children (docs/ir-primitives.md,
+    /// "Grid child placement"): one 0-based cell per child, aligned with
+    /// `NodeRender.children` AFTER overlay hoisting — overlay children escape
+    /// the flow, consume no cell and are excluded (the same set
+    /// `hoist_overlays` removes, so the alignment holds at emit time).
+    /// `Some` only for a declaration-authoritative grid (not a single
+    /// adaptive track) with at least one spanned child; `None` keeps the
+    /// source-order row chunking emit.
+    pub grid_cells: Option<Vec<GridCell>>,
 }
 
 /// One renderable node of the plan.
@@ -1267,6 +1278,26 @@ fn plan_tracks(
         .collect()
 }
 
+/// The explicit grid span of a child node, evaluated in the enclosing
+/// scope. Every primitive carries the prop (a grid child can be a leaf);
+/// component instances carry no typed props — an instance-map `span` is
+/// rejected at validation (span is not instance placement geometry), so
+/// instances auto-place. A hole/ref span resolves at render time like every
+/// other prop; an unresolvable one reads as `None` (auto) with its own
+/// diagnostic from `eval_prop`.
+fn grid_child_span(
+    ctx: &EvalContext,
+    node: &Node,
+    scope: &EvalScope,
+    path: &str,
+    diags: &mut RenderDiagnostics,
+) -> Option<GridSpan> {
+    let Props::Primitive(pp) = &node.props else {
+        return None;
+    };
+    eval_opt_prop(ctx, pp.span_prop(), scope, path, diags)
+}
+
 /// A container props struct with every field absent: a box node with no
 /// `props` key parses as the empty-map sentinel and renders with all
 /// documented defaults.
@@ -1678,25 +1709,93 @@ fn plan_box_like(
     // at emit time) keeps them out of grid row chunking and cell creation,
     // so a `visible: false` child consumes no grid cell and following
     // children shift correctly. Placeholders stay: they are real fallback
-    // content.
-    let children: Vec<NodePlan> = node
-        .children
-        .iter()
-        .flat_map(|child| {
-            let child_path = child_path(path, child);
-            plan_node_multi(
-                ctx,
-                child,
-                scope,
-                &child_path,
-                &child_parent,
-                scale,
-                id_prefix,
-                diags,
-            )
-        })
-        .filter(|plan| !matches!(plan, NodePlan::Hidden))
-        .collect();
+    // content. Overlay plans also consume no grid cell: `hoist_overlays`
+    // lifts them out of the tree before conversion, so they are excluded
+    // from the cell assignment here (the same set, keeping the assignment
+    // aligned with the post-hoist child list at emit time).
+    let grid = layout == Layout::Grid;
+    let mut children: Vec<NodePlan> = Vec::new();
+    // Per cell-consuming child: its evaluated span and node path (grid
+    // layouts only; aligned with each other, not with `children`).
+    let mut cell_spans: Vec<Option<GridSpan>> = Vec::new();
+    let mut cell_paths: Vec<String> = Vec::new();
+    for child in &node.children {
+        let child_path = child_path(path, child);
+        let span = if grid {
+            grid_child_span(ctx, child, scope, &child_path, diags)
+        } else {
+            None
+        };
+        for plan in plan_node_multi(
+            ctx,
+            child,
+            scope,
+            &child_path,
+            &child_parent,
+            scale,
+            id_prefix,
+            diags,
+        ) {
+            if matches!(plan, NodePlan::Hidden) {
+                continue;
+            }
+            let consumes_cell =
+                !matches!(&plan, NodePlan::Node(render) if render.kind == RenderKind::Overlay);
+            children.push(plan);
+            if grid && consumes_cell {
+                cell_spans.push(span);
+                cell_paths.push(child_path.clone());
+            }
+        }
+    }
+
+    // Explicit grid placement (docs/ir-primitives.md, "Grid child
+    // placement"): a declaration-authoritative grid with at least one
+    // spanned child assigns every cell-consuming child a concrete cell —
+    // explicit claims first, auto-placement flowing around them. An
+    // auto-fit grid (a single adaptive track) resolves its column count
+    // from the available width at layout time, so it never assigns cells
+    // here; a span reaching it (only possible through a hole/ref the load
+    // validator cannot see) is diagnosed and ignored.
+    let mut grid_cells: Option<Vec<GridCell>> = None;
+    if grid && !columns.is_empty() && cell_spans.iter().any(Option::is_some) {
+        if is_single_adaptive_track(&columns) {
+            diags.push(RenderDiagnostic::new(
+                path,
+                None,
+                DiagnosticKind::InvalidGridSpan,
+                "`span` is not honored on an auto-fit grid (a single adaptive track): the column count resolves from the available width at layout time",
+            ));
+        } else {
+            let assignment = assign_grid_cells(&cell_spans, columns.len());
+            for rejection in &assignment.rejected {
+                let span = cell_spans[rejection.child];
+                let message = match rejection.reason {
+                    GridRejectionReason::ColumnOutOfRange => format!(
+                        "`span` column {} exceeds the grid's {} declared columns; auto-placing the child",
+                        span.and_then(|s| s.col).unwrap_or(0),
+                        columns.len()
+                    ),
+                    GridRejectionReason::CellAlreadyClaimed => format!(
+                        "`span` cell ({}, {}) is already claimed by another child's explicit span; auto-placing the child",
+                        span.and_then(|s| s.col).unwrap_or(0),
+                        span.and_then(|s| s.row).unwrap_or(0)
+                    ),
+                    GridRejectionReason::RowFull => format!(
+                        "`span` row {} is fully occupied; auto-placing the child",
+                        span.and_then(|s| s.row).unwrap_or(0)
+                    ),
+                };
+                diags.push(RenderDiagnostic::new(
+                    &cell_paths[rejection.child],
+                    None,
+                    DiagnosticKind::InvalidGridSpan,
+                    message,
+                ));
+            }
+            grid_cells = Some(assignment.cells);
+        }
+    }
 
     NodePlan::Node(NodeRender {
         node_path: path.to_string(),
@@ -1722,6 +1821,7 @@ fn plan_box_like(
             columns,
             row_gap,
             col_gap,
+            grid_cells,
         }),
         stack,
         children,
@@ -2447,6 +2547,7 @@ fn plan_leaf_control(
             columns: Vec::new(),
             row_gap: None,
             col_gap: None,
+            grid_cells: None,
         }),
         stack,
         children,
@@ -2893,6 +2994,7 @@ fn shape_layout(
         columns: Vec::new(),
         row_gap: None,
         col_gap: None,
+        grid_cells: None,
     }
 }
 
@@ -6485,6 +6587,239 @@ mod tests {
             .collect();
         assert_eq!(ids, ["a", "b", "c"]);
         assert_eq!(grid_row_chunks(grid.children.len(), 2), [(0, 2), (2, 1)]);
+    }
+
+    // -- explicit grid child placement (`span`) ---------------------------
+
+    /// Plan one grid node and return its render plus the diagnostics.
+    fn plan_grid(node_json: &str) -> (NodeRender, RenderDiagnostics) {
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let frame = constructed_frame();
+        let ctx = constructed_ctx(&workspace, &themes, &frame);
+        let node: Node = parse_node(node_json);
+        let mut diags = RenderDiagnostics::new();
+        let scope = EvalScope::new();
+        let plan = plan_node_multi(
+            &ctx,
+            &node,
+            &scope,
+            "root/grid",
+            &ParentCtx::Viewport,
+            1.0,
+            "p",
+            &mut diags,
+        );
+        let NodePlan::Node(render) = &plan[0] else {
+            panic!("grid must plan as a node")
+        };
+        (render.clone(), diags)
+    }
+
+    #[test]
+    fn grid_span_places_children_at_declared_cells() {
+        let (render, diags) = plan_grid(
+            r#"{ "id": "grid", "type": "container",
+                 "props": { "container": { "layout": "grid",
+                     "columns": [ { "track": "fixed", "value": 100 },
+                                  { "track": "fill" },
+                                  { "track": "adaptive", "min": 120 } ] } },
+                 "children": [
+                     { "id": "a", "type": "container" },
+                     { "id": "b", "type": "container",
+                       "props": { "container": { "span": [2, 1] } } },
+                     { "id": "c", "type": "container" },
+                     { "id": "d", "type": "text",
+                       "props": { "text": { "content": "D", "span": [1, 2] } } }
+                 ] }"#,
+        );
+        let layout = render.layout.as_ref().expect("grid layout");
+        // Three passes: the fully explicit claims (b at column 2 row 1, d —
+        // a LEAF child — at column 1 row 2) are reserved first; the auto
+        // children flow around them in source order. Cells are 0-based
+        // (row, col).
+        assert_eq!(
+            layout.grid_cells,
+            Some(vec![
+                GridCell { row: 0, col: 0 },
+                GridCell { row: 0, col: 1 },
+                GridCell { row: 0, col: 2 },
+                GridCell { row: 1, col: 0 },
+            ])
+        );
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+    }
+
+    #[test]
+    fn grid_span_explicit_claim_wins_over_an_earlier_auto_child() {
+        let (render, diags) = plan_grid(
+            r#"{ "id": "grid", "type": "container",
+                 "props": { "container": { "layout": "grid",
+                     "columns": [ { "track": "fill" }, { "track": "fill" } ] } },
+                 "children": [
+                     { "id": "a", "type": "container" },
+                     { "id": "b", "type": "container",
+                       "props": { "container": { "span": [1, 1] } } }
+                 ] }"#,
+        );
+        // b's declared cell is reserved before auto flow runs, so a flows
+        // around it even though a is earlier in source order.
+        assert_eq!(
+            render.layout.as_ref().unwrap().grid_cells,
+            Some(vec![
+                GridCell { row: 0, col: 1 },
+                GridCell { row: 0, col: 0 },
+            ])
+        );
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+    }
+
+    #[test]
+    fn grid_partial_spans_place_on_their_fixed_axis() {
+        let (render, diags) = plan_grid(
+            r#"{ "id": "grid", "type": "container",
+                 "props": { "container": { "layout": "grid",
+                     "columns": [ { "track": "fill" }, { "track": "fill" } ] } },
+                 "children": [
+                     { "id": "a", "type": "container",
+                       "props": { "container": { "span": [2, null] } } },
+                     { "id": "b", "type": "container",
+                       "props": { "container": { "span": [null, 2] } } },
+                     { "id": "c", "type": "container" }
+                 ] }"#,
+        );
+        // a: column 2 fixed, earliest row with that column free -> (0, 1).
+        // b: row 2 fixed, first free column in that row -> (1, 0).
+        // c: auto, first free cell in row-major order -> (0, 0).
+        assert_eq!(
+            render.layout.as_ref().unwrap().grid_cells,
+            Some(vec![
+                GridCell { row: 0, col: 1 },
+                GridCell { row: 1, col: 0 },
+                GridCell { row: 0, col: 0 },
+            ])
+        );
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+    }
+
+    #[test]
+    fn grid_without_spans_assigns_no_cells() {
+        // All-auto grid: no assignment, the source-order chunking emit is
+        // unchanged (existing documents render exactly as before).
+        let (render, diags) = plan_grid(
+            r#"{ "id": "grid", "type": "container",
+                 "props": { "container": { "layout": "grid",
+                     "columns": [ { "track": "fill" }, { "track": "fill" } ] } },
+                 "children": [
+                     { "id": "a", "type": "container" },
+                     { "id": "b", "type": "container" },
+                     { "id": "c", "type": "container" }
+                 ] }"#,
+        );
+        assert_eq!(render.layout.as_ref().unwrap().grid_cells, None);
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
+    }
+
+    #[test]
+    fn grid_span_on_an_auto_fit_grid_is_diagnosed_and_not_assigned() {
+        // Invalid IR (load validation rejects it): the planner stays total —
+        // no cell assignment, one identified diagnostic.
+        let (render, diags) = plan_grid(
+            r#"{ "id": "grid", "type": "container",
+                 "props": { "container": { "layout": "grid",
+                     "columns": [ { "track": "adaptive", "min": 120 } ] } },
+                 "children": [
+                     { "id": "a", "type": "container",
+                       "props": { "container": { "span": [1, 1] } } },
+                     { "id": "b", "type": "container" }
+                 ] }"#,
+        );
+        assert_eq!(render.layout.as_ref().unwrap().grid_cells, None);
+        assert_eq!(diags.len(), 1);
+        assert_eq!(
+            diags.items().last().unwrap().kind(),
+            DiagnosticKind::InvalidGridSpan
+        );
+    }
+
+    #[test]
+    fn grid_span_conflict_is_diagnosed_and_auto_placed() {
+        // Two children declaring the same cell — load validation rejects
+        // this document; the planner stays total: the later claim is
+        // diagnosed and auto-placed, and no two children share a cell.
+        let (render, diags) = plan_grid(
+            r#"{ "id": "grid", "type": "container",
+                 "props": { "container": { "layout": "grid",
+                     "columns": [ { "track": "fill" }, { "track": "fill" } ] } },
+                 "children": [
+                     { "id": "a", "type": "container",
+                       "props": { "container": { "span": [1, 1] } } },
+                     { "id": "b", "type": "container",
+                       "props": { "container": { "span": [1, 1] } } }
+                 ] }"#,
+        );
+        assert_eq!(
+            render.layout.as_ref().unwrap().grid_cells,
+            Some(vec![
+                GridCell { row: 0, col: 0 },
+                GridCell { row: 0, col: 1 },
+            ])
+        );
+        assert_eq!(diags.len(), 1);
+        let diagnostic = diags.items().last().unwrap();
+        assert_eq!(diagnostic.kind(), DiagnosticKind::InvalidGridSpan);
+        assert!(
+            diagnostic.message().contains("already claimed"),
+            "got: {diagnostic:?}"
+        );
+    }
+
+    #[test]
+    fn grid_span_hidden_and_overlay_children_consume_no_cell() {
+        let (workspace, themes) = example_project("hello_tabs_proto");
+        let mut frame = constructed_frame();
+        frame.state.insert(
+            "ui.closed".to_string(),
+            crate::StateVar {
+                kind: "bool".into(),
+                default: IrValue::Bool(false),
+            },
+        );
+        let mut root = frame.root.clone();
+        root.children = vec![parse_node(
+            r#"{ "id": "grid", "type": "container",
+                 "props": { "container": { "layout": "grid",
+                     "columns": [ { "track": "fill" }, { "track": "fill" } ] } },
+                 "children": [
+                     { "id": "a", "type": "container",
+                       "props": { "container": { "span": [2, 1] } } },
+                     { "id": "gone", "type": "container", "visible": "@ui.closed" },
+                     { "id": "ov", "type": "overlay" },
+                     { "id": "b", "type": "container" }
+                 ] }"#,
+        )];
+        frame.root = root;
+        let ctx = EvalContext::new(&workspace, &themes, "constructed.frame.json", &frame, None);
+        let mut diags = RenderDiagnostics::new();
+        let plan = plan_frame(&ctx, 1.0, "p", &mut diags);
+        let NodePlan::Node(root) = &plan else {
+            panic!()
+        };
+        let NodePlan::Node(grid) = &root.children[0] else {
+            panic!()
+        };
+        // The hidden child is filtered at plan time; the overlay still
+        // plans inline (hoisted later) but consumes no cell.
+        assert_eq!(grid.children.len(), 3);
+        // The assignment covers exactly the post-hoist child list [a, b]:
+        // a claims its declared cell (0, 1); b auto-flows to (0, 0).
+        assert_eq!(
+            grid.layout.as_ref().unwrap().grid_cells,
+            Some(vec![
+                GridCell { row: 0, col: 1 },
+                GridCell { row: 0, col: 0 },
+            ])
+        );
+        assert!(diags.is_empty(), "diags: {:?}", diags.items());
     }
 
     #[test]

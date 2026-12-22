@@ -23,6 +23,13 @@
 //! - **Sizing is every node's**: `width`, `height`, `min/max_width/height` are
 //!   accepted by leaves too — a `select`, `slider`, `text_input` or `image`
 //!   has to declare its own size somewhere, and `style` holds no geometry.
+//! - **Grid child placement is every node's too**: `span` (`[col, row]`,
+//!   1-based, null/omitted = auto per axis) is accepted by leaves — a grid
+//!   child can be a leaf — and is only valid inside a `layout: "grid"`
+//!   parent (enforced at validation). Its null elements are why the field
+//!   deserializes through [`de_grid_span_prop`] instead of the derived
+//!   [`Prop<T>`] read (`IrValue` has no null variant). The placement
+//!   algorithm itself is [`assign_grid_cells`].
 //! - Layout/scroll/spacing (`layout`, `scroll`, `gap`, `padding`, `margin`,
 //!   `align`, `justify`, grid) stay box-only.
 //! - **`disabled`/`readonly` are data, not paint**: a control can start
@@ -34,9 +41,11 @@
 
 use crate::node::NodeType;
 use crate::values::{FnRef, IrValue, Prop, TokenRef};
-use schemars::JsonSchema;
+use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::de::{self, Deserializer, SeqAccess, Visitor};
+use serde::ser::SerializeSeq;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -312,6 +321,387 @@ pub enum GridTrack {
     Adaptive { min: Number },
 }
 
+/// Explicit grid cell placement of a child inside a `layout: "grid"` parent
+/// (docs/ir-primitives.md, `container` — "Grid child placement"): written
+/// `span: [col, row]`, both **1-based**; a `null` or omitted element is auto
+/// for that axis (`[2, 1]` places the child in column 2, row 1; `[null, 2]`
+/// auto-places the column and fixes row 2).
+///
+/// The null elements are the reason this type carries manual `Deserialize` /
+/// `Serialize` / `JsonSchema` impls and why the prop field deserializes
+/// through [`de_grid_span_prop`] instead of the derived [`Prop<T>`] read:
+/// [`IrValue`] has no null variant, so the derived read (which buffers through
+/// `IrValue`) cannot represent `[null, 2]`. Ref/hole-carried spans therefore
+/// resolve only the omitted-element form at render time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GridSpan {
+    /// 1-based column; `None` auto-places the column.
+    pub col: Option<u32>,
+    /// 1-based row; `None` auto-places the row.
+    pub row: Option<u32>,
+}
+
+/// One `span` array element: a 1-based positive integer, or null (auto).
+/// Parse-enforced here so every other layer can rely on 1-based values.
+struct SpanAxis(Option<u32>);
+
+impl<'de> Deserialize<'de> for SpanAxis {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct AxisVisitor;
+
+        impl Visitor<'_> for AxisVisitor {
+            type Value = SpanAxis;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a 1-based positive integer or null")
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<SpanAxis, E> {
+                Ok(SpanAxis(None))
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<SpanAxis, E> {
+                Ok(SpanAxis(None))
+            }
+
+            fn visit_i64<E: de::Error>(self, value: i64) -> Result<SpanAxis, E> {
+                if value >= 1 && value <= u32::MAX as i64 {
+                    Ok(SpanAxis(Some(value as u32)))
+                } else {
+                    Err(E::custom(format!(
+                        "span indices are 1-based positive integers, found {value}"
+                    )))
+                }
+            }
+
+            fn visit_u64<E: de::Error>(self, value: u64) -> Result<SpanAxis, E> {
+                if value >= 1 && value <= u32::MAX as u64 {
+                    Ok(SpanAxis(Some(value as u32)))
+                } else {
+                    Err(E::custom(format!(
+                        "span indices are 1-based positive integers, found {value}"
+                    )))
+                }
+            }
+
+            fn visit_f64<E: de::Error>(self, value: f64) -> Result<SpanAxis, E> {
+                Err(E::custom(format!(
+                    "span indices are integers, found float {value}"
+                )))
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<SpanAxis, E> {
+                Err(E::custom(format!(
+                    "span indices are integers or null, found string `{value}`"
+                )))
+            }
+
+            fn visit_bool<E: de::Error>(self, value: bool) -> Result<SpanAxis, E> {
+                Err(E::custom(format!(
+                    "span indices are integers or null, found bool {value}"
+                )))
+            }
+        }
+
+        deserializer.deserialize_any(AxisVisitor)
+    }
+}
+
+/// Read the `[col, row]` array content of a span from an open sequence: 1-2
+/// elements, a missing trailing element meaning auto for that axis.
+fn read_span_seq<'de, A: SeqAccess<'de>>(mut seq: A) -> Result<GridSpan, A::Error> {
+    let col = match seq.next_element::<SpanAxis>()? {
+        Some(axis) => axis.0,
+        None => {
+            return Err(de::Error::custom(
+                "expected a [col, row] array with 1-2 elements, found an empty array",
+            ));
+        }
+    };
+    let row = match seq.next_element::<SpanAxis>()? {
+        Some(axis) => axis.0,
+        None => None,
+    };
+    if seq.next_element::<SpanAxis>()?.is_some() {
+        return Err(de::Error::custom(
+            "expected a [col, row] array with at most 2 elements",
+        ));
+    }
+    Ok(GridSpan { col, row })
+}
+
+impl<'de> Deserialize<'de> for GridSpan {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct SpanVisitor;
+
+        impl<'de> Visitor<'de> for SpanVisitor {
+            type Value = GridSpan;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a [col, row] array of 1-based integers (either may be null)")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<GridSpan, A::Error> {
+                read_span_seq(seq)
+            }
+        }
+
+        deserializer.deserialize_any(SpanVisitor)
+    }
+}
+
+impl Serialize for GridSpan {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // Always the two-element form: a trailing auto is written as an
+        // explicit null, so the serialized shape matches the documented
+        // `[col, row]` pair and round-trips identically.
+        let mut seq = serializer.serialize_seq(Some(2))?;
+        seq.serialize_element(&self.col)?;
+        seq.serialize_element(&self.row)?;
+        seq.end()
+    }
+}
+
+impl JsonSchema for GridSpan {
+    fn schema_name() -> Cow<'static, str> {
+        Cow::Borrowed("GridSpan")
+    }
+
+    fn json_schema(_generator: &mut SchemaGenerator) -> Schema {
+        schemars::json_schema!({
+            "description": "Explicit grid cell placement `[col, row]` (1-based); a null or omitted element is auto for that axis. Only valid inside a `layout: \"grid\"` parent.",
+            "type": "array",
+            "items": { "type": ["integer", "null"], "minimum": 1 },
+            "minItems": 1,
+            "maxItems": 2
+        })
+    }
+}
+
+/// Field deserializer of the `span` prop (`Option<Prop<GridSpan>>`): the
+/// derived [`Prop<T>`] read buffers through [`IrValue"], which has no null
+/// variant — the documented `[null, 2]` shape would not parse. This read
+/// goes straight to the deserializer instead: arrays read as the typed
+/// value (null elements allowed), strings keep the hole/ref meaning, and
+/// every other shape (including a whole-prop null) is a parse error.
+pub fn de_grid_span_prop<'de, D>(deserializer: D) -> Result<Option<Prop<GridSpan>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct SpanPropVisitor;
+
+    impl<'de> Visitor<'de> for SpanPropVisitor {
+        type Value = Option<Prop<GridSpan>>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a [col, row] array of 1-based integers (either may be null), or an `@...` reference")
+        }
+
+        fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+            if value.starts_with("@props.") || value.starts_with("@events.") {
+                Ok(Some(Prop::Hole(value.to_string())))
+            } else if value.len() > 1 && value.starts_with('@') {
+                Ok(Some(Prop::Ref(value.to_string())))
+            } else {
+                Err(E::custom(format!(
+                    "expected a [col, row] array or an `@...` reference, found string `{value}`"
+                )))
+            }
+        }
+
+        fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
+            self.visit_str(&value)
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+            read_span_seq(seq).map(|span| Some(Prop::Value(span)))
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Err(E::custom("expected a [col, row] array, found null"))
+        }
+    }
+
+    deserializer.deserialize_any(SpanPropVisitor)
+}
+
+/// One assigned grid cell: 0-based (row, column) inside the grid's
+/// declaration-authoritative track list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GridCell {
+    /// 0-based row.
+    pub row: usize,
+    /// 0-based column.
+    pub col: usize,
+}
+
+/// Why a child's explicit `span` could not be honored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GridRejectionReason {
+    /// The declared column exceeds the grid's declared track count.
+    ColumnOutOfRange,
+    /// Another child's explicit span already claimed the cell.
+    CellAlreadyClaimed,
+    /// The declared row is already fully occupied.
+    RowFull,
+}
+
+/// One child whose `span` could not be honored. Load validation rejects
+/// these documents as hard errors; the renderer stays total and diagnoses
+/// plus auto-places them (reachable only through spans validation cannot
+/// see — holes/refs resolved at render time).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GridRejection {
+    /// Index into the input span list.
+    pub child: usize,
+    /// Why the span could not be honored.
+    pub reason: GridRejectionReason,
+}
+
+/// The result of assigning grid cells: one cell per input child, plus the
+/// rejections.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GridAssignment {
+    /// One cell per input child, in input order.
+    pub cells: Vec<GridCell>,
+    /// The children whose explicit span could not be honored.
+    pub rejected: Vec<GridRejection>,
+}
+
+/// Assign every child of a declaration-authoritative grid to a concrete
+/// cell (docs/ir-primitives.md, `container` — "Grid child placement").
+///
+/// Placement runs in three passes so explicit claims always win over auto
+/// flow, regardless of source order:
+///
+/// 1. **fully explicit** spans (both axes fixed) claim their declared cell,
+///    in source order — an out-of-range column or an already-claimed cell
+///    is a rejection;
+/// 2. **partial** spans (exactly one axis fixed) take the first free cell
+///    satisfying their fixed axis, in source order (column-fixed: the
+///    earliest row with that column free; row-fixed: the first free column
+///    in that row — a full row is a rejection);
+/// 3. every still-unplaced child (auto spans, and rejections defensively)
+///    takes the first free cell in row-major order.
+///
+/// Rows are implicit and unbounded: placement extends the grid downward, so
+/// auto flow never runs out of cells. `column_count` clamps to at least 1
+/// (a grid always renders at least one column); span indices are 1-based by
+/// construction (parse-enforced), a hand-built `0` saturates to the first
+/// track. The function is total: every input child receives exactly one
+/// cell and no two children share a cell.
+pub fn assign_grid_cells(spans: &[Option<GridSpan>], column_count: usize) -> GridAssignment {
+    let column_count = column_count.max(1);
+    let mut occupied: std::collections::HashSet<(usize, usize)> = std::collections::HashSet::new();
+    let mut cells: Vec<Option<GridCell>> = vec![None; spans.len()];
+    let mut rejected: Vec<GridRejection> = Vec::new();
+
+    // Pass 1: fully explicit spans claim their declared cell.
+    for (i, span) in spans.iter().enumerate() {
+        let Some(GridSpan {
+            col: Some(col),
+            row: Some(row),
+        }) = span
+        else {
+            continue;
+        };
+        let (c, r) = (
+            (*col as usize).saturating_sub(1),
+            (*row as usize).saturating_sub(1),
+        );
+        if c >= column_count {
+            rejected.push(GridRejection {
+                child: i,
+                reason: GridRejectionReason::ColumnOutOfRange,
+            });
+            continue;
+        }
+        if occupied.contains(&(r, c)) {
+            rejected.push(GridRejection {
+                child: i,
+                reason: GridRejectionReason::CellAlreadyClaimed,
+            });
+            continue;
+        }
+        occupied.insert((r, c));
+        cells[i] = Some(GridCell { row: r, col: c });
+    }
+
+    // Pass 2: partial spans take the first free cell satisfying the fixed axis.
+    for (i, span) in spans.iter().enumerate() {
+        if cells[i].is_some() {
+            continue;
+        }
+        let Some(span) = span else { continue };
+        match (span.col, span.row) {
+            (Some(col), None) => {
+                let c = (col as usize).saturating_sub(1);
+                if c >= column_count {
+                    rejected.push(GridRejection {
+                        child: i,
+                        reason: GridRejectionReason::ColumnOutOfRange,
+                    });
+                    continue;
+                }
+                let mut r = 0;
+                while occupied.contains(&(r, c)) {
+                    r += 1;
+                }
+                occupied.insert((r, c));
+                cells[i] = Some(GridCell { row: r, col: c });
+            }
+            (None, Some(row)) => {
+                let r = (row as usize).saturating_sub(1);
+                match (0..column_count).find(|&c| !occupied.contains(&(r, c))) {
+                    Some(c) => {
+                        occupied.insert((r, c));
+                        cells[i] = Some(GridCell { row: r, col: c });
+                    }
+                    None => rejected.push(GridRejection {
+                        child: i,
+                        reason: GridRejectionReason::RowFull,
+                    }),
+                }
+            }
+            // Fully explicit (pass 1, possibly rejected) and fully auto
+            // (pass 3) spans skip this pass.
+            _ => {}
+        }
+    }
+
+    // Pass 3: auto flow in row-major order (plus the defensive placement of
+    // rejected children, so every child receives exactly one cell).
+    for cell in cells.iter_mut() {
+        if cell.is_some() {
+            continue;
+        }
+        let mut r = 0;
+        let (row, col) = loop {
+            let mut placed = None;
+            for c in 0..column_count {
+                if !occupied.contains(&(r, c)) {
+                    placed = Some(c);
+                    break;
+                }
+            }
+            if let Some(c) = placed {
+                break (r, c);
+            }
+            r += 1;
+        };
+        occupied.insert((row, col));
+        *cell = Some(GridCell { row, col });
+    }
+
+    GridAssignment {
+        cells: cells
+            .into_iter()
+            .map(|cell| cell.expect("pass 3 assigns every child a cell"))
+            .collect(),
+        rejected,
+    }
+}
+
 /// `position` of a child inside a `layout: "stack"` box: an optional anchor
 /// plus an optional pixel offset. `anchor: None` means the default center
 /// anchor (docs/ir-primitives.md, `container`).
@@ -416,11 +806,12 @@ pub struct Point {
 ///   `macro_rules` cannot concatenate idents, so the accessor name (always
 ///   `<field>_or_default`) is written in the annotation;
 /// - a shared-block marker: `sizing` (the six sizing fields, accepted by
-///   every node) or `box` (the layout/scroll/spacing block, box primitives
-///   only). Each block is written once, here, and expands in both the struct
-///   and every generated helper (NAMES, REQUIRED, is_empty, names, holes,
-///   default accessors). No serde flatten: it is incompatible with
-///   `deny_unknown_fields`.
+///   every node), `box` (the layout/scroll/spacing block, box primitives
+///   only) or `grid_child` (the explicit grid cell placement field,
+///   accepted by every node). Each block is written once, here, and expands
+///   in both the struct and every generated helper (NAMES, REQUIRED,
+///   is_empty, names, holes, default accessors). No serde flatten: it is
+///   incompatible with `deny_unknown_fields`.
 macro_rules! props_struct {
     // Entry point: hand the optional section to the muncher, which
     // normalizes every entry to `( $(#[$meta])* field : Type ; tail )`
@@ -507,6 +898,29 @@ macro_rules! props_struct {
             (#[doc = "Grid row gap."] row_gap: Token; none)
             (#[doc = "Grid column gap."] col_gap: Token; none)
             (#[doc = "Wrap children onto multiple lines or columns; default false."] wrap: bool; wrap_or_default; false)
+        ] }
+    };
+
+    // The explicit grid cell placement field, accepted by EVERY node (a grid
+    // child can be a leaf): `span: [col, row]`, 1-based, null/omitted = auto
+    // for that axis; only valid inside a `layout: "grid"` parent (enforced at
+    // validation). The field deserializes through `de_grid_span_prop` because
+    // the derived `Prop<T>` read buffers through `IrValue`, which cannot
+    // represent the shape's null elements.
+    (@munch $(#[$meta:meta])* $name:ident [$($required:tt)*] [$($optional:tt)*] grid_child , $($rest:tt)*) => {
+        props_struct! { @munch $(#[$meta])* $name [$($required)*] [
+            $($optional)*
+            (#[doc = "Explicit grid cell placement `[col, row]` (1-based; null/omitted = auto for that axis); only valid inside a `layout: \"grid\"` parent."]
+             #[serde(deserialize_with = "crate::primitives::de_grid_span_prop")]
+             span: GridSpan; none)
+        ] $($rest)* }
+    };
+    (@munch $(#[$meta:meta])* $name:ident [$($required:tt)*] [$($optional:tt)*] grid_child) => {
+        props_struct! { @munch $(#[$meta])* $name [$($required)*] [
+            $($optional)*
+            (#[doc = "Explicit grid cell placement `[col, row]` (1-based; null/omitted = auto for that axis); only valid inside a `layout: \"grid\"` parent."]
+             #[serde(deserialize_with = "crate::primitives::de_grid_span_prop")]
+             span: GridSpan; none)
         ] }
     };
 
@@ -635,6 +1049,7 @@ props_struct! {
         optional {
             box,
             sizing,
+            grid_child,
         }
     }
 }
@@ -654,6 +1069,7 @@ props_struct! {
             /// enclosing horizontal scroller gets a positive scroll range.
             wrap: TextWrap = TextWrap::Wrap => wrap_or_default,
             sizing,
+            grid_child,
         }
     }
 }
@@ -673,6 +1089,7 @@ props_struct! {
             /// Local import focal point.
             position: Point,
             sizing,
+            grid_child,
         }
     }
 }
@@ -689,6 +1106,7 @@ props_struct! {
             dismissible: bool = true => dismissible_or_default,
             box,
             sizing,
+            grid_child,
         }
     }
 }
@@ -711,6 +1129,7 @@ props_struct! {
             disabled: bool,
             box,
             sizing,
+            grid_child,
         }
     }
 }
@@ -736,6 +1155,7 @@ props_struct! {
             /// Start disabled (data, not paint).
             disabled: bool,
             sizing,
+            grid_child,
         }
     }
 }
@@ -751,6 +1171,7 @@ props_struct! {
             /// Start disabled (data, not paint).
             disabled: bool,
             sizing,
+            grid_child,
         }
     }
 }
@@ -766,6 +1187,7 @@ props_struct! {
             disabled: bool,
             box,
             sizing,
+            grid_child,
         }
     }
 }
@@ -785,6 +1207,7 @@ props_struct! {
             disabled: bool,
             box,
             sizing,
+            grid_child,
         }
     }
 }
@@ -801,6 +1224,7 @@ props_struct! {
             disabled: bool,
             box,
             sizing,
+            grid_child,
         }
     }
 }
@@ -819,6 +1243,7 @@ props_struct! {
             /// Start disabled (data, not paint).
             disabled: bool,
             sizing,
+            grid_child,
         }
     }
 }
@@ -927,6 +1352,24 @@ impl PrimitiveProps {
             PrimitiveProps::Radio(p) => p.is_empty(),
             PrimitiveProps::Switch(p) => p.is_empty(),
             PrimitiveProps::Slider(p) => p.is_empty(),
+        }
+    }
+
+    /// The `span` field of any variant (every primitive accepts the grid
+    /// child placement prop — a grid child can be a leaf).
+    pub fn span_prop(&self) -> &Option<Prop<GridSpan>> {
+        match self {
+            PrimitiveProps::Page(p) | PrimitiveProps::Container(p) => &p.span,
+            PrimitiveProps::Text(p) => &p.span,
+            PrimitiveProps::Image(p) => &p.span,
+            PrimitiveProps::Overlay(p) => &p.span,
+            PrimitiveProps::Button(p) => &p.span,
+            PrimitiveProps::TextInput(p) => &p.span,
+            PrimitiveProps::Select(p) => &p.span,
+            PrimitiveProps::Checkbox(p) => &p.span,
+            PrimitiveProps::Radio(p) => &p.span,
+            PrimitiveProps::Switch(p) => &p.span,
+            PrimitiveProps::Slider(p) => &p.span,
         }
     }
 }
@@ -1053,6 +1496,11 @@ pub const BOX_PROPS: &[&str] = &[
 /// True when the prop describes the node's own placement geometry rather than
 /// its behaviour. Instance placement props of a component are checked against
 /// this set (docs/ir-components.md).
+///
+/// `span` is deliberately NOT geometry: instance props are [`IrValue`] trees,
+/// which cannot represent the null elements of the span shape, so explicit
+/// grid placement stays a typed-props declaration (an instance prop named
+/// `span` is rejected unless the component declares it in `props_schema`).
 pub fn is_geometry_prop(name: &str) -> bool {
     SIZING_PROPS.contains(&name) || BOX_PROPS.contains(&name)
 }
@@ -1351,6 +1799,17 @@ mod tests {
         assert!(ButtonProps::NAMES.contains(&"layout"));
         assert!(SliderProps::NAMES.contains(&"width"));
         assert!(!SliderProps::NAMES.contains(&"margin"));
+        // `span` (the grid_child block) is accepted by EVERY node — a grid
+        // child can be a leaf — but is not instance placement geometry
+        // (instance props are IrValue trees, which cannot represent the
+        // span shape's null elements).
+        for kind in all {
+            assert!(
+                accepted_props(kind).contains(&"span"),
+                "{kind:?} must accept the grid child placement prop `span`"
+            );
+        }
+        assert!(!is_geometry_prop("span"));
     }
 
     #[test]
@@ -1375,5 +1834,253 @@ mod tests {
         let s = serde_json::to_string(&p).unwrap();
         let back: Props = serde_json::from_str(&s).unwrap();
         assert_eq!(p, back);
+    }
+
+    // -- grid child placement (`span`) ------------------------------------
+
+    fn span_of(source: &str) -> Option<Prop<GridSpan>> {
+        let p: Props = json(source);
+        let Props::Primitive(pp) = &p else {
+            panic!("expected primitive props, got {p:?}");
+        };
+        pp.span_prop().clone()
+    }
+
+    #[test]
+    fn span_parses_every_documented_shape() {
+        // Fully explicit: column 2, row 1.
+        assert_eq!(
+            span_of(r#"{"container": {"span": [2, 1]}}"#),
+            Some(Prop::Value(GridSpan {
+                col: Some(2),
+                row: Some(1)
+            }))
+        );
+        // Null element: auto column, fixed row 2.
+        assert_eq!(
+            span_of(r#"{"container": {"span": [null, 2]}}"#),
+            Some(Prop::Value(GridSpan {
+                col: None,
+                row: Some(2)
+            }))
+        );
+        // Omitted trailing element: fixed column, auto row.
+        assert_eq!(
+            span_of(r#"{"container": {"span": [3]}}"#),
+            Some(Prop::Value(GridSpan {
+                col: Some(3),
+                row: None
+            }))
+        );
+        assert_eq!(
+            span_of(r#"{"container": {"span": [3, null]}}"#),
+            Some(Prop::Value(GridSpan {
+                col: Some(3),
+                row: None
+            }))
+        );
+        // Both auto: well-formed, equivalent to no span.
+        assert_eq!(
+            span_of(r#"{"container": {"span": [null, null]}}"#),
+            Some(Prop::Value(GridSpan {
+                col: None,
+                row: None
+            }))
+        );
+        // Every primitive accepts the prop, leaves included.
+        assert!(span_of(r#"{"text": {"content": "x", "span": [1, 1]}}"#).is_some());
+        assert!(span_of(r#"{"slider": {"span": [1, 2]}}"#).is_some());
+        // Hole and ref strings keep their meaning.
+        assert_eq!(
+            span_of(r#"{"container": {"span": "@props.span"}}"#),
+            Some(Prop::Hole("@props.span".to_string()))
+        );
+        assert_eq!(
+            span_of(r#"{"container": {"span": "@g.span"}}"#),
+            Some(Prop::Ref("@g.span".to_string()))
+        );
+        // Absent prop.
+        assert_eq!(span_of(r#"{"container": {}}"#), None);
+    }
+
+    #[test]
+    fn span_malformed_shapes_are_parse_errors() {
+        for bad in [
+            r#"{"container": {"span": []}}"#,
+            r#"{"container": {"span": [1, 2, 3]}}"#,
+            r#"{"container": {"span": [0, 1]}}"#,
+            r#"{"container": {"span": [-1, 2]}}"#,
+            r#"{"container": {"span": [1.5, 2]}}"#,
+            r#"{"container": {"span": ["a", 1]}}"#,
+            r#"{"container": {"span": [true, 1]}}"#,
+            r#"{"container": {"span": "2, 1"}}"#,
+            r#"{"container": {"span": 5}}"#,
+            r#"{"container": {"span": true}}"#,
+            r#"{"container": {"span": null}}"#,
+            r#"{"container": {"span": {"col": 2, "row": 1}}}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<Props>(bad).is_err(),
+                "malformed span must not parse: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn span_serializes_as_the_two_element_array_and_round_trips() {
+        // A trailing auto is written as an explicit null.
+        let span = GridSpan {
+            col: Some(2),
+            row: None,
+        };
+        assert_eq!(serde_json::to_string(&span).unwrap(), "[2,null]");
+        let span = GridSpan {
+            col: None,
+            row: Some(2),
+        };
+        assert_eq!(serde_json::to_string(&span).unwrap(), "[null,2]");
+
+        // Whole-props round trip, null element included.
+        let p: Props = json(r#"{"container": {"span": [null, 2], "layout": "grid"}}"#);
+        let s = serde_json::to_string(&p).unwrap();
+        let back: Props = serde_json::from_str(&s).unwrap();
+        assert_eq!(p, back);
+        // The omitted form re-serializes to the explicit two-element form.
+        let p: Props = json(r#"{"container": {"span": [2]}}"#);
+        let s = serde_json::to_string(&p).unwrap();
+        assert!(s.contains("[2,null]"), "got {s}");
+        let back: Props = serde_json::from_str(&s).unwrap();
+        assert_eq!(p, back);
+    }
+
+    #[test]
+    fn span_schema_documents_the_array_shape() {
+        let schema = schemars::schema_for!(GridSpan);
+        let value = serde_json::to_value(&schema).unwrap();
+        assert_eq!(value["type"], "array");
+        assert_eq!(value["minItems"], 1);
+        assert_eq!(value["maxItems"], 2);
+        let items = &value["items"];
+        assert_eq!(items["minimum"], 1);
+        let types = items["type"].as_array().expect("integer-or-null type");
+        assert!(types.contains(&serde_json::json!("integer")));
+        assert!(types.contains(&serde_json::json!("null")));
+    }
+
+    fn span(col: Option<u32>, row: Option<u32>) -> Option<GridSpan> {
+        Some(GridSpan { col, row })
+    }
+
+    fn cells(assignment: &GridAssignment) -> Vec<(usize, usize)> {
+        assignment.cells.iter().map(|c| (c.row, c.col)).collect()
+    }
+
+    #[test]
+    fn assign_grid_cells_auto_flow_matches_row_major_chunking() {
+        let assignment = assign_grid_cells(&[None, None, None, None, None], 3);
+        assert_eq!(cells(&assignment), [(0, 0), (0, 1), (0, 2), (1, 0), (1, 1)]);
+        assert!(assignment.rejected.is_empty());
+        // A zero column count clamps to one column.
+        let assignment = assign_grid_cells(&[None, None], 0);
+        assert_eq!(cells(&assignment), [(0, 0), (1, 0)]);
+    }
+
+    #[test]
+    fn assign_grid_cells_explicit_claims_win_over_auto_flow() {
+        // The explicit child is declared AFTER an auto child: the explicit
+        // claim still wins its cell and the auto child flows around it.
+        let assignment = assign_grid_cells(&[None, span(Some(1), Some(1))], 2);
+        assert_eq!(cells(&assignment), [(0, 1), (0, 0)]);
+        assert!(assignment.rejected.is_empty());
+
+        // Auto children fill the remaining cells in source order.
+        let assignment = assign_grid_cells(
+            &[None, span(Some(2), Some(1)), None, span(Some(1), Some(2))],
+            3,
+        );
+        assert_eq!(cells(&assignment), [(0, 0), (0, 1), (0, 2), (1, 0)]);
+        assert!(assignment.rejected.is_empty());
+    }
+
+    #[test]
+    fn assign_grid_cells_rejects_conflicts_and_out_of_range() {
+        // Two children claiming the same cell: the later one is rejected and
+        // defensively auto-placed.
+        let assignment =
+            assign_grid_cells(&[span(Some(1), Some(1)), span(Some(1), Some(1)), None], 2);
+        assert_eq!(
+            assignment.rejected,
+            [GridRejection {
+                child: 1,
+                reason: GridRejectionReason::CellAlreadyClaimed
+            }]
+        );
+        assert_eq!(cells(&assignment), [(0, 0), (0, 1), (1, 0)]);
+
+        // Column beyond the declared track count.
+        let assignment = assign_grid_cells(&[span(Some(3), Some(1)), None], 2);
+        assert_eq!(
+            assignment.rejected,
+            [GridRejection {
+                child: 0,
+                reason: GridRejectionReason::ColumnOutOfRange
+            }]
+        );
+        assert_eq!(cells(&assignment), [(0, 0), (0, 1)]);
+    }
+
+    #[test]
+    fn assign_grid_cells_partial_spans_take_the_first_free_cell() {
+        // Column fixed, row auto: the earliest row with that column free.
+        let assignment = assign_grid_cells(&[span(Some(2), Some(1)), span(Some(2), None), None], 2);
+        assert_eq!(cells(&assignment), [(0, 1), (1, 1), (0, 0)]);
+        assert!(assignment.rejected.is_empty());
+
+        // Row fixed, column auto: the first free column in that row.
+        let assignment = assign_grid_cells(&[None, span(None, Some(1))], 3);
+        assert_eq!(cells(&assignment), [(0, 1), (0, 0)]);
+        assert!(assignment.rejected.is_empty());
+
+        // A row claimed by more children than the grid has columns.
+        let assignment = assign_grid_cells(
+            &[
+                span(None, Some(1)),
+                span(None, Some(1)),
+                span(None, Some(1)),
+            ],
+            2,
+        );
+        assert_eq!(
+            assignment.rejected,
+            [GridRejection {
+                child: 2,
+                reason: GridRejectionReason::RowFull
+            }]
+        );
+        assert_eq!(cells(&assignment), [(0, 0), (0, 1), (1, 0)]);
+
+        // A partial span with an out-of-range column is rejected too.
+        let assignment = assign_grid_cells(&[span(Some(4), None)], 3);
+        assert_eq!(
+            assignment.rejected,
+            [GridRejection {
+                child: 0,
+                reason: GridRejectionReason::ColumnOutOfRange
+            }]
+        );
+    }
+
+    #[test]
+    fn assign_grid_cells_never_overlaps_and_extends_rows() {
+        // A child placed far down extends the grid; empty rows in between
+        // stay empty (the emit renders them as empty tracks).
+        let assignment = assign_grid_cells(&[span(Some(1), Some(3)), None], 2);
+        assert_eq!(cells(&assignment), [(2, 0), (0, 0)]);
+        assert!(assignment.rejected.is_empty());
+        // No two children share a cell, ever.
+        let mut seen = std::collections::HashSet::new();
+        for cell in &assignment.cells {
+            assert!(seen.insert((cell.row, cell.col)), "overlap at {cell:?}");
+        }
     }
 }

@@ -720,6 +720,10 @@ mod tests {
             r#"{ "id": "n", "type": "radio", "props": { "radio": { "group": "plan", "value": "pro" } } }"#,
             r#"{ "id": "n", "type": "switch", "props": { "switch": { "label": "Notify" } } }"#,
             r#"{ "id": "n", "type": "slider", "props": { "slider": { "min": 0, "max": 100, "step": 1 } } }"#,
+            // Grid child placement, null element and omitted form included.
+            r#"{ "id": "n", "type": "container", "props": { "container": { "span": [2, 1] } } }"#,
+            r#"{ "id": "n", "type": "container", "props": { "container": { "span": [null, 2] } } }"#,
+            r#"{ "id": "n", "type": "text", "props": { "text": { "content": "x", "span": [1] } } }"#,
             // Component maps, including a single-key primitive-name key.
             r#"{ "id": "n", "type": "my_comp", "props": { "text": "hello" } }"#,
             r#"{ "id": "n", "type": "my_comp", "props": { "label": "Continue", "count": 2 } }"#,
