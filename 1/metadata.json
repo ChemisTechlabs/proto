@@ -1,0 +1,33 @@
+{
+  "cli_version": "0.14.1",
+  "checkpoint_id": "01MAFW242XJ6SFK1NSGKDJ2MJD",
+  "session_id": "7168e16c-67af-01ca-3f84-840643565c31",
+  "strategy": "manual-commit",
+  "created_at": "2026-12-22T21:57:14.1547Z",
+  "checkpoints_count": 1,
+  "files_touched": null,
+  "agent": "Vibe Code",
+  "model": "",
+  "compact_transcript_start": 0,
+  "token_usage": {
+    "input_tokens": 31864,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 28672,
+    "output_tokens": 5524,
+    "api_call_count": 1
+  },
+  "redaction": {
+    "replacements": 0,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 0,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  }
+}
