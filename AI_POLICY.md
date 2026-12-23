@@ -4,7 +4,7 @@ Using AI (i.e., LLMs) as tools for coding is welcome. A high bar is held for all
 
 ## AI-drafted artifacts require an authorship disclosure
 
-Issues, pull requests, comments, discussions, releases and other artifacts created on GitHub or other hosts may be drafted with AI assistance, provided the artifact carries an AI-authorship disclosure note as its **first line**, in the strict format below, with every field filled in:
+Issues, pull requests, comments, discussions, releases and other artifacts created on GitHub or other hosts may be drafted with AI assistance, provided the artifact carries an AI-authorship disclosure note as its **first line**, written as a Markdown block quote (the line starts with `>`), in the strict format below, with every field filled in:
 
 > **AI-authorship disclosure:** this {artifact} was drafted by **{agent}** (model `{model}`) and **supervised, reviewed and approved by @{human}**, who takes responsibility for its content per [AI_POLICY.md](https://github.com/ChemisTechlabs/proto/blob/main/AI_POLICY.md).
 
@@ -15,7 +15,7 @@ The fields are:
 - `{model}` — the model that generated the text (e.g., `mistral-5-0-flash`, `claude-sonnet-4-5`).
 - `{human}` — the handle of the human who supervised, reviewed and approved the artifact and takes responsibility for its content.
 
-The format is identical for every artifact type; only the four fields change, and the policy URL is always absolute so the block renders the same in issues, pull requests and comments. The issue and pull request templates under `.github/` pre-fill the block: fill in the fields, or delete the block when the artifact is entirely human-authored. Artifacts drafted with AI that lack the note, or carry it with unfilled fields, may be hidden without notice. Commit messages are exempt from this requirement.
+The format is identical for every artifact type; only the four fields change, and the policy URL is always absolute so the block renders the same in issues, pull requests and comments. The `>` block quote marker is part of the required format everywhere — issue and pull request bodies, comments, discussions and releases — and a plain, unquoted first line does not satisfy this policy. The issue and pull request templates under `.github/` pre-fill the block: fill in the fields, or delete the block when the artifact is entirely human-authored. Artifacts drafted with AI that lack the note, or carry it with unfilled fields, may be hidden without notice. Commit messages are exempt from this requirement.
 
 ## Direct replies to maintainers must be human-written
 

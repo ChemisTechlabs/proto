@@ -52,7 +52,8 @@ schema-validate every example IR document.
 Planned pages as corresponding tasks land:
 
 - SurrealDB schema (task #3)
-- Architecture: canvas renderer, storage, MCP/ACP hosts (tasks #4, #5, #8–#12)
+- Architecture: app shell, canvas renderer, storage, MCP/ACP hosts (tasks #5,
+  #8–#13, #47–#49)
 - Export backends (per-target emitters)
 - Rhai scripting on IR events (task #19)
 - Collaboration and change history (tasks #20, #21)
