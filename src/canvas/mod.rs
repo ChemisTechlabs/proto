@@ -848,6 +848,10 @@ pub struct ProjectState {
     /// Phase 3b-2: bumped on every applied live change; part of the tree
     /// sync key so content changes rebuild the component tree.
     pub(crate) content_revision: u64,
+    /// GPUI-side frame plans cached by generation/content revision (issue
+    /// #58). The render path borrows this behind a `RefCell` because it holds
+    /// `&self`; the live bridge invalidates through `content_revision`.
+    pub(crate) plan_cache: std::cell::RefCell<custom_canvas::FramePlanCache>,
     /// Per-board viewport (zoom scale) state, keyed by stable board path.
     /// Preserved when switching board tabs within this project.
     pub viewports: ViewportStore,
@@ -928,6 +932,7 @@ impl ProjectState {
             tabs,
             db: None,
             content_revision: 0,
+            plan_cache: std::cell::RefCell::new(custom_canvas::FramePlanCache::new()),
             viewports: ViewportStore::new(),
             scroll_handles,
             viewport_sizes: std::cell::RefCell::new(std::collections::HashMap::new()),
@@ -3148,6 +3153,7 @@ impl CanvasView {
         state.player_button_hits.borrow_mut().clear();
         let content: gpui_kit::AnyElement = {
             let mut entries = state.frame_scroll_handles.borrow_mut();
+            let mut plan_cache = state.plan_cache.borrow_mut();
             let mut registry = frame_plan::ScrollRegistry {
                 entries: &mut entries,
                 board_path,
@@ -3157,7 +3163,7 @@ impl CanvasView {
             // resolved placement builds its three buttons and publishes
             // their rects at prepaint.
             let view_states = state.frame_view.borrow();
-            custom_canvas::prototype_content(
+            custom_canvas::prototype_content_with_cache(
                 project,
                 board,
                 board_path,
@@ -3172,6 +3178,8 @@ impl CanvasView {
                     view_states: &view_states,
                     hits: state.player_button_hits.clone(),
                 }),
+                &mut plan_cache,
+                state.content_revision,
             )
             .into_any_element()
         };

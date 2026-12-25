@@ -323,6 +323,8 @@ use crate::{Board, Placement, Workspace};
 // - `PROTOTYPE_CONTENT_CALLS`: times `prototype_content` was invoked
 //   through the `render_board_canvas` hook (mod.rs) on this thread.
 // - `PROTOTYPE_CANVAS_BUILT`: times it built a [`CustomCanvas`].
+// - `FRAME_PLAN_CALLS`: times the resolved-placement path actually ran
+//   `plan_frame`, used to prove plan-cache hits and invalidation.
 //
 // Thread-local keeps parallel tests isolated: each `#[gpui_kit::test]`
 // renders on its own thread, so increments from other tests cannot
@@ -331,6 +333,7 @@ use crate::{Board, Placement, Workspace};
 thread_local! {
     static PROTOTYPE_CONTENT_CALLS: Cell<usize> = const { Cell::new(0) };
     static PROTOTYPE_CANVAS_BUILT: Cell<usize> = const { Cell::new(0) };
+    static FRAME_PLAN_CALLS: Cell<usize> = const { Cell::new(0) };
 }
 
 // ------------------------------------------------------------------
@@ -4556,6 +4559,87 @@ fn plan_root_path(plan: &NodePlan) -> String {
     }
 }
 
+/// Cache key of one frame plan (issue #58). `board_path` is required in
+/// addition to frame and placement because `id_prefix`, and therefore every
+/// emitted element id, is board-scoped. `content_revision` is bumped by the
+/// live bridge on every applied change and reload; `generation` changes on
+/// every project open.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct FramePlanKey {
+    generation: u64,
+    content_revision: u64,
+    board_path: String,
+    frame_path: String,
+    placement_id: String,
+}
+
+impl FramePlanKey {
+    fn new(
+        generation: u64,
+        content_revision: u64,
+        board_path: &str,
+        frame_path: &str,
+        placement_id: &str,
+    ) -> Self {
+        Self {
+            generation,
+            content_revision,
+            board_path: board_path.to_string(),
+            frame_path: frame_path.to_string(),
+            placement_id: placement_id.to_string(),
+        }
+    }
+}
+
+/// The scale-independent half of a resolved placement build. Conversion to
+/// `ProtoNode` deliberately stays outside the cache: it runs with the current
+/// editor colors and creates fresh scroll state for `patch_scroll_handles`.
+struct CachedFramePlan {
+    plan: NodePlan,
+    overlays: Vec<NodePlan>,
+    diags: super::diagnostics::RenderDiagnostics,
+}
+
+/// GPUI-side frame-plan cache (issue #58). `live_update::RenderCache` stays
+/// free of GPUI and canvas types; this owner holds the actual plans and uses
+/// the project generation/content revision that the live bridge maintains as
+/// the invalidation boundary. Changing either boundary clears every entry, so
+/// old revisions cannot accumulate or serve stale content.
+#[derive(Default)]
+pub(crate) struct FramePlanCache {
+    boundary: Option<(u64, u64)>,
+    entries: std::collections::HashMap<FramePlanKey, CachedFramePlan>,
+}
+
+impl FramePlanCache {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    fn sync(&mut self, generation: u64, content_revision: u64) {
+        let boundary = (generation, content_revision);
+        if self.boundary != Some(boundary) {
+            self.entries.clear();
+            self.boundary = Some(boundary);
+        }
+    }
+
+    fn get(&mut self, key: &FramePlanKey) -> Option<&CachedFramePlan> {
+        self.sync(key.generation, key.content_revision);
+        self.entries.get(key)
+    }
+
+    fn insert(&mut self, key: FramePlanKey, entry: CachedFramePlan) {
+        self.sync(key.generation, key.content_revision);
+        self.entries.insert(key, entry);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 /// One placement's canvas subtree plus the diagnostics collected
 /// while building it. Factored out of [`prototype_content`] so tests can
 /// inspect nodes and diagnostics without a window.
@@ -4585,6 +4669,20 @@ fn build_placement(
     rect: &PlacementRect,
     colors: &ColorTokens,
 ) -> PlacementBuild {
+    build_placement_impl(project, id_prefix, placement, rect, colors, None)
+}
+
+/// Resolved placements may reuse the cached scale-independent plan. The
+/// caller supplies the key, which carries the project generation, content
+/// revision, board, frame and placement identity (issue #58).
+fn build_placement_impl(
+    project: &LoadedProject,
+    id_prefix: &str,
+    placement: &Placement,
+    rect: &PlacementRect,
+    colors: &ColorTokens,
+    mut cache: Option<(&mut FramePlanCache, FramePlanKey)>,
+) -> PlacementBuild {
     let workspace: &Workspace = &project.workspace;
     let fill = super::board_canvas::surface_fill(project, placement)
         .unwrap_or(super::board_canvas::SURFACE_FILL_FALLBACK);
@@ -4596,6 +4694,24 @@ fn build_placement(
     let mut diags = super::diagnostics::RenderDiagnostics::new();
     match (rect.resolved, frame) {
         (true, Some(frame)) => {
+            if let Some((cache, key)) = cache.as_mut() {
+                if let Some(cached) = cache.get(key) {
+                    let mut diags = cached.diags.clone();
+                    let content = convert_frame_plan(
+                        id_prefix,
+                        &cached.plan,
+                        &cached.overlays,
+                        colors,
+                        &mut diags,
+                    );
+                    return PlacementBuild {
+                        node: ProtoNode::Box(placement_proto_box(
+                            id_prefix, rect, fill, colors, content,
+                        )),
+                        diags,
+                    };
+                }
+            }
             let ctx = EvalContext::new(
                 workspace,
                 &project.themes,
@@ -4606,6 +4722,8 @@ fn build_placement(
             // Issue #36: image srcs resolve against the project's
             // assets_root under its source directory.
             .with_assets_root(project.assets_root_dir());
+            #[cfg(test)]
+            FRAME_PLAN_CALLS.with(|c| c.set(c.get() + 1));
             let plan = plan_frame(&ctx, 1.0, id_prefix, &mut diags);
             // Overlay flow-escape (the overlay step): lift every overlay
             // out of the plan tree (`frame_plan::hoist_overlays`) and
@@ -4616,94 +4734,21 @@ fn build_placement(
             // their declared parent's geometry and paint above all
             // non-overlay content (paint order is tree order).
             let (plan, overlays) = hoist_overlays(plan);
-            let overlay_nodes: Vec<ProtoNode> = overlays
-                .iter()
-                .filter_map(|overlay| {
-                    plan_to_proto_with_colors(
-                        overlay,
-                        &ParentCtx::Viewport,
-                        1.0,
-                        ConvertColors {
-                            placeholder_text: colors.foreground,
-                        },
-                    )
-                    .map(|node| wrap_overlay_proto(&plan_root_path(overlay), node))
-                })
-                .collect();
-            match &plan {
-                NodePlan::Hidden => {
-                    // The deleted native emitter emitted no content for a
-                    // hidden root (`emit_node` → None): the placement
-                    // renders as outline + fill only. An inert empty
-                    // Group mirrors that (paints nothing, lays out
-                    // nothing). A root overlay lands here too (its slot
-                    // is Hidden after hoisting) — the hoisted overlays
-                    // still paint.
-                    let mut content = vec![ProtoNode::Group(ProtoGroup {
-                        path: format!("{id_prefix}/content-empty"),
-                        style: base_style(),
-                        children: Vec::new(),
-                    })];
-                    content.extend(overlay_nodes);
-                    PlacementBuild {
-                        node: ProtoNode::Box(placement_proto_box(
-                            id_prefix, rect, fill, colors, content,
-                        )),
-                        diags,
-                    }
-                }
-                _ => match plan_to_proto_with_colors(
-                    &plan,
-                    &ParentCtx::Viewport,
-                    1.0,
-                    ConvertColors {
-                        placeholder_text: colors.foreground,
+            let planning_diags = diags.clone();
+            let content = convert_frame_plan(id_prefix, &plan, &overlays, colors, &mut diags);
+            if let Some((cache, key)) = cache.as_mut() {
+                cache.insert(
+                    key.clone(),
+                    CachedFramePlan {
+                        plan,
+                        overlays,
+                        diags: planning_diags,
                     },
-                ) {
-                    Some(frame_root) => {
-                        let mut content = vec![frame_root];
-                        content.extend(overlay_nodes);
-                        PlacementBuild {
-                            node: ProtoNode::Box(placement_proto_box(
-                                id_prefix, rect, fill, colors, content,
-                            )),
-                            diags,
-                        }
-                    }
-                    None => {
-                        // DEFENSIVE TOTALITY GUARD — unreachable by
-                        // construction: conversion is total (the only
-                        // `None` result is `NodePlan::Hidden`, handled by
-                        // the hidden-root arm above), so no real input
-                        // reaches this arm. Kept so a future conversion
-                        // change fails loudly (identified fallback plus a
-                        // diagnostic pushed BEFORE the caller logs)
-                        // instead of panicking or silently dropping the
-                        // placement.
-                        diags.push(super::diagnostics::RenderDiagnostic::new(
-                            plan_root_path(&plan),
-                            None,
-                            super::diagnostics::DiagnosticKind::PrototypeUnsupported,
-                            "placement root conversion returned None unexpectedly; identified fallback rendered (defensive totality guard)",
-                        ));
-                        let fallback = placeholder_to_proto(
-                            &namespaced_element_id(id_prefix, "unsupported-root"),
-                            "unsupported placement root",
-                            1.0,
-                            ConvertColors {
-                                placeholder_text: colors.foreground,
-                            },
-                        );
-                        let mut content = vec![fallback];
-                        content.extend(overlay_nodes);
-                        PlacementBuild {
-                            node: ProtoNode::Box(placement_proto_box(
-                                id_prefix, rect, fill, colors, content,
-                            )),
-                            diags,
-                        }
-                    }
-                },
+                );
+            }
+            PlacementBuild {
+                node: ProtoNode::Box(placement_proto_box(id_prefix, rect, fill, colors, content)),
+                diags,
             }
         }
         // Rect-only/unresolved or dangling frame: the rect-only path
@@ -4713,6 +4758,91 @@ fn build_placement(
                 id_prefix, rect, fill, colors,
             )),
             diags,
+        },
+    }
+}
+
+/// Convert a resolved frame plan and its hoisted overlays into placement
+/// content. This runs on both cache misses and hits, always with the current
+/// editor colors; only evaluation/planning is cached (issue #58). The
+/// defensive root-conversion diagnostic remains local to this call and is
+/// therefore never hidden by a cached plan.
+fn convert_frame_plan(
+    id_prefix: &str,
+    plan: &NodePlan,
+    overlays: &[NodePlan],
+    colors: &ColorTokens,
+    diags: &mut super::diagnostics::RenderDiagnostics,
+) -> Vec<ProtoNode> {
+    let overlay_nodes: Vec<ProtoNode> = overlays
+        .iter()
+        .filter_map(|overlay| {
+            plan_to_proto_with_colors(
+                overlay,
+                &ParentCtx::Viewport,
+                1.0,
+                ConvertColors {
+                    placeholder_text: colors.foreground,
+                },
+            )
+            .map(|node| wrap_overlay_proto(&plan_root_path(overlay), node))
+        })
+        .collect();
+    match plan {
+        NodePlan::Hidden => {
+            // The deleted native emitter emitted no content for a hidden
+            // root (`emit_node` → None): the placement renders as outline
+            // + fill only. An inert empty Group mirrors that (paints
+            // nothing, lays out nothing). A root overlay lands here too
+            // (its slot is Hidden after hoisting) — the hoisted overlays
+            // still paint.
+            let mut content = vec![ProtoNode::Group(ProtoGroup {
+                path: format!("{id_prefix}/content-empty"),
+                style: base_style(),
+                children: Vec::new(),
+            })];
+            content.extend(overlay_nodes);
+            content
+        }
+        _ => match plan_to_proto_with_colors(
+            plan,
+            &ParentCtx::Viewport,
+            1.0,
+            ConvertColors {
+                placeholder_text: colors.foreground,
+            },
+        ) {
+            Some(frame_root) => {
+                let mut content = vec![frame_root];
+                content.extend(overlay_nodes);
+                content
+            }
+            None => {
+                // DEFENSIVE TOTALITY GUARD — unreachable by construction:
+                // conversion is total (the only `None` result is
+                // `NodePlan::Hidden`, handled by the hidden-root arm above),
+                // so no real input reaches this arm. Kept so a future
+                // conversion change fails loudly (identified fallback plus
+                // a diagnostic pushed BEFORE the caller logs) instead of
+                // panicking or silently dropping the placement.
+                diags.push(super::diagnostics::RenderDiagnostic::new(
+                    plan_root_path(plan),
+                    None,
+                    super::diagnostics::DiagnosticKind::PrototypeUnsupported,
+                    "placement root conversion returned None unexpectedly; identified fallback rendered (defensive totality guard)",
+                ));
+                let fallback = placeholder_to_proto(
+                    &namespaced_element_id(id_prefix, "unsupported-root"),
+                    "unsupported placement root",
+                    1.0,
+                    ConvertColors {
+                        placeholder_text: colors.foreground,
+                    },
+                );
+                let mut content = vec![fallback];
+                content.extend(overlay_nodes);
+                content
+            }
         },
     }
 }
@@ -5058,6 +5188,7 @@ fn player_controls_chrome(
 /// builds no player chrome (every pre-issue-#42 path); when present,
 /// EVERY resolved placement gets its three player buttons as next
 /// siblings after the title overlay (always visible since issue #46).
+#[cfg(test)]
 pub fn prototype_content(
     project: &LoadedProject,
     board: &Board,
@@ -5071,6 +5202,59 @@ pub fn prototype_content(
     scrolls: &mut ScrollRegistry<'_>,
     player: Option<PlayerChromeInput<'_>>,
 ) -> CustomCanvas {
+    prototype_content_impl(
+        project, board, board_path, rects, scale, content_w, content_h, generation, colors,
+        scrolls, player, None,
+    )
+}
+
+/// Production board-content entry with the project-owned frame-plan cache
+/// (issue #58). `content_revision` is the live bridge's invalidation boundary.
+pub(crate) fn prototype_content_with_cache(
+    project: &LoadedProject,
+    board: &Board,
+    board_path: &str,
+    rects: &[PlacementRect],
+    scale: f32,
+    content_w: f32,
+    content_h: f32,
+    generation: u64,
+    colors: &ColorTokens,
+    scrolls: &mut ScrollRegistry<'_>,
+    player: Option<PlayerChromeInput<'_>>,
+    plan_cache: &mut FramePlanCache,
+    content_revision: u64,
+) -> CustomCanvas {
+    prototype_content_impl(
+        project,
+        board,
+        board_path,
+        rects,
+        scale,
+        content_w,
+        content_h,
+        generation,
+        colors,
+        scrolls,
+        player,
+        Some((plan_cache, content_revision)),
+    )
+}
+
+fn prototype_content_impl(
+    project: &LoadedProject,
+    board: &Board,
+    board_path: &str,
+    rects: &[PlacementRect],
+    scale: f32,
+    content_w: f32,
+    content_h: f32,
+    generation: u64,
+    colors: &ColorTokens,
+    scrolls: &mut ScrollRegistry<'_>,
+    player: Option<PlayerChromeInput<'_>>,
+    mut plan_cache: Option<(&mut FramePlanCache, u64)>,
+) -> CustomCanvas {
     #[cfg(test)]
     PROTOTYPE_CONTENT_CALLS.with(|c| c.set(c.get() + 1));
     // Every placement in board order; paint/hit order = tree order.
@@ -5082,7 +5266,20 @@ pub fn prototype_content(
     let mut children = Vec::with_capacity(board.frames.len() * 5);
     for (placement, rect) in board.frames.iter().zip(rects.iter()) {
         let id_prefix = placement_id_prefix(generation, board_path, &placement.id);
-        let mut build = build_placement(project, &id_prefix, placement, rect, colors);
+        let cache_context = plan_cache.as_mut().map(|(cache, content_revision)| {
+            (
+                &mut **cache,
+                FramePlanKey::new(
+                    generation,
+                    *content_revision,
+                    board_path,
+                    &placement.frame,
+                    &placement.id,
+                ),
+            )
+        });
+        let mut build =
+            build_placement_impl(project, &id_prefix, placement, rect, colors, cache_context);
         // Per-placement plan diagnostics log (preserved): runs after
         // build_placement, so even the defensive-guard
         // PrototypeUnsupported entry would be logged too.
@@ -9496,6 +9693,106 @@ mod tests {
         assert!(content_paths.iter().any(|p| p == "root/small"));
         assert!(content_paths.iter().any(|p| p == "root/label"));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn build_placement_plan_cache_hits_and_invalidates_on_revision_and_generation() {
+        let mut project = example_project("component_catalog_proto");
+        let board = board_of(&project, "catalog.board.json");
+        let placement = board.frames[0].clone();
+        let rects = super::super::board_canvas::placement_rects(&project.workspace, board);
+        let rect = rects[0].clone();
+        let colors = ColorTokens::light();
+        let mut cache = FramePlanCache::new();
+        let calls = || FRAME_PLAN_CALLS.with(|c| c.get());
+        let build = |project: &LoadedProject,
+                     rect: &PlacementRect,
+                     cache: &mut FramePlanCache,
+                     generation: u64,
+                     content_revision: u64| {
+            let key = FramePlanKey::new(
+                generation,
+                content_revision,
+                "catalog.board.json",
+                &placement.frame,
+                &placement.id,
+            );
+            let id_prefix = placement_id_prefix(generation, "catalog.board.json", &placement.id);
+            build_placement_impl(
+                project,
+                &id_prefix,
+                &placement,
+                rect,
+                &colors,
+                Some((cache, key)),
+            )
+        };
+        let paths = |build: &PlacementBuild| {
+            let mut paths = Vec::new();
+            let ProtoNode::Box(placement_box) = &build.node else {
+                panic!("placement node must be a box")
+            };
+            for child in &placement_box.children {
+                collect_paths(child, &mut paths);
+            }
+            paths
+        };
+
+        let before = calls();
+        let first = build(&project, &rect, &mut cache, 7, 11);
+        assert_eq!(calls(), before + 1, "first build must plan");
+
+        // Pan/zoom changes the placement rect, not the scale-independent
+        // plan key. The hit must still convert with the current geometry.
+        let mut panned_zoomed = rect.clone();
+        panned_zoomed.x += 37.0;
+        panned_zoomed.y -= 19.0;
+        panned_zoomed.w *= 1.25;
+        panned_zoomed.h *= 1.25;
+        let second = build(&project, &panned_zoomed, &mut cache, 7, 11);
+        assert_eq!(
+            calls(),
+            before + 1,
+            "pan/zoom with the same key must hit the plan cache"
+        );
+        assert_eq!(paths(&first), paths(&second), "hit must preserve content");
+        let ProtoNode::Box(second_box) = &second.node else {
+            panic!("placement node must be a box")
+        };
+        assert_eq!(
+            second_box.style.inset.left,
+            Length::from(px(panned_zoomed.x))
+        );
+        assert_eq!(
+            second_box.style.size.width,
+            Length::from(px(panned_zoomed.w))
+        );
+        assert_eq!(cache.len(), 1);
+
+        // A content change without a revision bump is outside the contract;
+        // the live bridge bumps the revision for every applied change.
+        for (path, frame) in &mut project.workspace.frames {
+            if path == "catalog.frame.json" {
+                frame
+                    .state
+                    .get_mut("ui.modal_open")
+                    .expect("ui.modal_open state var")
+                    .default = crate::IrValue::Bool(true);
+            }
+        }
+        let third = build(&project, &rect, &mut cache, 7, 12);
+        assert_eq!(calls(), before + 2, "a new content revision must miss");
+        assert!(
+            paths(&third)
+                .iter()
+                .any(|path| path.ends_with("/overlay-wrap")),
+            "the revised plan must contain the newly opened modal overlay"
+        );
+        assert_eq!(cache.len(), 1, "old revision entries must be cleared");
+
+        let _fourth = build(&project, &rect, &mut cache, 8, 12);
+        assert_eq!(calls(), before + 3, "a new project generation must miss");
+        assert_eq!(cache.len(), 1, "old generation entries must be cleared");
     }
 
     #[test]
