@@ -658,6 +658,26 @@ impl OwnerHitState {
             sequence,
         };
     }
+
+    /// Whether a live (routable) hitbox is currently registered. Read by
+    /// the scroll router's latch revalidation (issue #59): a culled
+    /// placement keeps its retained scroll entry but has no live hitbox,
+    /// so a latched gesture must not be honored for it.
+    pub(crate) fn is_live(&self) -> bool {
+        self.hitbox.is_some()
+    }
+
+    /// Invalidate the registered hitbox (issue #59 placement culling): a
+    /// culled placement keeps its retained scroll entry (handle, offset,
+    /// custom metrics, owner counter) but its hitbox must no longer route
+    /// wheel events, so fresh hit-testing cannot use stale offscreen
+    /// positions. The next VISIBLE prepaint re-registers a fresh hitbox
+    /// through [`OwnerHitState::register`], so a cull->visible transition
+    /// refreshes the hitbox and preserves the inner scroll offset held by
+    /// the retained handle.
+    pub(crate) fn invalidate(&mut self) {
+        self.hitbox = None;
+    }
 }
 
 /// One-time board scroll offset initialization data (wave C'), carried
@@ -666,6 +686,11 @@ impl OwnerHitState {
 /// bbox top-left.
 pub(crate) struct BoardOffsetInit {
     handle: ScrollHandle,
+    // Inputs captured by render for virtual bounds and placement culling.
+    // Prepaint compares them with the resolved handle state and schedules a
+    // healing frame when layout or scrolling changed either input mid-frame.
+    render_size: (f32, f32),
+    render_offset: gpui_kit::Point<gpui_kit::Pixels>,
     board_path: String,
     initialized: std::rc::Rc<std::cell::RefCell<std::collections::HashSet<String>>>,
 }
@@ -756,6 +781,22 @@ impl Element for OwnerHitbox {
             }
         }
         let _ = self.child.prepaint(window, cx);
+        // Render chose the virtual bounds and culling viewport from the
+        // captured inputs. Prepaint can resolve newer scroll bounds or
+        // clamp the offset, so request a healing frame instead of leaving
+        // culling in the stale coordinate space until an unrelated redraw.
+        if let Some(init) = &self.init {
+            let size = init.handle.bounds().size;
+            let offset = init.handle.offset();
+            let w = size.width.as_f32();
+            let h = size.height.as_f32();
+            // Render substitutes a nonzero fallback while bounds are zero.
+            // Comparing that fallback with a persistently zero resolved size
+            // would request frames forever; a later positive size heals.
+            if w > 0.0 && h > 0.0 && ((w, h) != init.render_size || offset != init.render_offset) {
+                window.request_animation_frame();
+            }
+        }
     }
 
     fn paint(
@@ -2056,7 +2097,7 @@ impl CanvasView {
         // scroll) cannot change the owner mid-gesture. The latch expires
         // after SCROLL_GESTURE_TIMEOUT of inactivity, zero-delta events,
         // or a zoom modifier (which switches to the zoom path).
-        let latch_valid = !zoom_modifier
+        let mut latch_valid = !zoom_modifier
             && has_delta
             && self.scroll_gesture_owner.is_some()
             && self
@@ -2075,6 +2116,35 @@ impl CanvasView {
         if zoom_modifier {
             self.scroll_gesture_owner = None;
             self.scroll_gesture_last_instant = None;
+        }
+
+        // Issue #59 latch revalidation: a present Inner(key) entry is
+        // honored only while it belongs to the active board and still has a
+        // live/routable hitbox. Placement culling retains the entry but
+        // invalidates its hitbox; that present-but-not-routable case clears
+        // the latch and falls through to fresh hit-testing for THIS event.
+        // A MISSING entry is different: preserve the latch so phase 2 runs
+        // its missing-entry consume arm without scrolling or board fallback.
+        // Board latches are unaffected (the board hitbox is always live).
+        if latch_valid {
+            let latched_inner = match &self.scroll_gesture_owner {
+                Some(scroll_router::ScrollOwner::Inner(key)) => Some(key.clone()),
+                _ => None,
+            };
+            if let Some(key) = latched_inner {
+                let routable = self.active_project_state().and_then(|state| {
+                    state
+                        .frame_scroll_handles
+                        .borrow()
+                        .get(&key)
+                        .map(|entry| entry.is_routable_for(&path))
+                });
+                if routable == Some(false) {
+                    self.scroll_gesture_owner = None;
+                    self.scroll_gesture_last_instant = None;
+                    latch_valid = false;
+                }
+            }
         }
 
         // Phase 1: read-only hit-testing using an immutable borrow.
@@ -3120,6 +3190,22 @@ impl CanvasView {
                 ..r.clone()
             })
             .collect();
+        // The optional culling viewport shares shifted_rects' shifted,
+        // unscaled logical coordinate space. The initial offset is applied
+        // later by OwnerHitbox::prepaint, so do not expose a viewport until
+        // that initialization has completed for this board.
+        let render_offset = scroll_handle.offset();
+        let culling_viewport = if state.offset_initialized.borrow().contains(board_path) {
+            Some(board_canvas::PlacementViewport::from_scroll_offset(
+                render_offset.x.as_f32(),
+                render_offset.y.as_f32(),
+                viewport_w,
+                viewport_h,
+                scale,
+            ))
+        } else {
+            None
+        };
         // Per-board scroll handle: each board retains its own ScrollHandle
         // keyed by stable board path, so switching tabs restores that
         // board's own offset. The ElementId is namespaced by project
@@ -3168,6 +3254,7 @@ impl CanvasView {
                 board,
                 board_path,
                 &shifted_rects,
+                culling_viewport,
                 scale,
                 virtual_bounds.width,
                 virtual_bounds.height,
@@ -3225,6 +3312,8 @@ impl CanvasView {
             self.owner_counter.clone(),
             Some(BoardOffsetInit {
                 handle: scroll_handle.clone(),
+                render_size: (viewport_w, viewport_h),
+                render_offset,
                 board_path: board_path.to_string(),
                 initialized: state.offset_initialized.clone(),
             }),
@@ -6487,6 +6576,131 @@ mod tests {
             );
         }
 
+        /// The issue #59 culling fixture: TWO boards. `home.board.json`
+        /// is the initially active board (one placement); tests switch
+        /// to `cull.board.json`, whose board holds TWO placements of the
+        /// same 400x300 frame — `main` at (0, 0) and `far` at (0, 1000).
+        /// The frame root holds one vertical scroller (`root/scroller`,
+        /// a 100px viewport over 180px of rows, so an 80px range).
+        ///
+        /// Why two placements: the wave-B' dynamic margin expands the
+        /// scrollable content by exactly one viewport per side, so a
+        /// SINGLE placement spanning the whole bbox always touches the
+        /// viewport edge at the scroll limits, and the issue #59
+        /// 1-screen-px hairline allowance keeps it unculled at any zoom
+        /// (verified algebraically in `board_canvas` tests). A second
+        /// placement makes the bbox (1300 tall) taller than `main`
+        /// (300), so scrolling the board to its bottom limit culls
+        /// `main` through the production render path while `far` stays
+        /// visible, touching the viewport's top edge.
+        fn write_culling_project(dir: &Path) {
+            write(
+                dir,
+                "project.json",
+                r##"{
+  "Project": {
+    "schema_version": "1.0.0",
+    "meta": {
+      "id": "culling-project",
+      "name": "Culling",
+      "author": "test",
+      "created": "2026-12-19",
+      "updated": "2026-12-19"
+    },
+    "defaults": { "theme": "brand", "mode": "light" },
+    "boards": ["home.board.json", "cull.board.json"],
+    "frames": ["cull.frame.json"],
+    "themes": ["brand.theme.json"]
+  }
+}"##,
+            );
+            write(
+                dir,
+                "brand.theme.json",
+                r##"{ "Theme": { "name": "brand", "mode": "light",
+  "groups": { "color": { "$type": "color", "tokens": {
+    "surface": { "$value": "#ffffff" },
+    "canvas": { "$value": "#f0f0f2" },
+    "on-surface": { "$value": "#1a1a1a" }
+  } } } } }"##,
+            );
+            write(
+                dir,
+                "home.board.json",
+                r##"{
+  "Board": {
+    "meta": { "id": "home", "title": "Home" },
+    "parent": { "project": "culling-project" },
+    "layout": "absolute",
+    "frames": [
+      { "id": "home", "frame": "cull.frame.json", "position": { "x": 0, "y": 0 } }
+    ]
+  }
+}"##,
+            );
+            write(
+                dir,
+                "cull.board.json",
+                r##"{
+  "Board": {
+    "meta": { "id": "cull", "title": "Cull" },
+    "parent": { "project": "culling-project" },
+    "layout": "absolute",
+    "frames": [
+      { "id": "main", "frame": "cull.frame.json", "position": { "x": 0, "y": 0 } },
+      { "id": "far", "frame": "cull.frame.json", "position": { "x": 0, "y": 1000 } }
+    ]
+  }
+}"##,
+            );
+            write(
+                dir,
+                "cull.frame.json",
+                r##"{
+  "Frame": {
+    "id": "cull",
+    "title": "Cull",
+    "theme": { "name": "brand", "mode": "light" },
+    "viewport": { "width": 400, "height": 300 },
+    "root": {
+      "id": "root",
+      "type": "page",
+      "props": { "page": { "layout": "column" } },
+      "style": { "background": "$color.surface" },
+      "children": [
+        {
+          "id": "scroller",
+          "type": "container",
+          "props": { "container": {
+            "scroll": "vertical",
+            "width": { "mode": "fill" },
+            "height": { "mode": "fixed", "value": 100 }
+          } },
+          "children": [
+            { "id": "row-1", "type": "container",
+              "props": { "container": { "width": { "mode": "fill" }, "height": { "mode": "fixed", "value": 60 } } } },
+            { "id": "row-2", "type": "container",
+              "props": { "container": { "width": { "mode": "fill" }, "height": { "mode": "fixed", "value": 60 } } } },
+            { "id": "row-3", "type": "container",
+              "props": { "container": { "width": { "mode": "fill" }, "height": { "mode": "fixed", "value": 60 } } } }
+          ]
+        }
+      ]
+    }
+  }
+}"##,
+            );
+        }
+
+        /// Registry key of the culling fixture's `root/scroller` node in
+        /// one placement of `cull.board.json`.
+        fn cull_scroll_key(generation: u64, placement_id: &str) -> String {
+            let prefix =
+                frame_plan::placement_id_prefix(generation, "cull.board.json", placement_id);
+            let element_id = frame_plan::namespaced_element_id(&prefix, "root/scroller");
+            frame_plan::scroll_registry_key(&element_id)
+        }
+
         /// Registry key of one router-fixture inner scroller node.
         fn router_scroll_key(generation: u64, node_path: &str) -> String {
             let prefix = frame_plan::placement_id_prefix(generation, "router.board.json", "main");
@@ -8578,6 +8792,876 @@ mod tests {
                         .offset(),
                     board_start,
                     "the board must not move"
+                );
+            })
+            .unwrap();
+        }
+
+        /// Issue #59 driver-window proof of the placement-culling
+        /// lifecycle through the PRODUCTION render path:
+        ///
+        /// 1. offset_initialized guard: the FIRST render of a board
+        ///    builds every placement (no culling viewport before the
+        ///    board offset initialization completes) — the offscreen
+        ///    `far` placement's scroll entry exists with a live hitbox
+        ///    after one render;
+        /// 2. once initialized, the production render culls the
+        ///    offscreen placement: its registry entry and retained
+        ///    inner offset survive, but its owner hitbox is
+        ///    invalidated;
+        /// 3. fresh wheel hit-testing can no longer select or move the
+        ///    culled inner scroller;
+        /// 4. scrolling the placement back into view re-registers a
+        ///    fresh live hitbox and preserves the retained offset.
+        #[gpui_kit::test]
+        async fn culled_placement_hitbox_lifecycle_production(cx: &mut TestAppContext) {
+            let dir = super::temp_dir("cull-lifecycle");
+            write_culling_project(&dir);
+            let (window_handle, view) = open_project_dir(cx, dir).await;
+
+            cx.update_window(window_handle, |_any_view, window, cx| {
+                // `home.board.json` is the initially active board, so
+                // the culling board's first render happens only now,
+                // under test control.
+                view.update(cx, |v, cx| v.select_board(1, cx));
+                let generation = view.read(cx).active_project_state().unwrap().generation;
+                let main_key = cull_scroll_key(generation, "main");
+                let far_key = cull_scroll_key(generation, "far");
+
+                // Frame 1 of the culling board: the board offset is not
+                // initialized yet, so the production render must build
+                // EVERY placement (the offset_initialized guard) —
+                // including the offscreen `far` placement.
+                window.render_frame(cx);
+                {
+                    let registry = view.read(cx).test_frame_scroll_handles().borrow();
+                    let far = registry
+                        .get(&far_key)
+                        .expect("far entry built on the first render");
+                    assert!(
+                        far.owner.borrow().is_live(),
+                        "far hitbox registered before offset initialization"
+                    );
+                    assert!(
+                        registry.contains_key(&main_key),
+                        "main entry built on the first render"
+                    );
+                }
+
+                // Frame 2: the offset initialized at frame 1's
+                // prepaint, so the production render now culls the
+                // offscreen `far` placement and invalidates its
+                // hitbox, while the visible `main` placement keeps its
+                // live hitbox.
+                window.render_frame(cx);
+                {
+                    let registry = view.read(cx).test_frame_scroll_handles().borrow();
+                    let far = registry
+                        .get(&far_key)
+                        .expect("far entry retained after culling");
+                    assert!(
+                        !far.owner.borrow().is_live(),
+                        "culled far hitbox invalidated"
+                    );
+                    let main = registry.get(&main_key).expect("main entry retained");
+                    assert!(
+                        main.owner.borrow().is_live(),
+                        "visible main hitbox stays live"
+                    );
+                }
+
+                let board_start = settle_board(window, cx, &view, "cull.board.json");
+                activate_play_all(&view, cx);
+
+                // A real visible inner scroller with a live hitbox:
+                // scroll it through the production router so it holds
+                // a retained offset.
+                let entry = view
+                    .read(cx)
+                    .test_frame_scroll_handles()
+                    .borrow()
+                    .get(&main_key)
+                    .expect("main inner entry")
+                    .clone();
+                let inner = entry.handle.clone();
+                let inner_bounds = scroller_viewport_bounds(&entry);
+                assert!(
+                    inner_bounds.size.height.as_f32() > 0.0,
+                    "inner scroller bounds resolved"
+                );
+                assert!(entry.owner.borrow().is_live(), "inner hitbox live");
+                let at = point(
+                    px(inner_bounds.origin.x.as_f32() + inner_bounds.size.width.as_f32() / 2.0),
+                    px(inner_bounds.origin.y.as_f32() + inner_bounds.size.height.as_f32() / 2.0),
+                );
+                let result = dispatch_scroll(
+                    window,
+                    at,
+                    gpui_kit::Modifiers::none(),
+                    gpui_kit::ScrollDelta::Pixels(point(px(0.0), px(-30.0))),
+                    cx,
+                );
+                assert!(!result.propagate, "routed inner scroll is consumed");
+                assert_eq!(
+                    inner.offset(),
+                    point(px(0.0), px(-30.0)),
+                    "the inner scroller owns the gesture"
+                );
+
+                // End the gesture: a zero-delta event clears the latch,
+                // so the next wheel is a FRESH hit-testing event.
+                dispatch_scroll(
+                    window,
+                    at,
+                    gpui_kit::Modifiers::none(),
+                    gpui_kit::ScrollDelta::Pixels(point(px(0.0), px(0.0))),
+                    cx,
+                );
+
+                // Cull `main` through the production render path: scroll
+                // the board to its bottom limit (the offset is test
+                // setup; the cull itself happens in the render).
+                let board = view
+                    .read(cx)
+                    .scroll_handle_read("cull.board.json")
+                    .expect("board handle");
+                let max = board.max_offset();
+                assert!(max.y.as_f32() > 0.0, "board has a vertical scroll range");
+                view.update(cx, |v, cx| {
+                    v.scroll_handle_for("cull.board.json")
+                        .set_offset(point(px(board_start.x.as_f32()), px(-max.y.as_f32())));
+                    cx.notify();
+                });
+                window.render_frame(cx);
+
+                // The culled placement RETAINS its registry entry and
+                // its retained inner offset but LOSES its routable
+                // hitbox.
+                {
+                    let registry = view.read(cx).test_frame_scroll_handles().borrow();
+                    let entry = registry.get(&main_key).expect("culled entry retained");
+                    assert!(
+                        !entry.owner.borrow().is_live(),
+                        "culled main hitbox invalidated"
+                    );
+                    assert_eq!(
+                        entry.handle.offset(),
+                        point(px(0.0), px(-30.0)),
+                        "culling preserves the retained inner offset"
+                    );
+                }
+
+                // Fresh wheel hit-testing at the inner scroller's old
+                // screen position can no longer select it: the event
+                // falls through to the board owner.
+                let result = dispatch_scroll(
+                    window,
+                    at,
+                    gpui_kit::Modifiers::none(),
+                    gpui_kit::ScrollDelta::Pixels(point(px(0.0), px(-30.0))),
+                    cx,
+                );
+                assert!(
+                    !result.propagate,
+                    "fresh hit-testing routes the event to the board"
+                );
+                assert_eq!(
+                    inner.offset(),
+                    point(px(0.0), px(-30.0)),
+                    "the culled inner scroller cannot be selected or moved"
+                );
+                assert!(
+                    view.read(cx).scroll_gesture_owner
+                        != Some(scroll_router::ScrollOwner::Inner(main_key.clone())),
+                    "fresh selection did not re-latch the culled inner"
+                );
+
+                // Scroll `main` back into view: a fresh live hitbox is
+                // registered and the retained offset is preserved.
+                view.update(cx, |v, cx| {
+                    v.scroll_handle_for("cull.board.json")
+                        .set_offset(board_start);
+                    cx.notify();
+                });
+                window.render_frame(cx);
+                window.render_frame(cx);
+                {
+                    let registry = view.read(cx).test_frame_scroll_handles().borrow();
+                    let entry = registry
+                        .get(&main_key)
+                        .expect("main entry retained after re-show");
+                    assert!(
+                        entry.owner.borrow().is_live(),
+                        "fresh hitbox re-registered when visible again"
+                    );
+                    assert_eq!(
+                        entry.handle.offset(),
+                        point(px(0.0), px(-30.0)),
+                        "retained inner offset preserved through cull and re-show"
+                    );
+                }
+            })
+            .unwrap();
+        }
+
+        /// Issue #59 production geometry at non-unit scale: apply the real
+        /// zoom transition, pan through the real scroll router, then check
+        /// retained hitbox liveness against a viewport recomputed from the
+        /// ACTUAL scale, offset, bounds and virtual origin. This guards the
+        /// screen-pixel -> logical-pixel conversions that scale-1 tests
+        /// cannot distinguish.
+        #[gpui_kit::test]
+        async fn zoom_then_pan_culling_uses_scaled_viewport_production(cx: &mut TestAppContext) {
+            let dir = super::temp_dir("cull-zoom-then-pan");
+            write_culling_project(&dir);
+            let (window_handle, view) = open_project_dir(cx, dir).await;
+
+            cx.update_window(window_handle, |_any_view, window, cx| {
+                view.update(cx, |v, cx| v.select_board(1, cx));
+                settle_board(window, cx, &view, "cull.board.json");
+                let generation = view.read(cx).active_project_state().unwrap().generation;
+                let main_key = cull_scroll_key(generation, "main");
+                let far_key = cull_scroll_key(generation, "far");
+                let board = view
+                    .read(cx)
+                    .scroll_handle_read("cull.board.json")
+                    .expect("board handle");
+
+                view.update(cx, |v, cx| {
+                    v.apply_zoom(|viewport| viewport.zoom_in(), cx);
+                });
+                let zoomed_scale = view
+                    .read(cx)
+                    .test_viewports()
+                    .get_or_default("cull.board.json")
+                    .scale();
+                assert!(zoomed_scale > 1.0, "zoom must leave unit scale");
+                window.render_frame(cx);
+                for _ in 0..4 {
+                    if window.simulate_next_frame(cx) == 0 {
+                        break;
+                    }
+                    window.render_frame(cx);
+                }
+                assert_eq!(
+                    window.simulate_next_frame(cx),
+                    0,
+                    "zoom frame demand must settle"
+                );
+
+                // Play is inactive by default, so this real wheel gesture
+                // falls through any inner scroller and pans the board.
+                let bounds = board.bounds();
+                let at = point(
+                    px(bounds.origin.x.as_f32() + bounds.size.width.as_f32() - 40.0),
+                    px(bounds.origin.y.as_f32() + bounds.size.height.as_f32() - 40.0),
+                );
+                let before_pan = board.offset();
+                let result = dispatch_scroll(
+                    window,
+                    at,
+                    gpui_kit::Modifiers::none(),
+                    gpui_kit::ScrollDelta::Pixels(point(px(0.0), px(-240.0))),
+                    cx,
+                );
+                assert!(!result.propagate, "board pan is consumed");
+                assert_ne!(board.offset(), before_pan, "the board actually panned");
+                assert_eq!(
+                    view.read(cx)
+                        .test_viewports()
+                        .get_or_default("cull.board.json")
+                        .scale(),
+                    zoomed_scale,
+                    "plain pan preserves scale"
+                );
+                window.render_frame(cx);
+                for _ in 0..4 {
+                    if window.simulate_next_frame(cx) == 0 {
+                        break;
+                    }
+                    window.render_frame(cx);
+                }
+                assert_eq!(
+                    window.simulate_next_frame(cx),
+                    0,
+                    "pan frame demand must settle"
+                );
+
+                let (scale, offset, bounds, rects) = {
+                    let view_ref = view.read(cx);
+                    let state = view_ref.active_project_state().expect("active project");
+                    let board_def = state
+                        .loaded
+                        .workspace
+                        .boards
+                        .iter()
+                        .find(|(path, _)| path == "cull.board.json")
+                        .map(|(_, board)| board)
+                        .expect("culling board");
+                    (
+                        state
+                            .viewports
+                            .get_or_default("cull.board.json")
+                            .scale(),
+                        board.offset(),
+                        board.bounds(),
+                        board_canvas::placement_rects(&state.loaded.workspace, board_def),
+                    )
+                };
+                assert_eq!(scale, zoomed_scale);
+                let viewport_w = bounds.size.width.as_f32();
+                let viewport_h = bounds.size.height.as_f32();
+                let virtual_bounds = board_canvas::virtual_content_bounds(
+                    &rects,
+                    viewport_w,
+                    viewport_h,
+                    scale,
+                );
+                let culling_viewport = board_canvas::PlacementViewport::from_scroll_offset(
+                    offset.x.as_f32(),
+                    offset.y.as_f32(),
+                    viewport_w,
+                    viewport_h,
+                    scale,
+                );
+
+                let registry = view.read(cx).test_frame_scroll_handles().borrow();
+                let mut visibility = Vec::new();
+                for (index, key) in [&main_key, &far_key].into_iter().enumerate() {
+                    let shifted = board_canvas::PlacementRect {
+                        x: rects[index].x - virtual_bounds.origin_x,
+                        y: rects[index].y - virtual_bounds.origin_y,
+                        ..rects[index].clone()
+                    };
+                    let expected =
+                        culling_viewport.intersects_with_hairline(&shifted, scale);
+                    let live = registry
+                        .get(key)
+                        .expect("scroll entry retained after zoom and pan")
+                        .owner
+                        .borrow()
+                        .is_live();
+                    assert_eq!(
+                        live, expected,
+                        "scaled culling mismatch for {key}: offset {offset:?}, bounds {bounds:?}, scale {scale}"
+                    );
+                    visibility.push(expected);
+                }
+                assert!(
+                    visibility.contains(&true) && visibility.contains(&false),
+                    "fixture must exercise both visible and culled placements: {visibility:?}"
+                );
+            })
+            .unwrap();
+        }
+
+        /// Issue #59 latch regression: a registry entry that vanishes
+        /// mid-gesture is different from a retained entry whose hitbox was
+        /// invalidated by culling. The missing-entry case must preserve the
+        /// Inner latch so phase 2 consumes the event without scrolling;
+        /// only a present-but-not-routable entry clears the latch for fresh
+        /// hit-testing.
+        #[gpui_kit::test]
+        async fn missing_inner_entry_preserves_latch_for_consume_production(
+            cx: &mut TestAppContext,
+        ) {
+            let dir = super::temp_dir("cull-missing-entry-latch");
+            write_culling_project(&dir);
+            let (window_handle, view) = open_project_dir(cx, dir).await;
+
+            cx.update_window(window_handle, |_any_view, window, cx| {
+                view.update(cx, |v, cx| v.select_board(1, cx));
+                let board_start = settle_board(window, cx, &view, "cull.board.json");
+                activate_play_all(&view, cx);
+                let generation = view.read(cx).active_project_state().unwrap().generation;
+                let main_key = cull_scroll_key(generation, "main");
+                let board = view
+                    .read(cx)
+                    .scroll_handle_read("cull.board.json")
+                    .expect("board handle");
+                let entry = view
+                    .read(cx)
+                    .test_frame_scroll_handles()
+                    .borrow()
+                    .get(&main_key)
+                    .expect("main inner entry")
+                    .clone();
+                let inner = entry.handle.clone();
+                let inner_bounds = scroller_viewport_bounds(&entry);
+                let at = point(
+                    px(inner_bounds.origin.x.as_f32() + inner_bounds.size.width.as_f32() / 2.0),
+                    px(inner_bounds.origin.y.as_f32() + inner_bounds.size.height.as_f32() / 2.0),
+                );
+
+                let result = dispatch_scroll(
+                    window,
+                    at,
+                    gpui_kit::Modifiers::none(),
+                    gpui_kit::ScrollDelta::Pixels(point(px(0.0), px(-30.0))),
+                    cx,
+                );
+                assert!(!result.propagate, "initial inner scroll is consumed");
+                assert_eq!(inner.offset(), point(px(0.0), px(-30.0)));
+                assert_eq!(
+                    view.read(cx).scroll_gesture_owner,
+                    Some(scroll_router::ScrollOwner::Inner(main_key.clone())),
+                    "precondition: gesture latched to the inner entry"
+                );
+
+                view.read(cx)
+                    .test_frame_scroll_handles()
+                    .borrow_mut()
+                    .remove(&main_key);
+                let result = dispatch_scroll(
+                    window,
+                    at,
+                    gpui_kit::Modifiers::none(),
+                    gpui_kit::ScrollDelta::Pixels(point(px(0.0), px(-30.0))),
+                    cx,
+                );
+
+                assert!(
+                    !result.propagate,
+                    "phase 2 consumes the missing-entry event"
+                );
+                assert_eq!(
+                    inner.offset(),
+                    point(px(0.0), px(-30.0)),
+                    "the missing entry cannot scroll"
+                );
+                assert_eq!(
+                    board.offset(),
+                    board_start,
+                    "a missing Inner entry must not fall through to a board pan"
+                );
+                assert_eq!(
+                    view.read(cx).scroll_gesture_owner,
+                    Some(scroll_router::ScrollOwner::Inner(main_key)),
+                    "missing entry preserves the latch for the phase-2 consume arm"
+                );
+            })
+            .unwrap();
+        }
+
+        /// Issue #59 regression: a window resize changes the scroll
+        /// handle's resolved bounds during prepaint, after the render has
+        /// already chosen its culling viewport. The board OwnerHitbox must
+        /// compare the inputs used by render with the resolved post-prepaint
+        /// inputs and request one healing frame when they differ. Without
+        /// that callback, culling remains in the stale coordinate space
+        /// until some unrelated interaction happens to redraw the window.
+        #[gpui_kit::test]
+        async fn resize_requests_healing_frame_for_culling_production(cx: &mut TestAppContext) {
+            let dir = super::temp_dir("cull-resize-healing");
+            write_culling_project(&dir);
+            let (window_handle, view) = open_project_dir(cx, dir).await;
+
+            cx.update_window(window_handle, |_any_view, window, cx| {
+                view.update(cx, |v, cx| v.select_board(1, cx));
+                settle_board(window, cx, &view, "cull.board.json");
+                let generation = view.read(cx).active_project_state().unwrap().generation;
+                let main_key = cull_scroll_key(generation, "main");
+                let far_key = cull_scroll_key(generation, "far");
+                let board = view
+                    .read(cx)
+                    .scroll_handle_read("cull.board.json")
+                    .expect("board handle");
+                let initial_bounds = board.bounds();
+                let w0 = initial_bounds.size.width.as_f32();
+                let h0 = initial_bounds.size.height.as_f32();
+                assert!(h0 > 500.0, "fixture needs a tall initial viewport");
+
+                // Initial offset initialization can legitimately request a
+                // healing frame. Drain that one-time demand so the callback
+                // asserted below can only come from the resize.
+                for _ in 0..4 {
+                    if window.simulate_next_frame(cx) == 0 {
+                        break;
+                    }
+                    window.render_frame(cx);
+                }
+                assert_eq!(
+                    window.simulate_next_frame(cx),
+                    0,
+                    "initial frame demand must settle"
+                );
+
+                view.update(cx, |v, cx| {
+                    v.scroll_handle_for("cull.board.json")
+                        .set_offset(point(px(-400.0), px(-800.0)));
+                    cx.notify();
+                });
+                window.render_frame(cx);
+                assert_eq!(board.offset(), point(px(-400.0), px(-800.0)));
+                {
+                    let registry = view.read(cx).test_frame_scroll_handles().borrow();
+                    assert!(
+                        registry
+                            .get(&main_key)
+                            .expect("main entry")
+                            .owner
+                            .borrow()
+                            .is_live(),
+                        "main is visible at the controlled offset"
+                    );
+                    assert!(
+                        !registry
+                            .get(&far_key)
+                            .expect("far entry retained")
+                            .owner
+                            .borrow()
+                            .is_live(),
+                        "far starts culled"
+                    );
+                }
+                for _ in 0..4 {
+                    if window.simulate_next_frame(cx) == 0 {
+                        break;
+                    }
+                    window.render_frame(cx);
+                }
+                assert_eq!(
+                    window.simulate_next_frame(cx),
+                    0,
+                    "controlled offset must be stable before resize"
+                );
+
+                // Prove the stale-space hazard independently of GPUI: the
+                // old shifted `far` rect intersects a viewport computed with
+                // the NEW height, but not one computed with the OLD height.
+                let rects = {
+                    let view_ref = view.read(cx);
+                    let state = view_ref.active_project_state().expect("active project");
+                    let board_def = state
+                        .loaded
+                        .workspace
+                        .boards
+                        .iter()
+                        .find(|(path, _)| path == "cull.board.json")
+                        .map(|(_, board)| board)
+                        .expect("culling board");
+                    board_canvas::placement_rects(&state.loaded.workspace, board_def)
+                };
+                let old_virtual = board_canvas::virtual_content_bounds(&rects, w0, h0, 1.0);
+                let old_far_shifted = board_canvas::PlacementRect {
+                    x: rects[1].x - old_virtual.origin_x,
+                    y: rects[1].y - old_virtual.origin_y,
+                    ..rects[1].clone()
+                };
+                assert!(
+                    !board_canvas::PlacementViewport::from_scroll_offset(
+                        -400.0, -800.0, w0, h0, 1.0
+                    )
+                    .intersects_with_hairline(&old_far_shifted, 1.0),
+                    "old viewport culls the old shifted far rect"
+                );
+                assert!(
+                    board_canvas::PlacementViewport::from_scroll_offset(
+                        -400.0,
+                        -800.0,
+                        w0,
+                        h0 + 600.0,
+                        1.0
+                    )
+                    .intersects_with_hairline(&old_far_shifted, 1.0),
+                    "new height would intersect the stale shifted far rect"
+                );
+
+                // Grow HEIGHT ONLY. Render still reads the old handle bounds;
+                // prepaint resolves the new ones. The production element must
+                // notice that mismatch and schedule the next animation frame.
+                let window_bounds = window.window_bounds().get_bounds();
+                window.resize(size(
+                    window_bounds.size.width,
+                    window_bounds.size.height + px(600.0),
+                ));
+                window.bounds_changed(cx);
+                window.render_frame(cx);
+                let resized = board.bounds();
+                assert!((resized.size.width.as_f32() - w0).abs() < 0.01);
+                assert!((resized.size.height.as_f32() - (h0 + 600.0)).abs() < 0.01);
+                assert_eq!(board.offset(), point(px(-400.0), px(-800.0)));
+                {
+                    let registry = view.read(cx).test_frame_scroll_handles().borrow();
+                    assert!(
+                        !registry
+                            .get(&far_key)
+                            .expect("far entry retained across resize")
+                            .owner
+                            .borrow()
+                            .is_live(),
+                        "the resize render itself still used the old viewport"
+                    );
+                }
+
+                let healing_callbacks = window.simulate_next_frame(cx);
+                assert!(
+                    healing_callbacks > 0,
+                    "post-prepaint bounds mismatch must request a healing frame"
+                );
+                window.render_frame(cx);
+
+                // Healing recomputes BOTH the virtual bounds and the culling
+                // viewport from the same new height. Visibility and retained
+                // hitbox liveness must agree in that healed coordinate space.
+                let healed_virtual =
+                    board_canvas::virtual_content_bounds(&rects, w0, h0 + 600.0, 1.0);
+                let healed_viewport = board_canvas::PlacementViewport::from_scroll_offset(
+                    -400.0,
+                    -800.0,
+                    w0,
+                    h0 + 600.0,
+                    1.0,
+                );
+                let registry = view.read(cx).test_frame_scroll_handles().borrow();
+                for (index, key) in [&main_key, &far_key].into_iter().enumerate() {
+                    let shifted = board_canvas::PlacementRect {
+                        x: rects[index].x - healed_virtual.origin_x,
+                        y: rects[index].y - healed_virtual.origin_y,
+                        ..rects[index].clone()
+                    };
+                    let expected = healed_viewport.intersects_with_hairline(&shifted, 1.0);
+                    assert_eq!(
+                        registry
+                            .get(key)
+                            .expect("scroll entry retained after healing")
+                            .owner
+                            .borrow()
+                            .is_live(),
+                        expected,
+                        "hitbox liveness must match healed-space visibility for {key}"
+                    );
+                }
+                drop(registry);
+                assert_eq!(
+                    window.simulate_next_frame(cx),
+                    0,
+                    "healing must terminate once bounds and offset stabilize"
+                );
+            })
+            .unwrap();
+        }
+
+        /// Issue #59 driver-window proof of the stale-latch
+        /// revalidation in `handle_scroll_capture`: a scroll gesture
+        /// latched on `ScrollOwner::Inner(key)` must NOT be honored once
+        /// the owning placement has been culled by the production
+        /// render path (the registry entry survives but its hitbox is
+        /// invalidated). The same test pins the preserved gesture
+        /// contracts: a still-live inner keeps the latch across
+        /// positions, and a Board latch keeps the board as owner even
+        /// over an inner scroller.
+        ///
+        /// Timing note: the gesture latch lives for
+        /// SCROLL_GESTURE_TIMEOUT (100ms) of wall time. Every
+        /// latch-dependent pair of dispatches below is back-to-back,
+        /// except the cull render between the live-latch control and
+        /// the decisive event, which intentionally contains a single
+        /// `render_frame` and no assertions.
+        #[gpui_kit::test]
+        async fn stale_inner_latch_not_honored_after_culling_production(cx: &mut TestAppContext) {
+            let dir = super::temp_dir("cull-stale-latch");
+            write_culling_project(&dir);
+            let (window_handle, view) = open_project_dir(cx, dir).await;
+
+            cx.update_window(window_handle, |_any_view, window, cx| {
+                view.update(cx, |v, cx| v.select_board(1, cx));
+                let board_start = settle_board(window, cx, &view, "cull.board.json");
+                activate_play_all(&view, cx);
+                let generation = view.read(cx).active_project_state().unwrap().generation;
+                let main_key = cull_scroll_key(generation, "main");
+
+                let board = view
+                    .read(cx)
+                    .scroll_handle_read("cull.board.json")
+                    .expect("board handle");
+                let max = board.max_offset();
+                assert!(max.y.as_f32() > 0.0, "board has a vertical scroll range");
+
+                let entry = view
+                    .read(cx)
+                    .test_frame_scroll_handles()
+                    .borrow()
+                    .get(&main_key)
+                    .expect("main inner entry")
+                    .clone();
+                let inner = entry.handle.clone();
+                let inner_bounds = scroller_viewport_bounds(&entry);
+                assert!(
+                    inner_bounds.size.height.as_f32() > 0.0,
+                    "inner scroller bounds resolved"
+                );
+                assert!(entry.owner.borrow().is_live(), "inner hitbox live");
+                let inner_at = point(
+                    px(inner_bounds.origin.x.as_f32() + inner_bounds.size.width.as_f32() / 2.0),
+                    px(inner_bounds.origin.y.as_f32() + inner_bounds.size.height.as_f32() / 2.0),
+                );
+                let board_bounds = scroll_bounds(&view, cx, "cull.board.json");
+                let bg = point(
+                    px(board_bounds.origin.x.as_f32() + board_bounds.size.width.as_f32() - 60.0),
+                    px(board_bounds.origin.y.as_f32() + board_bounds.size.height.as_f32() - 60.0),
+                );
+                assert!(
+                    board_bounds.contains(&bg),
+                    "precondition: background point inside the board viewport"
+                );
+
+                // --- Board latch contract (preserved): the first wheel
+                // over board background latches Board; the second wheel
+                // of the same gesture over the INNER scroller's
+                // position must still pan the board, not scroll the
+                // inner.
+                let result = dispatch_scroll(
+                    window,
+                    bg,
+                    gpui_kit::Modifiers::none(),
+                    gpui_kit::ScrollDelta::Pixels(point(px(0.0), px(-30.0))),
+                    cx,
+                );
+                assert!(!result.propagate, "board-owned scroll is consumed");
+                assert_eq!(
+                    board.offset(),
+                    point(board_start.x, board_start.y + px(-30.0)),
+                    "the board pans transversally"
+                );
+                dispatch_scroll(
+                    window,
+                    inner_at,
+                    gpui_kit::Modifiers::none(),
+                    gpui_kit::ScrollDelta::Pixels(point(px(0.0), px(-30.0))),
+                    cx,
+                );
+                assert_eq!(
+                    board.offset(),
+                    point(board_start.x, board_start.y + px(-60.0)),
+                    "the Board latch keeps the board as owner mid-gesture"
+                );
+                assert_eq!(
+                    inner.offset(),
+                    point(px(0.0), px(0.0)),
+                    "the inner scroller must not move under a Board latch"
+                );
+
+                // End the gesture and restore the board offset.
+                dispatch_scroll(
+                    window,
+                    inner_at,
+                    gpui_kit::Modifiers::none(),
+                    gpui_kit::ScrollDelta::Pixels(point(px(0.0), px(0.0))),
+                    cx,
+                );
+                view.update(cx, |v, cx| {
+                    v.scroll_handle_for("cull.board.json")
+                        .set_offset(board_start);
+                    cx.notify();
+                });
+                window.render_frame(cx);
+
+                // Recompute the inner position after the restore.
+                let entry = view
+                    .read(cx)
+                    .test_frame_scroll_handles()
+                    .borrow()
+                    .get(&main_key)
+                    .expect("main inner entry")
+                    .clone();
+                let inner_bounds = scroller_viewport_bounds(&entry);
+                let inner_at = point(
+                    px(inner_bounds.origin.x.as_f32() + inner_bounds.size.width.as_f32() / 2.0),
+                    px(inner_bounds.origin.y.as_f32() + inner_bounds.size.height.as_f32() / 2.0),
+                );
+
+                // --- Live-inner latch contract (preserved): a wheel
+                // over the inner scroller latches Inner(main); the next
+                // wheel of the same gesture over board BACKGROUND must
+                // still scroll the inner, not pan the board.
+                let result = dispatch_scroll(
+                    window,
+                    inner_at,
+                    gpui_kit::Modifiers::none(),
+                    gpui_kit::ScrollDelta::Pixels(point(px(0.0), px(-30.0))),
+                    cx,
+                );
+                assert!(!result.propagate, "inner-owned scroll is consumed");
+                assert_eq!(
+                    inner.offset(),
+                    point(px(0.0), px(-30.0)),
+                    "the inner scroller owns the gesture"
+                );
+                assert_eq!(
+                    board.offset(),
+                    board_start,
+                    "the board must not move for an inner-owned gesture"
+                );
+                dispatch_scroll(
+                    window,
+                    bg,
+                    gpui_kit::Modifiers::none(),
+                    gpui_kit::ScrollDelta::Pixels(point(px(0.0), px(-30.0))),
+                    cx,
+                );
+                assert_eq!(
+                    inner.offset(),
+                    point(px(0.0), px(-60.0)),
+                    "the live Inner latch is honored across positions"
+                );
+                assert_eq!(
+                    board.offset(),
+                    board_start,
+                    "the board must not move under a live Inner latch"
+                );
+
+                // --- Cull `main` through the production render path
+                // (scroll the board to its bottom limit; the offset is
+                // test setup, the cull happens in the render). NO
+                // assertions sit between the live-latch event above and
+                // the decisive event below: the gesture latch must
+                // still be alive (SCROLL_GESTURE_TIMEOUT) when the
+                // decisive event arrives.
+                view.update(cx, |v, cx| {
+                    v.scroll_handle_for("cull.board.json")
+                        .set_offset(point(px(board_start.x.as_f32()), px(-max.y.as_f32())));
+                    cx.notify();
+                });
+                window.render_frame(cx);
+
+                // Decisive event: another wheel of the SAME gesture at
+                // the culled inner scroller's old screen position. The
+                // stale Inner latch must not be honored: fresh
+                // hit-testing runs instead and routes to the board.
+                let result = dispatch_scroll(
+                    window,
+                    inner_at,
+                    gpui_kit::Modifiers::none(),
+                    gpui_kit::ScrollDelta::Pixels(point(px(0.0), px(-30.0))),
+                    cx,
+                );
+                assert_eq!(
+                    inner.offset(),
+                    point(px(0.0), px(-60.0)),
+                    "the culled inner scroller must not move via the stale latch"
+                );
+                {
+                    let registry = view.read(cx).test_frame_scroll_handles().borrow();
+                    let entry = registry.get(&main_key).expect("culled entry retained");
+                    assert!(
+                        !entry.owner.borrow().is_live(),
+                        "the culled placement's hitbox is invalidated"
+                    );
+                }
+                assert!(
+                    view.read(cx).scroll_gesture_owner
+                        != Some(scroll_router::ScrollOwner::Inner(main_key.clone())),
+                    "the stale Inner latch was cleared or refreshed through fresh selection"
+                );
+                assert!(
+                    !result.propagate,
+                    "fresh hit-testing consumed the event through the board"
+                );
+                assert_eq!(
+                    board.offset(),
+                    point(px(board_start.x.as_f32()), px(-max.y.as_f32())),
+                    "the board stays at its scroll limit"
                 );
             })
             .unwrap();

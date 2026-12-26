@@ -303,7 +303,7 @@ use gpui_kit::{
     TextRun, Window, point, px, size, transparent_black,
 };
 
-use super::board_canvas::PlacementRect;
+use super::board_canvas::{PlacementRect, PlacementViewport};
 use super::eval::EvalContext;
 use super::frame_plan::ScrollRegistry;
 use super::frame_plan::{
@@ -5202,19 +5202,23 @@ pub fn prototype_content(
     scrolls: &mut ScrollRegistry<'_>,
     player: Option<PlayerChromeInput<'_>>,
 ) -> CustomCanvas {
+    // Direct/test callers stay unculled: no viewport is supplied here.
     prototype_content_impl(
-        project, board, board_path, rects, scale, content_w, content_h, generation, colors,
+        project, board, board_path, rects, None, scale, content_w, content_h, generation, colors,
         scrolls, player, None,
     )
 }
 
 /// Production board-content entry with the project-owned frame-plan cache
 /// (issue #58). `content_revision` is the live bridge's invalidation boundary.
+/// `culling_viewport` uses the same shifted, unscaled logical space as
+/// `rects`; `None` keeps the path unculled.
 pub(crate) fn prototype_content_with_cache(
     project: &LoadedProject,
     board: &Board,
     board_path: &str,
     rects: &[PlacementRect],
+    culling_viewport: Option<PlacementViewport>,
     scale: f32,
     content_w: f32,
     content_h: f32,
@@ -5230,6 +5234,7 @@ pub(crate) fn prototype_content_with_cache(
         board,
         board_path,
         rects,
+        culling_viewport,
         scale,
         content_w,
         content_h,
@@ -5246,6 +5251,7 @@ fn prototype_content_impl(
     board: &Board,
     board_path: &str,
     rects: &[PlacementRect],
+    culling_viewport: Option<PlacementViewport>,
     scale: f32,
     content_w: f32,
     content_h: f32,
@@ -5266,36 +5272,72 @@ fn prototype_content_impl(
     let mut children = Vec::with_capacity(board.frames.len() * 5);
     for (placement, rect) in board.frames.iter().zip(rects.iter()) {
         let id_prefix = placement_id_prefix(generation, board_path, &placement.id);
-        let cache_context = plan_cache.as_mut().map(|(cache, content_revision)| {
-            (
-                &mut **cache,
-                FramePlanKey::new(
-                    generation,
-                    *content_revision,
-                    board_path,
-                    &placement.frame,
-                    &placement.id,
-                ),
-            )
-        });
-        let mut build =
-            build_placement_impl(project, &id_prefix, placement, rect, colors, cache_context);
-        // Per-placement plan diagnostics log (preserved): runs after
-        // build_placement, so even the defensive-guard
-        // PrototypeUnsupported entry would be logged too.
-        super::log_render_diagnostics(&build.diags, &id_prefix);
-        // Item 5: register every scroller in the shared registry and wire
-        // the retained runtime state (handle, owner hitbox state, metrics
-        // override) into the scroll plans. patch_scroll_handles is the
-        // registry's only writer since the native emitter was deleted;
-        // with a single total engine no override-clearing semantics are
-        // needed. Patched per placement inside the build loop (issue
-        // #42): the entry records its owning placement id for the
-        // router's play gate and the reset action. Chrome siblings carry
-        // no scrollers, so patching only the placement node is
-        // equivalent to patching the whole child list.
-        patch_scroll_handles(&mut build.node, scrolls, &placement.id);
-        children.push(build.node);
+        // Issue #59 placement culling: decide BEFORE the FramePlanKey/cache
+        // lookup and build whether this placement's resolved frame content
+        // lies outside the culling viewport. Eligibility exactly matches
+        // build_placement_impl's `(rect.resolved, frame)` resolved arm —
+        // including the actual workspace frame lookup — so a stale
+        // `rect.resolved` whose frame is missing stays on the rect-only
+        // fallback path and is never culled. Unresolved/fallback placements
+        // are ALWAYS built so their label chips survive. The intersection
+        // keeps a narrow 1-screen-px hairline allowance (not a broad margin)
+        // so a rect just offscreen still paints its outline at the edge.
+        let culled = match &culling_viewport {
+            Some(viewport) => {
+                let resolved = rect.resolved
+                    && project
+                        .workspace
+                        .frames
+                        .iter()
+                        .any(|(path, _)| path == &placement.frame);
+                resolved && !viewport.intersects_with_hairline(rect, scale)
+            }
+            // None (first frame, fullscreen/direct callers): build everything.
+            None => false,
+        };
+        if culled {
+            // Skip build/diagnostics/patch_scroll_handles/placement-node push
+            // for the offscreen resolved content. The retained scroll entries
+            // (handle, offset, custom metrics, owner counter) are left
+            // untouched, but their hitboxes are invalidated so fresh wheel
+            // hit-testing cannot route to stale offscreen positions.
+            scrolls.invalidate_placement_hitboxes(&placement.id);
+        } else {
+            let cache_context = plan_cache.as_mut().map(|(cache, content_revision)| {
+                (
+                    &mut **cache,
+                    FramePlanKey::new(
+                        generation,
+                        *content_revision,
+                        board_path,
+                        &placement.frame,
+                        &placement.id,
+                    ),
+                )
+            });
+            let mut build =
+                build_placement_impl(project, &id_prefix, placement, rect, colors, cache_context);
+            // Per-placement plan diagnostics log (preserved): runs after
+            // build_placement, so even the defensive-guard
+            // PrototypeUnsupported entry would be logged too.
+            super::log_render_diagnostics(&build.diags, &id_prefix);
+            // Item 5: register every scroller in the shared registry and wire
+            // the retained runtime state (handle, owner hitbox state, metrics
+            // override) into the scroll plans. patch_scroll_handles is the
+            // registry's only writer since the native emitter was deleted;
+            // with a single total engine no override-clearing semantics are
+            // needed. Patched per placement inside the build loop (issue
+            // #42): the entry records its owning placement id for the
+            // router's play gate and the reset action. Chrome siblings carry
+            // no scrollers, so patching only the placement node is
+            // equivalent to patching the whole child list.
+            patch_scroll_handles(&mut build.node, scrolls, &placement.id);
+            children.push(build.node);
+        }
+        // Chrome still runs inline in its current relative order for CULLED
+        // placements too (no early-continue): the frame title overlay and
+        // the always-visible player buttons are built for every resolved
+        // placement and keep painting/publishing player hits even offscreen.
         if let Some(title) =
             frame_title_chrome(&project.workspace, &id_prefix, placement, rect, colors)
         {
@@ -9793,6 +9835,225 @@ mod tests {
         let _fourth = build(&project, &rect, &mut cache, 8, 12);
         assert_eq!(calls(), before + 3, "a new project generation must miss");
         assert_eq!(cache.len(), 1, "old generation entries must be cleared");
+    }
+
+    // --- issue #59: placement-level viewport culling (tree-build level) ---
+
+    /// The placement-box paths of a built canvas's root children, in order.
+    fn placement_box_paths(canvas: &CustomCanvas) -> Vec<String> {
+        canvas_root(canvas)
+            .children
+            .iter()
+            .filter_map(|child| match child {
+                ProtoNode::Box(b) => Some(b.path.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn culling_skips_offscreen_resolved_build_but_keeps_inline_chrome() {
+        // Issue #59: an offscreen RESOLVED placement skips plan/build/node,
+        // but its frame-title and player chrome still build inline (no
+        // early-continue); a None viewport (first frame / direct callers)
+        // builds everything.
+        let project = example_project("hello_tabs_proto");
+        let board = board_of(&project, "hello.board.json");
+        let rects = super::super::board_canvas::placement_rects(&project.workspace, board);
+        let colors = ColorTokens::light();
+        let view_states = super::super::player::FrameViewStore::new();
+        let hits = Rc::new(RefCell::new(Vec::new()));
+        let mut cache = FramePlanCache::new();
+        let calls = || FRAME_PLAN_CALLS.with(|c| c.get());
+        let mobile = placement_id_prefix(7, "hello.board.json", "hello-mobile");
+        let watch = placement_id_prefix(7, "hello.board.json", "hello-watch");
+        // Scale-1 viewport [0,0,400,900] covers hello-mobile (0,0,390,844)
+        // but not hello-watch (450,0,396,484), even with the 1px hairline.
+        let viewport = PlacementViewport::from_scroll_offset(0.0, 0.0, 400.0, 900.0, 1.0);
+
+        let before = calls();
+        let culled_canvas = with_test_registry("hello.board.json", |scrolls| {
+            prototype_content_with_cache(
+                &project,
+                board,
+                "hello.board.json",
+                &rects,
+                Some(viewport),
+                1.0,
+                2000.0,
+                2000.0,
+                7,
+                &colors,
+                scrolls,
+                Some(PlayerChromeInput {
+                    view_states: &view_states,
+                    hits: hits.clone(),
+                }),
+                &mut cache,
+                1,
+            )
+        });
+        assert_eq!(calls(), before + 1, "only the visible placement plans");
+        assert_eq!(
+            placement_box_paths(&culled_canvas),
+            vec![format!("{mobile}/placement")],
+            "the offscreen placement node is omitted"
+        );
+        // Chrome for BOTH placements still builds inline in tree order.
+        let titles = canvas_root(&culled_canvas)
+            .children
+            .iter()
+            .filter(|child| {
+                matches!(child, ProtoNode::Chrome(c) if matches!(c.kind, ChromeKind::FrameTitle(_)))
+            })
+            .count();
+        assert_eq!(titles, 2, "both frame titles remain");
+        assert_eq!(
+            player_buttons_of(&culled_canvas).len(),
+            6,
+            "both player strips remain"
+        );
+
+        // None viewport (first frame): everything builds; the already-built
+        // placement hits the plan cache, the previously-culled one plans.
+        let full_canvas = with_test_registry("hello.board.json", |scrolls| {
+            prototype_content_with_cache(
+                &project,
+                board,
+                "hello.board.json",
+                &rects,
+                None,
+                1.0,
+                2000.0,
+                2000.0,
+                7,
+                &colors,
+                scrolls,
+                Some(PlayerChromeInput {
+                    view_states: &view_states,
+                    hits: hits.clone(),
+                }),
+                &mut cache,
+                1,
+            )
+        });
+        assert_eq!(calls(), before + 2, "None builds all; one new plan");
+        assert_eq!(
+            placement_box_paths(&full_canvas),
+            vec![format!("{mobile}/placement"), format!("{watch}/placement")]
+        );
+    }
+
+    #[test]
+    fn culling_never_culls_a_fallback_placement_label() {
+        // Issue #59: cull eligibility matches build_placement_impl's frame
+        // lookup, so a STALE rect.resolved whose frame is missing takes the
+        // rect-only fallback and is NEVER culled — its label chip survives
+        // even offscreen.
+        let mut project = example_project("hello_tabs_proto");
+        for (_, board) in &mut project.workspace.boards {
+            for placement in &mut board.frames {
+                if placement.id == "hello-watch" {
+                    placement.frame = "missing.frame.json".into();
+                }
+            }
+        }
+        let board = board_of(&project, "hello.board.json");
+        let mut rects = super::super::board_canvas::placement_rects(&project.workspace, board);
+        assert!(!rects[1].resolved, "hello-watch frame now dangles");
+        // Stale rect: the resolved flag captured before the frame dangled.
+        rects[1].resolved = true;
+        let colors = ColorTokens::light();
+        let mut cache = FramePlanCache::new();
+        let viewport = PlacementViewport::from_scroll_offset(0.0, 0.0, 400.0, 900.0, 1.0);
+        let watch = placement_id_prefix(7, "hello.board.json", "hello-watch");
+        let canvas = with_test_registry("hello.board.json", |scrolls| {
+            prototype_content_with_cache(
+                &project,
+                board,
+                "hello.board.json",
+                &rects,
+                Some(viewport),
+                1.0,
+                2000.0,
+                2000.0,
+                7,
+                &colors,
+                scrolls,
+                None,
+                &mut cache,
+                1,
+            )
+        });
+        let watch_box = canvas_root(&canvas)
+            .children
+            .iter()
+            .find_map(|child| match child {
+                ProtoNode::Box(b) if b.path == format!("{watch}/placement") => Some(b),
+                _ => None,
+            })
+            .expect("the frameless fallback placement is built, not culled");
+        assert!(
+            !watch_box.clip_children,
+            "fallback box does not clip content"
+        );
+        assert!(
+            watch_box
+                .children
+                .iter()
+                .any(|c| matches!(c, ProtoNode::Chrome(_))),
+            "the fallback label chip survives offscreen"
+        );
+    }
+
+    #[test]
+    fn culling_cull_visible_reuses_the_cached_plan() {
+        // Issue #59: culling skips the build WITHOUT evicting the plan cache
+        // (the key carries no rect/viewport), so a cull->visible transition
+        // converts the SAME cached plan instead of re-planning.
+        let project = example_project("hello_tabs_proto");
+        let board = board_of(&project, "hello.board.json");
+        let rects = super::super::board_canvas::placement_rects(&project.workspace, board);
+        let colors = ColorTokens::light();
+        let mut cache = FramePlanCache::new();
+        let calls = || FRAME_PLAN_CALLS.with(|c| c.get());
+        let both = PlacementViewport::from_scroll_offset(0.0, 0.0, 2000.0, 2000.0, 1.0);
+        let mobile_only = PlacementViewport::from_scroll_offset(0.0, 0.0, 400.0, 900.0, 1.0);
+        let build = |viewport: Option<PlacementViewport>, cache: &mut FramePlanCache| {
+            with_test_registry("hello.board.json", |scrolls| {
+                prototype_content_with_cache(
+                    &project,
+                    board,
+                    "hello.board.json",
+                    &rects,
+                    viewport,
+                    1.0,
+                    2000.0,
+                    2000.0,
+                    7,
+                    &colors,
+                    scrolls,
+                    None,
+                    cache,
+                    1,
+                )
+            })
+        };
+
+        let before = calls();
+        let _ = build(Some(both), &mut cache);
+        assert_eq!(calls(), before + 2, "both placements plan initially");
+        assert_eq!(cache.len(), 2);
+        let _ = build(Some(mobile_only), &mut cache);
+        assert_eq!(
+            calls(),
+            before + 2,
+            "culling the offscreen one plans nothing"
+        );
+        assert_eq!(cache.len(), 2, "culling does not evict the cached plan");
+        let _ = build(Some(both), &mut cache);
+        assert_eq!(calls(), before + 2, "cull->visible reuses the cached plan");
+        assert_eq!(cache.len(), 2);
     }
 
     #[test]

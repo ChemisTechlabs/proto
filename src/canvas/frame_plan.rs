@@ -4074,6 +4074,23 @@ impl FrameScrollEntry {
             None => self.handle.max_offset(),
         }
     }
+
+    /// Whether this entry belongs to `placement_id` on `board_path` (issue
+    /// #59): the match used to pick which retained entries a culling pass
+    /// invalidates.
+    pub(crate) fn belongs_to(&self, board_path: &str, placement_id: &str) -> bool {
+        self.board_path == board_path && self.placement_id == placement_id
+    }
+
+    /// Whether this entry may still route a latched scroll gesture for
+    /// `board_path` (issue #59 latch revalidation): the entry must belong
+    /// to the active board and its owner must still have a live hitbox.
+    /// A culled placement keeps this entry but invalidates the hitbox, so
+    /// a latched `ScrollOwner::Inner(key)` is no longer honored for it and
+    /// the gesture falls through to fresh hit-testing.
+    pub(crate) fn is_routable_for(&self, board_path: &str) -> bool {
+        self.board_path == board_path && self.owner.borrow().is_live()
+    }
 }
 
 /// The view-owned inner scroll registry, handed to the canvas engine
@@ -4088,6 +4105,27 @@ pub struct ScrollRegistry<'a> {
     pub board_path: &'a str,
     /// Shared prepaint sequence counter for owner hitboxes.
     pub owner_counter: std::rc::Rc<std::cell::Cell<u64>>,
+}
+
+impl ScrollRegistry<'_> {
+    /// Invalidate the owner hitboxes of every retained entry that belongs
+    /// to `placement_id` on this registry's board (issue #59 placement
+    /// culling). The entries themselves — handle, offset, custom metrics,
+    /// owner state and the shared owner counter — are RETAINED, so a
+    /// cull->visible transition re-registers a fresh hitbox at prepaint
+    /// and preserves the inner scroll offset; only the routable hitbox is
+    /// cleared so fresh wheel hit-testing cannot use stale offscreen
+    /// positions. Entries of other placements or boards are untouched.
+    /// No-op when the placement has no retained scrollers, and never called
+    /// when the culling viewport is `None` (first frame / direct callers).
+    pub(crate) fn invalidate_placement_hitboxes(&mut self, placement_id: &str) {
+        let board_path = self.board_path;
+        for entry in self.entries.values() {
+            if entry.belongs_to(board_path, placement_id) {
+                entry.owner.borrow_mut().invalidate();
+            }
+        }
+    }
 }
 
 // ------------------------------------------------------------------
@@ -9728,6 +9766,47 @@ mod tests {
             entry.effective_max_offset(),
             gpui_kit::point(gpui_kit::px(40.0), gpui_kit::px(25.0))
         );
+    }
+
+    #[test]
+    fn invalidate_placement_hitboxes_targets_only_the_culled_placement() {
+        // Issue #59: culling RETAINS every scroll entry (handle, offset,
+        // custom metrics, owner counter) and invalidates only the hitboxes
+        // of entries matching board_path+placement_id.
+        let entry = |board: &str, placement: &str| {
+            let mut e = item5_entry();
+            e.board_path = board.to_string();
+            e.placement_id = placement.to_string();
+            e
+        };
+        let mut entries = std::collections::HashMap::new();
+        entries.insert("a-b1".to_string(), entry("b1", "a"));
+        entries.insert("b-b1".to_string(), entry("b1", "b"));
+        entries.insert("a-b2".to_string(), entry("b2", "a"));
+        // The targeting predicate matches BOTH board and placement.
+        assert!(entries["a-b1"].belongs_to("b1", "a"));
+        assert!(!entries["b-b1"].belongs_to("b1", "a"), "other placement");
+        assert!(!entries["a-b2"].belongs_to("b1", "a"), "other board");
+        {
+            let mut registry = ScrollRegistry {
+                entries: &mut entries,
+                board_path: "b1",
+                owner_counter: std::rc::Rc::new(std::cell::Cell::new(0)),
+            };
+            registry.invalidate_placement_hitboxes("a");
+            assert_eq!(registry.entries.len(), 3, "no entry is removed");
+            // A missing placement id invalidates nothing.
+            registry.invalidate_placement_hitboxes("nope");
+            assert_eq!(registry.entries.len(), 3);
+        }
+        // Latch revalidation predicate: an entry is routable only for its
+        // own board AND while it has a live hitbox. In a pure test no
+        // hitbox is registered (prepaint needs a window), so the live case
+        // is covered by the driver window tests; here the board-mismatch
+        // arm short-circuits to false regardless of hitbox state.
+        assert!(!entries["a-b1"].is_routable_for("b2"), "wrong board");
+        assert!(entries["a-b1"].belongs_to("b1", "a"));
+        assert!(!entries["a-b1"].is_routable_for("b1"), "no live hitbox");
     }
 
     #[test]

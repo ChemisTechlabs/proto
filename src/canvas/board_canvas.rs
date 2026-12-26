@@ -306,6 +306,75 @@ pub fn virtual_content_bounds(
     }
 }
 
+/// Visible board region used for placement culling.
+///
+/// Coordinates are shifted, unscaled logical board pixels: the same space
+/// as the `shifted_rects` passed to the custom canvas. The scroll offset and
+/// viewport size are screen pixels; `scale` converts both into logical
+/// pixels. A non-positive `scale` is treated as 1, matching
+/// [`virtual_content_bounds`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct PlacementViewport {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+impl PlacementViewport {
+    /// Construct the visible region from a scroll offset and viewport size.
+    pub(crate) fn from_scroll_offset(
+        offset_x: f32,
+        offset_y: f32,
+        viewport_w: f32,
+        viewport_h: f32,
+        scale: f32,
+    ) -> Self {
+        let scale = if scale > 0.0 { scale } else { 1.0 };
+        Self {
+            x: -offset_x / scale,
+            y: -offset_y / scale,
+            w: viewport_w.max(0.0) / scale,
+            h: viewport_h.max(0.0) / scale,
+        }
+    }
+
+    /// Return whether `rect` overlaps this viewport with positive area.
+    /// Rectangles that only touch at an edge, and empty rectangles or
+    /// viewports, do not intersect.
+    pub(crate) fn intersects(&self, rect: &PlacementRect) -> bool {
+        self.w > 0.0
+            && self.h > 0.0
+            && rect.w > 0.0
+            && rect.h > 0.0
+            && self.x < rect.x + rect.w
+            && rect.x < self.x + self.w
+            && self.y < rect.y + rect.h
+            && rect.y < self.y + self.h
+    }
+
+    /// Return whether `rect` overlaps this viewport expanded by one SCREEN
+    /// pixel of logical space on all sides (issue #59). The placement
+    /// outline is a 1-screen-px hairline, so a resolved placement whose
+    /// rect sits just outside the viewport still paints its outline at the
+    /// viewport edge and must NOT be culled; only a rect more than one
+    /// screen px outside is truly invisible. `scale` converts the 1 screen
+    /// px into logical px (a non-positive scale is treated as 1, matching
+    /// [`PlacementViewport::from_scroll_offset`]). This is a narrow
+    /// hairline allowance, not a broad viewport margin.
+    pub(crate) fn intersects_with_hairline(&self, rect: &PlacementRect, scale: f32) -> bool {
+        let scale = if scale > 0.0 { scale } else { 1.0 };
+        let margin = 1.0 / scale;
+        let expanded = Self {
+            x: self.x - margin,
+            y: self.y - margin,
+            w: self.w + 2.0 * margin,
+            h: self.h + 2.0 * margin,
+        };
+        expanded.intersects(rect)
+    }
+}
+
 /// Resolve a color token (`$group.name`) to a gpui color. The token must
 /// resolve to a hex string `#RRGGBB` or `#RRGGBBAA`; any other value shape,
 /// a parse failure, or a resolution error yields `None` — never a panic.
@@ -428,6 +497,18 @@ mod tests {
         assert_eq!(rect.id, id);
         assert_eq!((rect.x, rect.y, rect.w, rect.h), (x, y, w, h));
         assert!(rect.resolved, "rect {id} should be resolved");
+    }
+
+    fn geometry_rect(x: f32, y: f32, w: f32, h: f32) -> PlacementRect {
+        PlacementRect {
+            id: "geometry".into(),
+            x,
+            y,
+            w,
+            h,
+            label: String::new(),
+            resolved: true,
+        }
     }
 
     #[test]
@@ -616,6 +697,112 @@ mod tests {
         ];
         assert_eq!(placements_bbox(&rects), (-100.0, 0.0, 846.0, 484.0));
         assert_eq!(placements_bbox(&[]), (0.0, 0.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn placement_viewport_converts_scroll_and_scale_into_shifted_logical_space() {
+        let scaled = PlacementViewport::from_scroll_offset(-200.0, -100.0, 800.0, 600.0, 2.0);
+        assert_eq!(
+            scaled,
+            PlacementViewport {
+                x: 100.0,
+                y: 50.0,
+                w: 400.0,
+                h: 300.0,
+            }
+        );
+
+        let unit = PlacementViewport::from_scroll_offset(-200.0, -100.0, 800.0, 600.0, 1.0);
+        assert_eq!(
+            unit,
+            PlacementViewport {
+                x: 200.0,
+                y: 100.0,
+                w: 800.0,
+                h: 600.0,
+            }
+        );
+        // Match virtual_content_bounds: a non-positive scale means 1.
+        assert_eq!(
+            PlacementViewport::from_scroll_offset(-200.0, -100.0, 800.0, 600.0, 0.0),
+            unit
+        );
+        assert_eq!(
+            PlacementViewport::from_scroll_offset(-200.0, -100.0, 800.0, 600.0, -2.0),
+            unit
+        );
+    }
+
+    #[test]
+    fn placement_viewport_intersection_honors_overlap_and_edges() {
+        let viewport = PlacementViewport::from_scroll_offset(0.0, 0.0, 100.0, 80.0, 1.0);
+        assert!(viewport.intersects(&geometry_rect(10.0, 10.0, 20.0, 20.0)));
+        assert!(viewport.intersects(&geometry_rect(-10.0, -10.0, 20.0, 20.0)));
+        assert!(viewport.intersects(&geometry_rect(90.0, 70.0, 20.0, 20.0)));
+        assert!(!viewport.intersects(&geometry_rect(101.0, 0.0, 10.0, 10.0)));
+        // Touching any edge has no positive-area intersection.
+        assert!(!viewport.intersects(&geometry_rect(100.0, 0.0, 10.0, 10.0)));
+        assert!(!viewport.intersects(&geometry_rect(-10.0, 0.0, 10.0, 10.0)));
+        assert!(!viewport.intersects(&geometry_rect(0.0, 80.0, 10.0, 10.0)));
+        assert!(!viewport.intersects(&geometry_rect(0.0, -10.0, 10.0, 10.0)));
+    }
+
+    #[test]
+    fn placement_viewport_rejects_empty_and_zero_sized_geometry() {
+        let viewport = PlacementViewport::from_scroll_offset(0.0, 0.0, 100.0, 100.0, 1.0);
+        assert!(!viewport.intersects(&geometry_rect(0.0, 0.0, 0.0, 10.0)));
+        assert!(!viewport.intersects(&geometry_rect(0.0, 0.0, 10.0, 0.0)));
+        assert!(!viewport.intersects(&geometry_rect(0.0, 0.0, -10.0, 10.0)));
+        assert!(!viewport.intersects(&geometry_rect(0.0, 0.0, 10.0, -10.0)));
+
+        let zero = PlacementViewport::from_scroll_offset(0.0, 0.0, 0.0, 0.0, 1.0);
+        assert!(!zero.intersects(&geometry_rect(0.0, 0.0, 10.0, 10.0)));
+        let negative = PlacementViewport::from_scroll_offset(0.0, 0.0, -100.0, -100.0, 1.0);
+        assert_eq!((negative.w, negative.h), (0.0, 0.0));
+        assert!(!negative.intersects(&geometry_rect(0.0, 0.0, 10.0, 10.0)));
+    }
+
+    #[test]
+    fn placement_viewport_hairline_keeps_a_rect_one_screen_px_outside() {
+        // Scale 1: the hairline allowance is 1 logical px on every side.
+        let viewport = PlacementViewport::from_scroll_offset(0.0, 0.0, 100.0, 100.0, 1.0);
+        // Fully inside: both tests agree.
+        assert!(viewport.intersects(&geometry_rect(10.0, 10.0, 20.0, 20.0)));
+        assert!(viewport.intersects_with_hairline(&geometry_rect(10.0, 10.0, 20.0, 20.0), 1.0));
+        // 0.5 logical px beyond the right edge: plain test culls it, the
+        // hairline test keeps it (its 1px outline still shows at the edge).
+        let just_outside = geometry_rect(100.5, 0.0, 10.0, 10.0);
+        assert!(!viewport.intersects(&just_outside));
+        assert!(viewport.intersects_with_hairline(&just_outside, 1.0));
+        // Same on the left edge (rect right edge 0.5 px left of the viewport).
+        let just_left = geometry_rect(-10.5, 0.0, 10.0, 10.0);
+        assert!(!viewport.intersects(&just_left));
+        assert!(viewport.intersects_with_hairline(&just_left, 1.0));
+        // Exactly 1 logical px outside only touches the expanded edge (no
+        // positive-area overlap), so it is culled; further out is culled too.
+        assert!(!viewport.intersects_with_hairline(&geometry_rect(101.0, 0.0, 10.0, 10.0), 1.0));
+        assert!(!viewport.intersects_with_hairline(&geometry_rect(101.5, 0.0, 10.0, 10.0), 1.0));
+        assert!(!viewport.intersects_with_hairline(&geometry_rect(-11.0, 0.0, 10.0, 10.0), 1.0));
+        assert!(!viewport.intersects_with_hairline(&geometry_rect(0.0, 101.5, 10.0, 10.0), 1.0));
+    }
+
+    #[test]
+    fn placement_viewport_hairline_allowance_scales_with_zoom() {
+        // Scale 2: a 100x100 SCREEN viewport is 50x50 logical px, and the
+        // 1-screen-px hairline is 0.5 logical px (half the scale-1 allowance).
+        let viewport = PlacementViewport::from_scroll_offset(0.0, 0.0, 100.0, 100.0, 2.0);
+        assert_eq!((viewport.w, viewport.h), (50.0, 50.0));
+        // 0.4 logical px beyond the right edge (< 0.5 allowance): kept.
+        assert!(!viewport.intersects(&geometry_rect(50.4, 0.0, 10.0, 10.0)));
+        assert!(viewport.intersects_with_hairline(&geometry_rect(50.4, 0.0, 10.0, 10.0), 2.0));
+        // 0.6 logical px beyond (> 0.5 allowance): culled.
+        assert!(!viewport.intersects_with_hairline(&geometry_rect(50.6, 0.0, 10.0, 10.0), 2.0));
+        // A non-positive scale is treated as 1 for BOTH the viewport and the
+        // hairline allowance, matching from_scroll_offset.
+        let unit = PlacementViewport::from_scroll_offset(0.0, 0.0, 100.0, 100.0, 0.0);
+        assert_eq!((unit.w, unit.h), (100.0, 100.0));
+        assert!(unit.intersects_with_hairline(&geometry_rect(100.5, 0.0, 10.0, 10.0), 0.0));
+        assert!(!unit.intersects_with_hairline(&geometry_rect(101.5, 0.0, 10.0, 10.0), 0.0));
     }
 
     #[test]
