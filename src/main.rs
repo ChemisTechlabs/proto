@@ -1,7 +1,11 @@
-//! Smoke CLI: parse one JSON document and report kind + id, export or check
-//! the combined IR JSON Schema, load and validate a whole project directory,
-//! or read the embedded store the canvas app uses.
+//! Smoke CLI + canvas app: parse one JSON document and report kind + id,
+//! export or check the combined IR JSON Schema, load and validate a whole
+//! project directory, read the embedded store the canvas app uses, or — with
+//! no arguments — open the canvas app itself.
 //!
+//! - `proto` (no args) — open the canvas app window. Requires the `gui`
+//!   feature (in the default feature set); a `--no-default-features` build
+//!   prints an error and exits with failure instead.
 //! - `proto <document.json>` — parse and describe one document.
 //! - `proto schema [path]` — print the combined schema, or write it to `path`
 //!   (the committed artifact is `schemas/ir.schema.json`).
@@ -18,7 +22,7 @@
 //!   title); exit 0 on success, 2 on store errors.
 //!
 //! The store commands read the same embedded SurrealKV store as the
-//! `proto-canvas` app, at the shared resolved path (`src/storage/paths.rs`:
+//! canvas app, at the shared resolved path (`src/storage/paths.rs`:
 //! `PROTO_CANVAS_DB` override, platform app-data directory, `./data/proto-db`
 //! fallback). The engine takes an exclusive lock on the store directory, so
 //! while the app (or another process) has the store open these commands fail
@@ -30,7 +34,15 @@ use proto::{Document, IrError, Severity, StorageError, Store, schema, validate_w
 use std::path::Path;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: proto <document.json> | proto schema [path] | proto schema --check | proto validate <project-dir> | proto validate --db <project-name> | proto projects";
+// GUI bootstrap imports (bare `proto` with no args). Explicit imports, not
+// `use gpui_kit::*`: the kit re-exports a `test` attribute macro that would
+// shadow the builtin `#[test]` in this file's test module.
+#[cfg(feature = "gui")]
+use gpui_kit::{AppContext, TaskExt, application, assets, init, open_window};
+#[cfg(feature = "gui")]
+use proto::canvas::{CanvasView, window_options};
+
+const USAGE: &str = "usage: proto (no args opens the canvas app; requires the `gui` feature) | proto <document.json> | proto schema [path] | proto schema --check | proto validate <project-dir> | proto validate --db <project-name> | proto projects";
 
 /// The committed schema artifact, absolute so `--check` works from any cwd.
 const COMMITTED_SCHEMA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/schemas/ir.schema.json");
@@ -38,6 +50,8 @@ const COMMITTED_SCHEMA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/schemas/ir.
 /// One parsed command line.
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
+    /// `proto` (no args): open the canvas app (needs the `gui` feature).
+    App,
     /// `proto <document.json>`
     Describe(String),
     /// `proto schema`
@@ -56,6 +70,7 @@ enum Command {
 
 fn parse_args(args: &[String]) -> Result<Command, &'static str> {
     match args {
+        [] => Ok(Command::App),
         [command] if command == "schema" => Ok(Command::SchemaPrint),
         [command, flag] if command == "schema" && flag == "--check" => Ok(Command::SchemaCheck),
         [command, path] if command == "schema" => Ok(Command::SchemaWrite(path.clone())),
@@ -74,6 +89,7 @@ fn parse_args(args: &[String]) -> Result<Command, &'static str> {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match parse_args(&args) {
+        Ok(Command::App) => app_command(),
         Ok(Command::Describe(path)) => describe_command(&path),
         Ok(Command::SchemaPrint) => {
             print!("{}", schema::ir_schema_json());
@@ -98,6 +114,33 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// `proto` with no args, built with the `gui` feature: run the canvas app
+/// bootstrap (moved from the deleted `src/bin/proto-canvas.rs`) and return
+/// success once the application loop exits.
+#[cfg(feature = "gui")]
+fn app_command() -> ExitCode {
+    application().with_assets(assets::Assets).run(|cx| {
+        init(cx);
+
+        open_window(window_options(), cx, |window, cx| {
+            cx.new(|cx| CanvasView::new(window, cx))
+        })
+        .detach_and_log_err(cx);
+    });
+    ExitCode::SUCCESS
+}
+
+/// `proto` with no args, built without the `gui` feature: there is no app to
+/// open, so print a clear error and fail.
+#[cfg(not(feature = "gui"))]
+fn app_command() -> ExitCode {
+    eprintln!(
+        "error: running without arguments opens the canvas app, but this binary was built without the `gui` feature — rebuild with default features, or pass a command (see usage below)"
+    );
+    eprintln!("{USAGE}");
+    ExitCode::FAILURE
 }
 
 /// `proto <document.json>`: parse and describe one document.
@@ -261,7 +304,7 @@ async fn validate_db_findings_at(path: &Path, name: &str) -> Result<Vec<IrError>
 fn store_error(path: &Path, error: StorageError) -> String {
     match error {
         StorageError::LockHeld { .. } => format!(
-            "the store at {} is already open by another process — close the proto-canvas app and retry (the embedded engine takes an exclusive lock on the store directory)",
+            "the store at {} is already open by another process — close the canvas app and retry (the embedded engine takes an exclusive lock on the store directory)",
             path.display()
         ),
         StorageError::Data { message } => format!("{message} (store at {})", path.display()),
@@ -306,6 +349,7 @@ mod tests {
 
     #[test]
     fn parses_every_command_form() {
+        assert_eq!(parse_args(&args(&[])), Ok(Command::App));
         assert_eq!(
             parse_args(&args(&["document.json"])),
             Ok(Command::Describe("document.json".into()))
@@ -333,7 +377,6 @@ mod tests {
     #[test]
     fn rejects_malformed_command_lines_with_the_usage() {
         for list in [
-            &[][..],
             &["schema", "a", "b"][..],
             &["validate"][..],
             &["validate", "a", "b"][..],
@@ -345,6 +388,28 @@ mod tests {
         ] {
             assert_eq!(parse_args(&args(list)), Err(USAGE), "{list:?}");
         }
+    }
+
+    /// The no-args app bootstrap must use the custom title-bar window
+    /// options, guarding against a silent fallback to
+    /// `WindowOptions::default()`, which carries no titlebar config.
+    /// (Moved from the deleted `src/bin/proto-canvas.rs` test module.)
+    #[cfg(feature = "gui")]
+    #[test]
+    fn bootstrap_uses_the_custom_title_bar_window_options() {
+        use proto::canvas::APP_TITLE;
+
+        let options = window_options();
+        assert!(options.app_owns_titlebar_drag);
+        let titlebar = options.titlebar.expect("titlebar options");
+        assert!(titlebar.appears_transparent);
+        assert_eq!(titlebar.title.as_ref().map(|t| t.as_str()), Some(APP_TITLE));
+    }
+
+    #[cfg(not(feature = "gui"))]
+    #[test]
+    fn app_command_without_gui_fails() {
+        assert_eq!(app_command(), ExitCode::FAILURE);
     }
 
     /// Phase 5: the store-backed validate produces exactly the findings the

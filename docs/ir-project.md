@@ -355,9 +355,18 @@ pass — collapsed.
 
 ### CLI
 
+All commands run in the single `proto` binary (`src/main.rs`): `cargo run` with
+no args opens the canvas app (default features include `gui` and, through it,
+`mcp`); `cargo run -- <command>` runs the commands below headless in the same
+binary; `--no-default-features` gives a dependency-light headless build.
+
 - `proto validate <project-dir>` — load directory and print every finding as
   `severity path: [Kind] message`; exit 0 when no Error-severity finding exists,
   1 when validation errors exist, 2 on load errors.
+- `proto validate --db <project-name>` — same validation, but loading the
+  project from the embedded store instead of the filesystem; same finding format
+  and exit codes.
+- `proto projects` — list projects in the embedded store (name and title).
 - `proto schema --check` — compare committed `schemas/ir.schema.json` against
   generated one (semantic JSON comparison); CI drift gate.
 - `proto schema [path]` — print combined schema, or write it to `path`.

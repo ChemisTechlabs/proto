@@ -34,16 +34,28 @@ IR reference (tasks #1, #2):
 7. [IR lifecycle](ir-lifecycle.md) — frame states; viewport/breakpoints;
    validation pipeline; versioning/migration; open points.
 
-CLI surface (`src/main.rs`):
+CLI surface (`src/main.rs`, single binary; default features include `gui` and,
+through `gui`, `mcp`):
 
+- `proto` (no args) — open the canvas app window (default build). A
+  `--no-default-features` build has no app: it prints an error and exits.
 - `proto <document.json>` — parse and describe one document; path must end in
   `.json`.
 - `proto validate <project-dir>` — load project directory; print every finding
   as `severity path: [Kind] message`; exit 0 (no errors) / 1 (validation errors)
   / 2 (load errors).
+- `proto validate --db <project-name>` — same validation, loading the project
+  from the embedded store instead of the filesystem; same finding format and
+  exit codes.
+- `proto projects` — list projects in the embedded store (name and title).
 - `proto schema [--check | path]` — print combined schema, write to `path`, or
   `--check` committed `schemas/ir.schema.json` against generated one (CI drift
   gate); `--check` and `path` are alternative forms.
+
+Through cargo: `cargo run` (no args) opens the canvas app;
+`cargo run -- <subcommand>` runs the headless commands above in the same binary;
+`cargo run --no-default-features -- <subcommand>` gives a dependency-light
+headless build.
 
 `EXAMPLE_DOCUMENTS` manifest in `src/lib.rs` tests lists canonical example
 documents as `(path, expected root kind)`. Unit tests parse, round-trip and

@@ -37,5 +37,5 @@ clipping and scrolling demonstrated by `scroll-box` only.
 Same as other examples: externally tagged root kind (`{"Project": ...}`,
 `{"Board": ...}`, `{"Frame": ...}`, `{"Theme": ...}`), `schema_version`
 centralized in `project.json`, and `$schema` hint next to root tag. Validate
-with `cargo run --bin proto -- validate examples/layout_gallery_proto` from
-repository root — exit 0 and no output means no findings.
+with `cargo run -- validate examples/layout_gallery_proto` from repository root
+— exit 0 and no output means no findings.

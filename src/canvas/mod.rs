@@ -257,8 +257,8 @@
 //! [`PlayerChromeCapture`], a capture-phase mouse-down listener that
 //! hit-tests the button rects the engine publishes at prepaint.
 //!
-//! Gated behind the `gui` cargo feature (see `src/lib.rs`); default builds
-//! stay free of GUI dependencies.
+//! Gated behind the `gui` cargo feature (see `src/lib.rs`); `gui` is in the
+//! default feature set, while `--no-default-features` excludes GUI dependencies.
 
 // Explicit imports, not `use gpui_kit::*`: the kit re-exports a `test` attribute
 // macro that would shadow the builtin `#[test]` in this module's test submodule.

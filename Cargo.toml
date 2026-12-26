@@ -37,31 +37,33 @@ axum = { version = "0.8", optional = true, default-features = false, features = 
 tokio-util = { version = "0.7", optional = true }
 
 [features]
-default = []
+# Default build includes the GUI app: bare `proto` with no args opens the
+# canvas window (src/main.rs, Command::App).
+default = ["gui"]
 # In-process MCP server over the shared store (src/mcp). Pulls the tokio
-# features the HTTP transport and its tests need; the default build stays
-# lean without them.
+# features the HTTP transport and its tests need. Included in the default
+# build through `gui`; `--no-default-features` builds stay lean without it.
 mcp = ["dep:rmcp", "dep:axum", "dep:tokio-util", "tokio/net", "tokio/io-util", "tokio/time"]
 gui = ["dep:gpui-kit", "mcp"]
-# Drives the proto-canvas window from a script (gpui-kit driver). Implies
+# Drives the proto canvas window from a script (gpui-kit driver). Implies
 # `gui`; needs debug assertions and GPUI_KIT_DRIVER=stdin or socket:<path>.
 driver = ["gui", "gpui-kit/driver"]
-
-[[bin]]
-name = "proto-canvas"
-path = "src/bin/proto-canvas.rs"
-required-features = ["gui"]
 
 [dev-dependencies]
 jsonschema = "0.66.1"
 tempfile = "3"
 
-# Build-size diet: full debuginfo (default 2) on the surrealdb/gpui dependency
-# tree produces tens of GB of retained codegen-unit objects across feature
-# combinations. Line-tables-only keeps panic locations and backtraces usable
-# at a fraction of the size.
+# Keep full debuginfo for proto itself so LLDB/GDB can inspect local variables
+# and types. Dependencies retain line tables only: full debuginfo on the
+# surrealdb/gpui tree produced tens of GB across feature combinations.
 [profile.dev]
+debug = 2
+
+[profile.dev.package."*"]
 debug = "line-tables-only"
 
 [profile.test]
+debug = 2
+
+[profile.test.package."*"]
 debug = "line-tables-only"

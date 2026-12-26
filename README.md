@@ -29,30 +29,33 @@ Normative IR specification: [docs/](docs/README.md). Change history:
 
 Requires Rust toolchain. Common entry points in `justfile` (run `just --list`).
 
-### CLI
+### Run
+
+Single binary (`src/main.rs`). Default features include `gui` and, through
+`gui`, `mcp`.
 
 ```sh
-cargo run -- validate examples/hello_tabs_proto   # validate a project directory
-cargo run -- <document.json>                      # parse and describe a single IR document
-cargo run -- schema                               # print the combined JSON Schema
+cargo run                                       # no args: open the canvas app window
+cargo run -- validate examples/hello_tabs_proto # headless subcommand, same binary
+cargo run -- <document.json>                    # parse and describe a single IR document
+cargo run -- schema                             # print the combined JSON Schema
 ```
 
-### Canvas (GUI)
-
-```sh
-cargo run --features gui --bin proto-canvas
-```
-
-Opens canvas window: **New Project** creates an empty project from a title and
-opens it; **Open** lists projects in embedded store and offers directory import.
-Project boards render read-only. `just canvas-open <dir>` opens project
+Canvas window: **New Project** creates an empty project from a title and opens
+it; **Open** lists projects in embedded store and offers directory import.
+Project boards render read-only. `just canvas-open <dir>` opens a project
 directory directly at startup.
+
+`cargo run --no-default-features -- <subcommand>` builds a dependency-light
+headless binary (no GUI, no MCP); with no arguments it exits with an error
+instead of opening a window.
 
 ### Development
 
-- `just test` / `just test-gui` — run test suites (IR layer / full suite
-  including GUI).
-- `just check` — compile every target under each feature set.
+- `just test` / `just test-gui` — run the headless suite / the default GUI+MCP
+  and driver suites.
+- `just check` — check default, headless, and driver combinations without
+  codegen.
 - `just schema` — regenerate `schemas/ir.schema.json` from structs; schema is
   generated artifact, never edited manually.
 - `just fmt` / `just fmt-check` — format / verify formatting of all supported
