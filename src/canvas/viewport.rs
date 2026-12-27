@@ -310,6 +310,46 @@ impl Viewport {
     }
 }
 
+/// Snap a painted (zoom-scaled) font size to whole device pixels
+/// (issue #62; engine decision recorded in docs/ir-primitives.md,
+/// `text` primitive section).
+///
+/// The canvas paints glyphs at `font_size * zoom_scale`. Left
+/// continuous, every zoom step yields a distinct rasterization size and
+/// GPUI's glyph cache misses on every step (the cache key
+/// `RenderGlyphParams` hashes the exact font size and scale factor,
+/// gpui-0.3.0 text_system.rs). Snapping quantizes the painted size to
+/// the device-pixel grid:
+/// `round(painted * window_scale_factor) / window_scale_factor`, so zoom
+/// steps that land on the same device pixel share one cache entry.
+///
+/// Rounding mirrors GPUI's own `Window::pixel_snap`: nearest integer
+/// with 0.5 ties TOWARD ZERO (gpui-0.3.0 util.rs
+/// `round_half_toward_zero`), so the painted size agrees with every
+/// other pixel-snapped metric in the engine.
+///
+/// Guards: a non-finite or non-positive `painted_font_size`, or a
+/// non-finite or non-positive `window_scale_factor`, returns the input
+/// unchanged — the snap is undefined there and this function never
+/// silently rewrites an invalid size.
+pub fn snap_painted_font_size_to_device_px(
+    painted_font_size: f32,
+    window_scale_factor: f32,
+) -> f32 {
+    if !painted_font_size.is_finite()
+        || painted_font_size <= 0.0
+        || !window_scale_factor.is_finite()
+        || window_scale_factor <= 0.0
+    {
+        return painted_font_size;
+    }
+    let device = painted_font_size * window_scale_factor;
+    // Nearest integer, 0.5 ties toward zero — the same semantics as
+    // gpui-0.3.0 `round_half_toward_zero` / `Window::pixel_snap`.
+    let rounded = (device.abs() - 0.5).ceil().copysign(device);
+    rounded / window_scale_factor
+}
+
 impl Default for Viewport {
     fn default() -> Self {
         Self::new()
@@ -725,5 +765,73 @@ mod tests {
         assert_eq!(WHEEL_PIXELS_PER_NOTCH, WHEEL_LINES_PER_NOTCH * 12.0);
         // Step is a reasonable fraction.
         assert!(WHEEL_ZOOM_STEP_PER_NOTCH > 0.0 && WHEEL_ZOOM_STEP_PER_NOTCH < 0.5);
+    }
+
+    #[test]
+    fn snap_painted_font_size_passes_whole_device_pixels_through() {
+        // Exact device-pixel sizes are unchanged at 1x and 2x.
+        assert_eq!(snap_painted_font_size_to_device_px(16.0, 1.0), 16.0);
+        assert_eq!(snap_painted_font_size_to_device_px(16.0, 2.0), 16.0);
+        // 13.5 logical px is exactly 27 device px at 2x.
+        assert_eq!(snap_painted_font_size_to_device_px(13.5, 2.0), 13.5);
+    }
+
+    #[test]
+    fn snap_painted_font_size_rounds_to_nearest_device_pixel() {
+        // 1x window: the grid is whole logical px.
+        assert_eq!(snap_painted_font_size_to_device_px(16.4, 1.0), 16.0);
+        assert_eq!(snap_painted_font_size_to_device_px(16.6, 1.0), 17.0);
+        // 2x window: the grid is half-logical-px (32.48 -> 32, 32.52 -> 33).
+        assert_eq!(snap_painted_font_size_to_device_px(16.24, 2.0), 16.0);
+        assert_eq!(snap_painted_font_size_to_device_px(16.26, 2.0), 16.5);
+    }
+
+    #[test]
+    fn snap_painted_font_size_half_ties_round_toward_zero() {
+        // Mirrors gpui-0.3.0 `round_half_toward_zero` (`Window::pixel_snap`):
+        // exact .5 device-pixel ties round toward zero, never away.
+        assert_eq!(snap_painted_font_size_to_device_px(20.25, 2.0), 20.0); // 40.5 -> 40
+        assert_eq!(snap_painted_font_size_to_device_px(20.75, 2.0), 20.5); // 41.5 -> 41
+        assert_eq!(snap_painted_font_size_to_device_px(16.5, 1.0), 16.0); // 16.5 -> 16
+        assert_eq!(snap_painted_font_size_to_device_px(17.5, 1.0), 17.0); // 17.5 -> 17
+    }
+
+    #[test]
+    fn snap_painted_font_size_guards_invalid_input() {
+        // Zero/negative sizes, non-finite sizes and invalid scale factors
+        // pass through unchanged.
+        assert_eq!(snap_painted_font_size_to_device_px(0.0, 2.0), 0.0);
+        assert_eq!(snap_painted_font_size_to_device_px(-3.2, 2.0), -3.2);
+        assert_eq!(snap_painted_font_size_to_device_px(16.0, 0.0), 16.0);
+        assert_eq!(snap_painted_font_size_to_device_px(16.0, -2.0), 16.0);
+        assert!(snap_painted_font_size_to_device_px(f32::NAN, 2.0).is_nan());
+        assert_eq!(snap_painted_font_size_to_device_px(16.0, f32::NAN), 16.0);
+        assert_eq!(
+            snap_painted_font_size_to_device_px(f32::INFINITY, 2.0),
+            f32::INFINITY
+        );
+    }
+
+    #[test]
+    fn snap_painted_font_size_quantizes_a_zoom_sweep() {
+        // Issue #62 acceptance proxy: across a continuous zoom sweep the
+        // painted size takes only whole-device-pixel values, so the
+        // distinct rasterization sizes (glyph-cache keys) are bounded by
+        // the device-pixel range instead of one per zoom step.
+        let mut distinct = std::collections::BTreeSet::new();
+        for step in 0..=100 {
+            let zoom = 1.0 + step as f32 * 0.01;
+            let painted = snap_painted_font_size_to_device_px(16.0 * zoom, 2.0);
+            let device = painted * 2.0;
+            assert_eq!(
+                device,
+                device.round(),
+                "zoom {zoom}: painted size {painted} is not on the device-pixel grid"
+            );
+            distinct.insert(device as i64);
+        }
+        // 16px at zoom 1.00..=2.00 on a 2x window spans device px 32..=64:
+        // 33 distinct sizes instead of 101 continuous ones.
+        assert_eq!(distinct.len(), 33, "distinct sizes: {distinct:?}");
     }
 }

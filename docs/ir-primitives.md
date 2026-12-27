@@ -257,6 +257,20 @@ visible at an ancestor's edge follows that ancestor's own `scroll`/clip
 behavior. An explicit `width` sizing prop on the text still wins over the nowrap
 default — the unwrapped content then overflows that width.
 
+**Glyph rasterization at zoom (engine decision, issue #62).** The canvas lays
+out at the logical scale and applies the zoom only at paint time, so a text
+node's painted font size is `size * zoom`. Before rasterizing, the engine snaps
+that painted size to whole device pixels —
+`round(painted * window scale factor) / window scale factor`, 0.5 ties toward
+zero, matching GPUI's `pixel_snap` (`snap_painted_font_size_to_device_px` in
+`src/canvas/viewport.rs`). Trade-off: sub-pixel sizes round to the nearest
+device pixel, so glyphs stay near-natively sharp with no visible stepping, while
+zoom steps that land on the same device pixel share one glyph-cache entry
+instead of re-rasterizing every glyph at every continuous zoom step. Layout,
+wrapping and glyph positions are unaffected — only the rasterization size is
+quantized. Screen-space chrome (frame titles, player buttons, label chips) is
+not zoom-scaled and is not snapped.
+
 ### `image` — leaf
 
 | prop       | required            | type                                             | description                                                                                                                                                                                                 |

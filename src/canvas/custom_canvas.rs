@@ -26,8 +26,10 @@
 //!   the keyed MEASURE CLOSURE is not re-run and the logical bounds stay
 //!   identical. This does NOT mean zero layout work: `compute_layout`
 //!   and `shape_text` still run every frame/prepaint, and glyphs are
-//!   re-rasterized at the scaled font size at every zoom (see the
-//!   production tests for exactly what is measured). Fill sizing follows
+//!   re-rasterized at the scaled font size at every zoom — with the
+//!   painted size snapped to whole device pixels (issue #62) so zoom
+//!   steps that land on the same device pixel share one glyph-cache
+//!   entry (see the production tests for exactly what is measured). Fill sizing follows
 //!   the production parent contexts: a frame root Fill under the
 //!   viewport maps to `w_full`/`h_full` (100% of the parent); main-axis
 //!   Fill in a flex parent maps to production's `flex_1()` semantics
@@ -39,8 +41,10 @@
 //!   paint APIs — `paint_quad` for box backgrounds/borders/radii and
 //!   `paint_glyph` for text, with glyphs shaped once per line at the
 //!   logical font size and re-emitted at the scaled origin and scaled
-//!   font size
-//!   so text stays crisp at every zoom. Later siblings paint on top and
+//!   font size — the painted font size snapped to whole device pixels
+//!   (issue #62, `snap_painted_font_size_to_device_px`), so text stays
+//!   crisp at every zoom while zoom steps that land on the same device
+//!   pixel share one glyph-cache entry. Later siblings paint on top and
 //!   win reverse hit-testing, matching GPUI semantics. Overflow
 //!   clipping is per box and BORDER-INSET (the padding box, gpui
 //!   style.rs:648-660): `with_content_mask` (which intersects with the
@@ -314,6 +318,7 @@ use super::frame_plan::{
 };
 use super::player::{PlayerButton, PlayerButtonHit, TITLE_GAP_SCREEN};
 use super::presentation::FALLBACK_TEXT_COLOR;
+use super::viewport::snap_painted_font_size_to_device_px;
 use super::{CustomScrollMetrics, LoadedProject, OwnerHitState};
 use crate::primitives::{Align, GridCell, Justify, Layout, Scroll, TextWrap};
 use crate::{Board, Placement, Workspace};
@@ -2462,7 +2467,8 @@ fn image_to_proto(
 /// One glyph emitted through `paint_glyph`/`paint_emoji` during the last
 /// paint, recorded for the fractional-zoom residual characterization
 /// tests: the node path, the screen origin passed to the paint call,
-/// the painted (scaled) font size, the shaped glyph id and whether the
+/// the painted (scaled, and for zoom-scaled text device-pixel-snapped
+/// per issue #62) font size, the shaped glyph id and whether the
 /// emoji paint path was used.
 // Fields are read only by the driver-gated window tests; allow dead_code
 // everywhere else (non-test builds and plain-`gui` test builds).
@@ -4039,6 +4045,15 @@ fn prepaint_player_button(
 /// `path` is the painted node's path: it threads into the probe's
 /// [`Probe::painted_glyphs`] records (test observation only). The paint
 /// math itself is unchanged by the recording.
+///
+/// `snap_to_device_px` (issue #62) quantizes the painted font size to
+/// whole device pixels — `round(size * window scale factor) / scale
+/// factor`, 0.5 ties toward zero like `Window::pixel_snap` — so zoom
+/// steps that land on the same device pixel share one GPUI glyph-cache
+/// entry (`RenderGlyphParams` keys on the exact font size and scale
+/// factor) instead of re-rasterizing every glyph at every continuous
+/// zoom step. Set for zoom-scaled canvas text; screen-space chrome
+/// passes `false` (its size never derives from the zoom scale).
 #[allow(clippy::too_many_arguments)]
 fn paint_text_lines(
     window: &mut Window,
@@ -4050,8 +4065,13 @@ fn paint_text_lines(
     line_height: Pixels,
     color: Hsla,
     scale: f32,
+    snap_to_device_px: bool,
 ) {
-    let painted_font_size = px(font_size.as_f32() * scale);
+    let painted_font_size = px(if snap_to_device_px {
+        snap_painted_font_size_to_device_px(font_size.as_f32() * scale, window.scale_factor())
+    } else {
+        font_size.as_f32() * scale
+    });
     let mut visual_line = 0usize;
     for line in lines {
         let padding_top = (line_height - line.ascent() - line.descent()) / 2.0;
@@ -4333,6 +4353,7 @@ fn paint_tree(
                     spec.line_height,
                     spec.color,
                     scale,
+                    true,
                 );
             }
         }
@@ -4434,7 +4455,9 @@ fn paint_tree(
                             .push((node.path.clone(), PaintPhase::ChromeText));
                     }
                     // Chrome metrics are already screen px, so the shared
-                    // wrapped-line painter receives scale 1.0.
+                    // wrapped-line painter receives scale 1.0 and no
+                    // device-pixel snap (issue #62): the chrome size never
+                    // derives from the zoom scale.
                     paint_text_lines(
                         window,
                         probe.as_ref(),
@@ -4445,6 +4468,7 @@ fn paint_tree(
                         line_height,
                         chip.text_color,
                         1.0,
+                        false,
                     );
                 }
             }
@@ -4468,7 +4492,9 @@ fn paint_tree(
                 }
                 if let Some((lines, text_origin)) = &node.shaped {
                     // Chrome metrics are already screen px, so the shared
-                    // wrapped-line painter receives scale 1.0.
+                    // wrapped-line painter receives scale 1.0 and no
+                    // device-pixel snap (issue #62): the chrome size never
+                    // derives from the zoom scale.
                     paint_text_lines(
                         window,
                         probe.as_ref(),
@@ -4479,6 +4505,7 @@ fn paint_tree(
                         line_height,
                         title.color,
                         1.0,
+                        false,
                     );
                 }
             }
@@ -4519,7 +4546,9 @@ fn paint_tree(
                             .push((node.path.clone(), PaintPhase::ChromeText));
                     }
                     // Chrome metrics are already screen px, so the shared
-                    // wrapped-line painter receives scale 1.0.
+                    // wrapped-line painter receives scale 1.0 and no
+                    // device-pixel snap (issue #62): the chrome size never
+                    // derives from the zoom scale.
                     paint_text_lines(
                         window,
                         probe.as_ref(),
@@ -4530,6 +4559,7 @@ fn paint_tree(
                         line_height,
                         plan.glyph_color,
                         1.0,
+                        false,
                     );
                 }
             }
@@ -12458,7 +12488,8 @@ mod tests {
         /// Zoom-only change: logical bounds identical, keyed measure closure
         /// not re-run. Does NOT claim zero relayout/shaping — `compute_layout`
         /// and `shape_text` still run per frame/prepaint and glyphs are
-        /// re-rasterized per zoom.
+        /// re-rasterized per zoom (at the device-pixel-snapped painted size,
+        /// issue #62).
         #[gpui_kit::test]
         async fn logical_layout_is_zoom_independent_and_measurement_is_reused(
             cx: &mut gpui_kit::TestAppContext,
@@ -12513,7 +12544,8 @@ mod tests {
                 // logical bounds were identical. This does NOT prove zero
                 // layout/shaping work: `compute_layout` and `shape_text` still
                 // run every frame/prepaint, and glyphs are re-rasterized at
-                // the scaled font size at each zoom.
+                // the scaled font size at each zoom (snapped to whole device
+                // pixels, issue #62).
                 assert_eq!(
                     measures_at_1, measures_at_2,
                     "zoom-only change re-ran the keyed measure closure (count {measures_at_1} -> {measures_at_2})"
@@ -15652,12 +15684,14 @@ mod tests {
         /// with GPUI's own shaper at those scaled metrics and mirrors that
         /// placement; it does NOT re-derive `paint_text_lines`' formula.
         ///
-        /// Asserts only: structural glyph identity (2), the exact painted
-        /// font-size contract (3), and residual <= derived bound + eps
-        /// (4-5, or the documented one-visual-line envelope when the wrap
-        /// boundaries diverge — 7). Every absolute residual is reported
-        /// via eprintln! (6). Chrome paths are excluded by the path filter
-        /// (chrome paints at scale 1.0 by design).
+        /// Asserts only: structural glyph identity (2), the painted
+        /// font-size contract — scaled logical size snapped to whole
+        /// device pixels, issue #62 — (3), and residual <= derived bound
+        /// + eps (4-5, or the documented one-visual-line envelope when
+        /// the wrap boundaries diverge — 7). Every absolute residual is
+        /// reported via eprintln! (6). Chrome paths are excluded by the
+        /// path filter (chrome paints at scale 1.0 with no snap, by
+        /// design).
         fn measure_fractional_zoom_residuals(
             window: &Window,
             probe: &Probe,
@@ -15759,13 +15793,18 @@ mod tests {
                     "{fixture}: glyph id sequence diverges from the scaled expectation at paint index {i}"
                 );
             }
-            // ---- (3) Painted font-size contract: exactly the scaled
-            // logical size (the same f32 multiply the paint path performs). ----
-            let expected_font_size = px(logical_font_size * scale);
+            // ---- (3) Painted font-size contract: the scaled logical
+            // size snapped to whole device pixels (issue #62). The
+            // expectation uses GPUI's own `Window::pixel_snap` — an
+            // independent implementation of the same rounding
+            // (nearest device pixel, 0.5 ties toward zero) — so the
+            // paint path's pure snap function is cross-checked against
+            // GPUI rather than against itself. ----
+            let expected_font_size = window.pixel_snap(px(logical_font_size * scale));
             for p in &painted {
                 assert_eq!(
                     p.font_size, expected_font_size,
-                    "{fixture}: painted font size must be exactly px(logical * scale)"
+                    "{fixture}: painted font size must be the scaled logical size snapped to whole device pixels (issue #62)"
                 );
             }
 
@@ -16116,14 +16155,72 @@ mod tests {
                     assert_eq!(g.path, "root/text");
                     assert_eq!(
                         g.font_size,
-                        px(16.0 * SCALE),
-                        "painted font size must be exactly the scaled logical size"
+                        window.pixel_snap(px(16.0 * SCALE)),
+                        "painted font size must be the scaled logical size snapped to whole device pixels (issue #62)"
                     );
                     assert!(
                         g.origin.x.as_f32().is_finite() && g.origin.y.as_f32().is_finite(),
                         "recorded origins must be finite"
                     );
                 }
+            })
+            .unwrap();
+        }
+
+        /// Issue #62 proof through the real paint path: across a
+        /// scripted zoom sweep (1.00 -> 2.00 in 0.01 steps) every
+        /// painted font size stays on the whole-device-pixel grid, so
+        /// the distinct rasterization sizes — the GPUI glyph-cache keys
+        /// (`RenderGlyphParams` hashes the exact font size and scale
+        /// factor) — are bounded by the device-pixel range instead of
+        /// one per zoom step. Uses the probe's painted-glyph
+        /// recordings; the test platform window's scale factor is 2.0,
+        /// so the grid is the half-logical-px one. Screen-space chrome
+        /// is not exercised here: it passes `snap_to_device_px = false`
+        /// by construction (its size never derives from the zoom).
+        #[gpui_kit::test]
+        async fn painted_font_size_snaps_to_device_pixels_across_zoom_sweep(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            use gpui_kit::test::TestWindowExt as _;
+            const CONTENT: &str = "Hello";
+            let probe = Rc::new(Probe::default());
+            let (handle, view) = open_host_tree(
+                cx,
+                1.0,
+                probe.clone(),
+                text_tree("root/text", CONTENT, 13.5, 20.0, Font::default()),
+            )
+            .await;
+            cx.update_window(handle, |_view, window, cx| {
+                let scale_factor = window.scale_factor();
+                let mut distinct = std::collections::BTreeSet::new();
+                for step in 0..=100 {
+                    let zoom = 1.0 + step as f32 * 0.01;
+                    view.update(cx, |v, cx| {
+                        v.canvas.set_scale(zoom);
+                        cx.notify();
+                    });
+                    window.render_frame(cx);
+                    let painted = probe.painted_glyphs.borrow();
+                    assert!(!painted.is_empty(), "zoom {zoom} must paint glyphs");
+                    for g in painted.iter() {
+                        // Every painted size is a whole number of device px.
+                        let device = g.font_size.as_f32() * scale_factor;
+                        assert_eq!(
+                            device,
+                            device.round(),
+                            "zoom {zoom}: painted size {} is not on the device-pixel grid",
+                            g.font_size.as_f32()
+                        );
+                        distinct.insert(device as i64);
+                    }
+                }
+                // 13.5px at zoom 1.00..=2.00 on a 2x window spans device
+                // px 27..=54: 28 distinct rasterization sizes instead of
+                // the 101 continuous ones the pre-#62 paint path produced
+                // (one per zoom step, every one a glyph-cache miss).
+                assert_eq!(distinct.len(), 28, "distinct painted sizes: {distinct:?}");
             })
             .unwrap();
         }
