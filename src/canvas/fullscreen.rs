@@ -294,16 +294,24 @@ impl FullscreenFrameView {
         };
         let (dx, dy) = scroll_router::native_axis_delta(mode, delta_x, delta_y);
         let offset = handle.offset();
-        let (nx, ny) = scroll_router::clamped_offset(
-            (offset.x.as_f32(), offset.y.as_f32()),
-            (dx, dy),
-            (max.x.as_f32(), max.y.as_f32()),
-        );
+        let (current_x, current_y) = (offset.x.as_f32(), offset.y.as_f32());
+        let (max_x, max_y) = (max.x.as_f32(), max.y.as_f32());
+        let (nx, ny) =
+            scroll_router::clamped_offset((current_x, current_y), (dx, dy), (max_x, max_y));
         handle.set_offset(point(px(nx), px(ny)));
-        // Notify so the next frame's prepaint applies the offset (the
-        // paint engine reads the handle at prepaint) and the scrollbar
-        // show-on-scroll stays intact.
-        cx.notify();
+        // Notify only when the clamped offset actually changed (issue #60
+        // dedupe): the notify schedules the frame whose prepaint applies
+        // the offset (the paint engine reads the handle at prepaint).
+        // These inner scrollers use gpui-base Scrollbar elements whose
+        // show-on-scroll is detected during their own prepaint and still
+        // works because real offset changes still notify.
+        if scroll_router::offset_effectively_changed(
+            (current_x, current_y),
+            (nx, ny),
+            (max_x, max_y),
+        ) {
+            cx.notify();
+        }
         true
     }
 

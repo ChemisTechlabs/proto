@@ -266,6 +266,26 @@ pub fn clamped_offset(offset: (f32, f32), delta: (f32, f32), max: (f32, f32)) ->
     )
 }
 
+/// Whether applying `new` changes the EFFECTIVE (clamped) scroll offset
+/// compared to `current`. Both offsets are clamped into GPUI's
+/// `[-max, 0]` range per axis (the range `clamp_scroll_position`
+/// enforces at prepaint) and compared with exact `f32` equality; the
+/// offset effectively changed when either axis differs.
+///
+/// Issue #60 dedupe: `ScrollHandle::set_offset` is a bare write and
+/// prepaint re-clamps the shared offset in place, so a scroll/pan delta
+/// that leaves the clamped offset unchanged (e.g. wheeling further past
+/// a limit already reached) needs no `cx.notify()` frame. Callers that
+/// write UNCLAMPED values (the drag-pan path) must skip the `set_offset`
+/// write as well when this returns false: prepaint's in-place clamp only
+/// runs on frames that actually happen, so an unchanged-but-unclamped
+/// write would let an out-of-range offset persist in the handle across
+/// frames (render code reads the RAW stored offset).
+pub fn offset_effectively_changed(current: (f32, f32), new: (f32, f32), max: (f32, f32)) -> bool {
+    let clamp = |offset: (f32, f32)| clamped_offset(offset, (0.0, 0.0), max);
+    clamp(current) != clamp(new)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -852,5 +872,60 @@ mod tests {
             clamped_offset((-50.0, -10.0), (-30.0, 0.0), (100.0, 80.0)),
             (-80.0, -10.0)
         );
+    }
+
+    // --- offset_effectively_changed (issue #60 notify dedupe) ---
+
+    #[test]
+    fn offset_unchanged_when_wheel_at_limit() {
+        // (a) Wheel at the limit: the delta clamps away, current == new
+        // after clamping, so no notify is needed.
+        assert!(!offset_effectively_changed(
+            (-100.0, -80.0),
+            (-100.0, -80.0),
+            (100.0, 80.0)
+        ));
+    }
+
+    #[test]
+    fn offset_changed_for_real_delta_within_range() {
+        // (b) A real delta within range changes the clamped offset.
+        assert!(offset_effectively_changed(
+            (0.0, 0.0),
+            (0.0, -30.0),
+            (100.0, 80.0)
+        ));
+    }
+
+    #[test]
+    fn offset_changed_when_one_axis_at_limit_and_other_moves() {
+        // (c) One axis sits at its limit while the other keeps moving.
+        assert!(offset_effectively_changed(
+            (-100.0, -50.0),
+            (-100.0, -70.0),
+            (100.0, 80.0)
+        ));
+    }
+
+    #[test]
+    fn offset_unchanged_when_current_out_of_range_clamps_to_same() {
+        // (d) Current out-of-range (unclamped drag-pan write) but it
+        // clamps to the same effective offset as new.
+        assert!(!offset_effectively_changed(
+            (-150.0, 10.0),
+            (-120.0, 5.0),
+            (100.0, 80.0)
+        ));
+    }
+
+    #[test]
+    fn offset_unchanged_when_new_beyond_limit_while_current_at_limit() {
+        // (e) New out-of-range beyond the limit while current sits at
+        // the limit: both clamp to the limit.
+        assert!(!offset_effectively_changed(
+            (-100.0, -80.0),
+            (-140.0, -120.0),
+            (100.0, 80.0)
+        ));
     }
 }

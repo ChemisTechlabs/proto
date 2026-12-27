@@ -2066,8 +2066,15 @@ impl CanvasView {
     /// trackpad vector on both axes at once
     /// ([`scroll_router::board_pan_delta`]). Both clamp to
     /// `[-max_offset, 0]` per axis (one axis may sit at its limit while
-    /// the other keeps moving); `cx.notify()` keeps the paint-driven
-    /// scrollbar show-on-scroll intact.
+    /// the other keeps moving). The board scroll area is a plain core
+    /// div with no painted scrollbar (`scrollbar_width` defaults to
+    /// `px(0)`); `cx.notify()` schedules the frame whose prepaint
+    /// applies the offset and republishes hitboxes/player-button rects.
+    /// Inner frame scrollers use gpui-base `Scrollbar` elements whose
+    /// show-on-scroll is detected during their own prepaint — that
+    /// still works because real offset changes still notify. The notify
+    /// is skipped when the clamped offset is unchanged (issue #60
+    /// dedupe, [`scroll_router::offset_effectively_changed`]).
     ///
     /// A Ctrl+ScrollEvent arriving within [`PINCH_SCROLL_SUPPRESS_WINDOW`]
     /// of a handled PinchEvent is consumed (returns `true`) without zooming
@@ -2314,16 +2321,27 @@ impl CanvasView {
             }
         };
         let offset = handle.offset();
-        let (nx, ny) = scroll_router::clamped_offset(
-            (offset.x.as_f32(), offset.y.as_f32()),
-            (dx, dy),
-            (max.x.as_f32(), max.y.as_f32()),
-        );
+        let (current_x, current_y) = (offset.x.as_f32(), offset.y.as_f32());
+        let (max_x, max_y) = (max.x.as_f32(), max.y.as_f32());
+        let (nx, ny) =
+            scroll_router::clamped_offset((current_x, current_y), (dx, dy), (max_x, max_y));
         handle.set_offset(gpui_kit::point(gpui_kit::px(nx), gpui_kit::px(ny)));
-        // Notify so the next frame's prepaint applies the offset and the
-        // paint-driven scrollbar show-on-scroll (gpui-base detects the
-        // handle offset change during prepaint) stays intact.
-        cx.notify();
+        // Notify only when the clamped offset actually changed (issue #60
+        // dedupe): the board scroll area is a plain core div with no
+        // painted scrollbar (scrollbar_width defaults to px(0)), so the
+        // notify schedules the frame whose prepaint applies the offset
+        // and republishes hitboxes/player-button rects — an unchanged
+        // clamped offset needs no frame. Inner frame scrollers use
+        // gpui-base Scrollbar elements whose show-on-scroll is detected
+        // during their own prepaint and still works because real offset
+        // changes still notify.
+        if scroll_router::offset_effectively_changed(
+            (current_x, current_y),
+            (nx, ny),
+            (max_x, max_y),
+        ) {
+            cx.notify();
+        }
         true
     }
 
@@ -2441,9 +2459,31 @@ impl CanvasView {
         };
         let scroll_handle = self.scroll_handle_for(&path);
         let offset = scroll_handle.offset();
-        let (nx, ny) = Viewport::pan_offset(offset.x.as_f32(), offset.y.as_f32(), dx, dy);
-        scroll_handle.set_offset(gpui_kit::point(gpui_kit::px(nx), gpui_kit::px(ny)));
-        cx.notify();
+        let (current_x, current_y) = (offset.x.as_f32(), offset.y.as_f32());
+        let (nx, ny) = Viewport::pan_offset(current_x, current_y, dx, dy);
+        let max = scroll_handle.max_offset();
+        // Issue #60 dedupe: when the clamped offset is unchanged, skip
+        // BOTH the write and the notify. Writing the UNCLAMPED
+        // pan_offset result while skipping the notify would let an
+        // out-of-range offset persist in the handle across frames —
+        // prepaint's in-place clamp (gpui-0.3.0 div.rs:2593-2601) only
+        // runs on frames that actually happen, and render_board_canvas
+        // reads the RAW stored offset for the cull viewport, so an
+        // unrelated frame (e.g. hover) would render with a shifted cull
+        // viewport for one frame. The intra-batch wind-back this removes
+        // only ever existed within a single frame batch (~16ms) because
+        // prepaint write-back clamps the stored offset every frame.
+        // When the offset effectively changed, keep the exact previous
+        // behavior: write the UNCLAMPED result (wind-back within the
+        // batch) and notify.
+        if scroll_router::offset_effectively_changed(
+            (current_x, current_y),
+            (nx, ny),
+            (max.x.as_f32(), max.y.as_f32()),
+        ) {
+            scroll_handle.set_offset(gpui_kit::point(gpui_kit::px(nx), gpui_kit::px(ny)));
+            cx.notify();
+        }
     }
 
     /// Handle mouse up on the root view (wave 7).
