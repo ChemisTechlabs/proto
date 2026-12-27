@@ -300,6 +300,56 @@
 //!   multiplied by the zoom scale only at scrollbar creation; gpui-base
 //!   defaults stay screen-space. Scrollbar visibility `none` renders no
 //!   element; an absent composite defaults to `Hover`, like production.
+//!
+//! Issue #59 (node-level viewport culling, phase 2 — phase 1 culled whole
+//! placements at build time in `prototype_content_impl`): within a VISIBLE
+//! placement, subtrees whose painted output is fully outside the visible
+//! region are pruned. The cull window is the content mask at the canvas
+//! ROOT (the element bounds intersected with the board scroll viewport and
+//! the window viewport — captured in `CustomCanvas::prepaint`): everything
+//! paints under masks nested inside that window, so a subtree whose cull
+//! extent misses it is fully clipped today and culling only removes
+//! invisible work. The decision lives in [`node_culls`] and is acted on in
+//! [`prepaint_tree`] BEFORE recursing (the subtree walk is pruned) and in
+//! [`paint_tree`] via the [`PaintNode::culled`] flag (the subtree's paint
+//! commands are skipped; the decision is made once at prepaint and
+//! replayed, since the mask structure is identical across both phases).
+//! Margins are exact or conservative, never guessed: drop-shadow bleed is
+//! computed per node with GPUI's own `paint_drop_shadows` primitive-bounds
+//! formula ([`shadow_bleed_screen`]); text extents union the screen rect
+//! with the shaped glyph band ([`text_glyph_band`]) plus a documented 1em
+//! overhang allowance and a 2-screen-px safety margin
+//! ([`CULL_SAFETY_MARGIN_SCREEN`]); image paint is crop-clipped inside the
+//! screen rect. Cullable categories: CLIPPING boxes with scroller-free
+//! subtrees, text leaves, image leaves. EXCLUDED (never cull roots):
+//! groups and non-clipping boxes (overflow-visible children — no local
+//! extent bounds their subtree; their children are still tested
+//! individually), scrollers and scroller-containing subtrees (culling them
+//! would skip retained-state duties — router hitbox registration, metrics
+//! publish, handle re-clamp, native scrollbar phase symmetry — and leave
+//! stale routable hitboxes; the bottom-up `subtree_has_scroller` flag
+//! marks them), and chrome nodes (screen-space rects derived at prepaint;
+//! phase 1 deliberately keeps chrome painting for culled placements).
+//! A culled node keeps its OWN hitbox and probe records (both fully
+//! clipped by the mask today, hence inert; keeping them preserves the
+//! probe's observation contract and hitbox/rect index alignment) — only
+//! its subtree recursion and paint are pruned. No stale hitbox can
+//! result: GPUI hitboxes are per-frame, and retained router hitboxes
+//! belong to never-culled scrollers. `build_logical_tree` deliberately
+//! stays TOTAL: taffy flow layout makes in-flow siblings interdependent,
+//! hug sizing propagates upward, `prepaint_scroller` reads direct
+//! children's layout bounds, and the cull decision itself needs
+//! post-layout screen rects (see its doc comment). Inner per-box clips
+//! are deliberately NOT folded into the cull window (conservative: culls
+//! less; inner-clip culling would change what the probe records for
+//! clipped nodes, which existing driver tests pin). Measured on
+//! `examples/component_catalog_proto` (driver sweep test
+//! `node_culling_zoom_and_pan_sweeps_measurement`): steady-frame painted
+//! glyphs 383 vs 14320 without culling, paint emissions 147 vs 2917,
+//! fully-prepainted nodes 101 vs 2309; bleed measurement in
+//! `node_culling_bleed_measurement_on_catalog` (catalog declares no
+//! shadows; maximal glyph-origin spread past a screen rect 1.65px against
+//! the 1em allowance; every painted glyph origin inside its cull extent).
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -541,6 +591,243 @@ fn scaled_corner_radii(radius: f32, scale: f32, bounds: Bounds<Pixels>) -> Corne
         bottom_left: r,
     }
     .clamp_radii_for_quad_size(bounds.size)
+}
+
+// ------------------------------------------------------------------
+// Issue #59 node-level viewport culling — pure cull math
+// ------------------------------------------------------------------
+//
+// Node-level culling skips prepaint/paint work for subtrees whose
+// visible output is EMPTY. The cull window is the content mask at the
+// canvas ROOT (the element bounds intersected with the board scroll
+// viewport and the window viewport — see `CustomCanvas::prepaint`):
+// everything paints under masks nested inside that window today, so a
+// node whose paint extent does not intersect the window produces zero
+// visible pixels and zero hit area even without culling. Culling only
+// removes that invisible work; the margins below exist solely to make
+// the extent an OVER-estimate of the true painted/hit area (an
+// under-estimate would pop visible content).
+//
+// Deliberately NOT part of the cull window: per-box inner clips. A node
+// inside the board viewport but fully clipped by an inner scroller keeps
+// prepainting/painting exactly as today (conservative — culls less).
+// Inner-clip culling is a possible future increment; it would change
+// what the probe records for clipped nodes (existing driver tests pin
+// those records).
+
+/// Screen-px safety margin dilating every cull extent (issue #59).
+/// Absorbs device-pixel snapping and `cover_bounds` outward rounding
+/// (≤ 1 device px per side, gpui window.rs:4046-4068) plus fractional
+/// zoom residuals. Conservative direction: a larger margin culls less.
+pub(crate) const CULL_SAFETY_MARGIN_SCREEN: f32 = 2.0;
+
+/// Glyph ink overhang allowance as a multiple of the scaled font size
+/// (issue #59). GPUI's shaped lines expose advances and line
+/// ascent/descent but not per-glyph ink bounds, so the exact ink
+/// overhang past the advance width / line box is not computable from
+/// the shaped output; 1em covers the typical maximum (ascent+descent in
+/// excess of the line height is ≲ 0.5em; italic/overhang ink is
+/// ≲ 0.5em) with ~2x headroom. Measured against the catalog sweep (see
+/// the issue-#59 measurement test): painted glyph origins stay well
+/// inside the band this allowance dilates.
+pub(crate) const TEXT_OVERHANG_EM: f32 = 1.0;
+
+/// Per-side screen-px bleed of a box's drop shadows beyond its screen
+/// rect, `[top, right, bottom, left]` (issue #59). Replicates GPUI's
+/// `paint_drop_shadows` primitive bounds exactly (gpui-0.3.0
+/// window.rs:5360-5391): `shape = (bounds + offset).dilate(spread)`
+/// cover-rounded OUTWARD to whole device px (≤ 1 device px per side,
+/// hence the `cover_px` term), then `primitive = shape.dilate(3 * blur
+/// * display_scale)` ("leave room for the tail of the blur"). Converted
+/// back to screen px the display scale cancels in the blur term; only
+/// the cover rounding keeps it. Inset shadows never paint through
+/// `paint_drop_shadows` (they are skipped there) and bleed nothing.
+/// `scale` is the canvas zoom — the same multiplication `paint_tree`
+/// applies to the shadow metrics before calling `paint_drop_shadows`.
+/// Takes the max over all shadows per side.
+fn shadow_bleed_screen(shadows: &[BoxShadow], scale: f32, display_scale: f32) -> [f32; 4] {
+    let cover_px = if display_scale > 0.0 {
+        1.0 / display_scale
+    } else {
+        1.0
+    };
+    let mut bleed = [0.0f32; 4];
+    for shadow in shadows {
+        if shadow.inset {
+            continue;
+        }
+        let ox = shadow.offset.x.as_f32() * scale;
+        let oy = shadow.offset.y.as_f32() * scale;
+        let blur = shadow.blur_radius.as_f32() * scale;
+        let spread = shadow.spread_radius.as_f32() * scale;
+        // Symmetric blur-tail dilation plus spread and cover rounding;
+        // the offset shifts the shape, so only the side it points at
+        // gains the offset magnitude (the other side keeps the tail).
+        let tail = spread + 3.0 * blur + cover_px;
+        bleed[0] = bleed[0].max((-oy).max(0.0) + tail);
+        bleed[1] = bleed[1].max(ox.max(0.0) + tail);
+        bleed[2] = bleed[2].max(oy.max(0.0) + tail);
+        bleed[3] = bleed[3].max((-ox).max(0.0) + tail);
+    }
+    bleed
+}
+
+/// Outset a screen rect by per-side amounts `[top, right, bottom,
+/// left]` in GPUI logical px — the outset variant of [`inset_bounds`]
+/// (which saturates at zero size; an outset only grows).
+fn outset_bounds(bounds: Bounds<Pixels>, amounts: [f32; 4]) -> Bounds<Pixels> {
+    let [top, right, bottom, left] = amounts;
+    Bounds {
+        origin: point(
+            px(bounds.origin.x.as_f32() - left),
+            px(bounds.origin.y.as_f32() - top),
+        ),
+        size: size(
+            px(bounds.size.width.as_f32() + left + right),
+            px(bounds.size.height.as_f32() + top + bottom),
+        ),
+    }
+}
+
+/// The cull extent of a box node (issue #59): its screen rect outset by
+/// the drop-shadow bleed, then dilated by the safety margin. Valid as a
+/// SUBTREE extent only for CLIPPING boxes: their children paint inside
+/// the border-inset box (⊆ the screen rect), and the box's own
+/// background/border paint inside the rect while its shadows paint
+/// within the bleed — so nothing in the subtree paints outside this
+/// extent.
+fn box_cull_extent(
+    screen: Bounds<Pixels>,
+    shadows: &[BoxShadow],
+    scale: f32,
+    display_scale: f32,
+) -> Bounds<Pixels> {
+    outset_bounds(screen, shadow_bleed_screen(shadows, scale, display_scale))
+        .dilate(px(CULL_SAFETY_MARGIN_SCREEN))
+}
+
+/// The shaped glyph band of a text leaf (issue #59): `(width, height)`
+/// in SCREEN px — the max shaped line width and the visual line count
+/// (explicit newlines + soft wraps) times the line height, both
+/// scale-multiplied. Glyph origins paint at
+/// `origin + glyph.position * scale` with `glyph.position.x` bounded by
+/// the line width, so the band bounds the glyph origins horizontally;
+/// vertically the baselines stay within `visual_lines * line_height`
+/// plus the ascent/descent residual the overhang allowance covers.
+fn text_glyph_band(lines: &[gpui_kit::WrappedLine], line_height: Pixels, scale: f32) -> (f32, f32) {
+    let mut max_w = 0.0f32;
+    let mut visual_lines = 0usize;
+    for line in lines {
+        max_w = max_w.max(line.width().as_f32());
+        visual_lines += line.wrap_boundaries.len() + 1;
+    }
+    (
+        max_w * scale,
+        visual_lines as f32 * line_height.as_f32() * scale,
+    )
+}
+
+/// The cull extent of a text leaf (issue #59): the union of the node
+/// screen rect (the hitbox area — culling must not remove hit area that
+/// exists today) and the shaped glyph band (`glyph_width` ×
+/// `glyph_height`, already scale-multiplied by the caller from the
+/// shaped lines: max line width × visual line count × line height),
+/// dilated by the glyph overhang allowance plus the safety margin. The
+/// glyph band matters because `nowrap` text and over-long words paint
+/// past a narrower laid-out box; the screen rect matters because the
+/// hitbox covers it even where no glyph paints.
+fn text_cull_extent(
+    screen: Bounds<Pixels>,
+    glyph_width: f32,
+    glyph_height: f32,
+    font_size: Pixels,
+    scale: f32,
+) -> Bounds<Pixels> {
+    // The glyph band starts at the node origin (glyphs paint at
+    // origin + glyph.position * scale), so the union keeps the screen
+    // origin and extends the right/bottom edges to cover the band.
+    let right = screen
+        .right()
+        .as_f32()
+        .max(screen.origin.x.as_f32() + glyph_width);
+    let bottom = screen
+        .bottom()
+        .as_f32()
+        .max(screen.origin.y.as_f32() + glyph_height);
+    let union = Bounds {
+        origin: screen.origin,
+        size: size(
+            px(right - screen.origin.x.as_f32()),
+            px(bottom - screen.origin.y.as_f32()),
+        ),
+    };
+    union.dilate(px(
+        font_size.as_f32() * scale * TEXT_OVERHANG_EM + CULL_SAFETY_MARGIN_SCREEN
+    ))
+}
+
+/// The cull extent of an image leaf (issue #59): the screen rect plus
+/// the safety margin. The image paints clipped to the box intersected
+/// with the object-fit destination rect (⊆ the screen rect), and its
+/// hitbox is the screen rect.
+fn image_cull_extent(screen: Bounds<Pixels>) -> Bounds<Pixels> {
+    screen.dilate(px(CULL_SAFETY_MARGIN_SCREEN))
+}
+
+/// The node-level cull decision (issue #59): `true` when the node's
+/// subtree can be skipped at prepaint and paint because its cull extent
+/// does not intersect the visible `cull_window`.
+///
+/// Cullable categories (everything else is EXCLUDED, never a cull root):
+/// - CLIPPING boxes (`clip_children`) whose subtree contains NO
+///   scroller: the subtree paints inside the border-inset box; the
+///   extent is exact (own shadow bleed included). Scroller-containing
+///   subtrees are excluded because culling them would skip the
+///   scrollers' retained-state duties (router hitbox registration,
+///   metrics publish, handle re-clamp, native scrollbar phases) and
+///   leave stale routable hitboxes — the #42/item-5 contracts.
+/// - Text leaves: extent = screen rect ∪ shaped glyph band + overhang.
+/// - Image leaves: extent = screen rect (paint is crop-clipped inside).
+///
+/// Groups and non-clipping boxes are never cull roots: their children
+/// may overflow visibly (overflow-visible chains), so no local extent
+/// bounds their subtree; their children are still tested individually.
+/// Chrome nodes never reach this function (they early-return in
+/// `prepaint_tree` before the decision) and scrollers never cull.
+///
+/// Edge-touching extents do NOT intersect (strict inequality, gpui
+/// geometry.rs:966) — the margin dilation keeps edge-touching nodes
+/// alive, so the effective cull boundary sits `CULL_SAFETY_MARGIN_SCREEN`
+/// outside the window.
+fn node_culls(
+    paint: &NodePaint,
+    subtree_has_scroller: bool,
+    screen: Bounds<Pixels>,
+    shaped: Option<&(Rc<Vec<gpui_kit::WrappedLine>>, Point<Pixels>)>,
+    scale: f32,
+    display_scale: f32,
+    cull_window: Bounds<Pixels>,
+) -> bool {
+    let extent = match paint {
+        NodePaint::Box {
+            clip_children: true,
+            shadows,
+            ..
+        } if !subtree_has_scroller => box_cull_extent(screen, shadows, scale, display_scale),
+        NodePaint::Text(spec) => {
+            // Defensive: text is always shaped before the decision, so
+            // `shaped` is Some here; without lines there is no glyph
+            // band to bound and the node stays unculled.
+            let Some((lines, _)) = shaped else {
+                return false;
+            };
+            let (band_w, band_h) = text_glyph_band(lines, spec.line_height, scale);
+            text_cull_extent(screen, band_w, band_h, spec.font_size, scale)
+        }
+        NodePaint::Image(_) => image_cull_extent(screen),
+        NodePaint::Box { .. } | NodePaint::Group | NodePaint::Chrome(_) => return false,
+    };
+    !extent.intersects(&cull_window)
 }
 
 /// Paint emission phase, distinguishing no-op base quads from real
@@ -2529,6 +2816,17 @@ pub struct Probe {
     /// Always zero before the shaping cache existed; read together with
     /// `shape_count` deltas for hit-rate observations.
     pub shape_cache_hits: Cell<usize>,
+    /// Number of nodes FULLY prepainted through the logical-tree walk
+    /// (hitbox/records/children walked), cumulative across frames (issue
+    /// #59 node culling measurement). Chrome nodes early-return into
+    /// `prepaint_chrome` before this counter and are not counted.
+    /// Read deltas around `render_frame` for per-frame counts; compare
+    /// against `culled_nodes` for the cull rate.
+    pub prepainted_nodes: Cell<usize>,
+    /// Number of nodes CULLED at prepaint (subtree skipped), cumulative
+    /// across frames (issue #59 node culling measurement). Zero when
+    /// node culling is disabled.
+    pub culled_nodes: Cell<usize>,
     /// Hitboxes inserted during the last prepaint, in insertion order.
     pub hitboxes: RefCell<Vec<Hitbox>>,
     /// `(path, screen rect)` pairs from the last prepaint.
@@ -2570,6 +2868,13 @@ pub struct Probe {
     /// recorded during prepaint for text parity assertions. Visual lines
     /// include soft wraps from `wrap_boundaries`.
     pub text_metrics: RefCell<Vec<(String, f32, f32, usize)>>,
+    /// `(path, cull extent)` recorded during prepaint for every text
+    /// leaf (issue #59): the screen rect ∪ shaped glyph band dilated by
+    /// the overhang allowance and safety margin. Window tests pin the
+    /// core safety property directly: every painted glyph origin must
+    /// lie inside its node's recorded extent (the extent OVER-estimates
+    /// the painted area, so culling never pops visible glyphs).
+    pub text_cull_extents: RefCell<Vec<(String, Bounds<Pixels>)>>,
     /// Every image emitted through `Window::paint_image` during the last
     /// paint, in paint order (cleared at the start of every paint;
     /// issue #36).
@@ -2607,6 +2912,11 @@ pub struct CustomCanvas {
     /// frames — the element itself is rebuilt every render;
     /// [`CustomCanvas::new`] creates a standalone cache for tests.
     shaping_cache: Rc<RefCell<ShapingCache>>,
+    /// Issue #59 node-level viewport culling switch. `true` everywhere in
+    /// production; window tests toggle it off to measure before/after
+    /// (`set_node_culling`). When `false` the cull decision is skipped
+    /// entirely and every node prepaints/paints as before issue #59.
+    node_culling: bool,
 }
 
 impl CustomCanvas {
@@ -2626,6 +2936,7 @@ impl CustomCanvas {
             probe: None,
             owner_counter: Rc::new(Cell::new(0)),
             shaping_cache: Rc::new(RefCell::new(ShapingCache::new())),
+            node_culling: true,
         }
     }
 
@@ -2662,6 +2973,14 @@ impl CustomCanvas {
         self.scale = scale;
     }
 
+    /// Enable/disable issue-#59 node-level viewport culling (window tests
+    /// only): the before/after measurement sweeps toggle it to compare
+    /// per-frame work with and without culling on the same content.
+    #[cfg(all(test, feature = "driver"))]
+    pub fn set_node_culling(&mut self, enabled: bool) {
+        self.node_culling = enabled;
+    }
+
     /// Set the unscaled logical content size (window tests only; used to
     /// simulate a viewport resize so width-derived layout — adaptive grid
     /// auto-fit — re-resolves against the new width).
@@ -2692,6 +3011,13 @@ struct LogicalNode {
     /// [`PaintNode`] at prepaint.
     scrollbar: Option<AnyElement>,
     children: Vec<LogicalNode>,
+    /// Issue #59 node culling: whether this node is a scroller or has a
+    /// scroller descendant. Computed bottom-up in `build_logical_tree`.
+    /// Subtrees with a scroller are EXCLUDED from culling: culling them
+    /// would skip the scrollers' retained-state duties (router hitbox
+    /// registration, metrics publish, handle re-clamp, native scrollbar
+    /// phase symmetry) and leave stale routable hitboxes.
+    subtree_has_scroller: bool,
 }
 
 #[derive(Clone)]
@@ -2772,6 +3098,13 @@ struct PaintNode {
     /// border (item 5).
     scrollbar: Option<AnyElement>,
     children: Vec<PaintNode>,
+    /// Issue #59 node culling: set at prepaint when the node's subtree
+    /// was culled (no hitbox, no probe records, no children walked).
+    /// `paint_tree` early-returns on it — the decision is made ONCE at
+    /// prepaint (where layout bounds exist) and replayed at paint; the
+    /// mask structure is identical across both phases, so recomputing
+    /// at paint could only diverge.
+    culled: bool,
 }
 
 /// One visible text-like node collected for the synthetic a11y subtree.
@@ -3126,6 +3459,7 @@ impl Element for CustomCanvas {
     ) -> Self::PrepaintState {
         if let Some(probe) = &self.probe {
             probe.text_metrics.borrow_mut().clear();
+            probe.text_cull_extents.borrow_mut().clear();
             probe.a11y_labels.borrow_mut().clear();
         }
         // Compute the logical (unscaled) layout tree once per frame and
@@ -3158,7 +3492,17 @@ impl Element for CustomCanvas {
         let owner_counter = self.owner_counter.clone();
         let shaping_cache = self.shaping_cache.clone();
         let probe = self.probe.clone();
+        let node_culling = self.node_culling;
         let tree = window.with_content_mask(Some(mask), |window| {
+            // Issue #59 node culling: the cull window is the content mask
+            // at the canvas ROOT — the element bounds intersected with
+            // the ancestor masks (the board scroll viewport in
+            // production, the window viewport by default). Everything
+            // paints under masks nested inside this window, so a subtree
+            // whose extent misses it is fully clipped today; culling
+            // only removes that invisible work. Inner per-box clips are
+            // deliberately NOT folded in (conservative: culls less).
+            let cull_window = window.content_mask().bounds;
             prepaint_tree(
                 &mut request_layout.tree,
                 window,
@@ -3175,6 +3519,8 @@ impl Element for CustomCanvas {
                 &mut hitboxes,
                 &mut logical_rects,
                 &mut screen_rects,
+                cull_window,
+                node_culling,
             )
         });
 
@@ -3235,6 +3581,20 @@ impl Element for CustomCanvas {
 /// (screen-space) layout node — computed by the standard layout pass.
 /// The scrollbar's own layout bounds are irrelevant to its positioning
 /// (it reads the viewport from the custom handle's published metrics).
+///
+/// Issue #59 (node culling): this walk deliberately stays TOTAL — no
+/// subtree is skipped at build time. Verified against what
+/// `compute_layout` requires before deciding: (a) taffy flow layout
+/// makes in-flow siblings' positions depend on each other, so dropping a
+/// subtree would shift visible siblings; (b) hug sizing propagates child
+/// sizes upward; (c) `prepaint_scroller` reads the DIRECT children's
+/// layout bounds for the content union; (d) the cull decision itself
+/// needs post-layout screen rects, which do not exist before
+/// `compute_layout` runs on the whole tree. Placement-level culling
+/// (phase 1) gets away with build-time skipping only because placement
+/// boxes are absolutely positioned (out of flow). The only build-time
+/// addition here is the bottom-up `subtree_has_scroller` flag the
+/// prepaint cull decision consults.
 fn build_logical_tree(
     node: &ProtoNode,
     window: &mut Window,
@@ -3275,6 +3635,9 @@ fn build_logical_tree(
                 scrollbar_layout_ids.push(bar_layout);
                 scrollbar = Some(any);
             }
+            // Issue #59: scroller-free flag for node culling, bottom-up.
+            let subtree_has_scroller =
+                b.scroll.is_some() || children.iter().any(|c| c.subtree_has_scroller);
             (
                 layout_id,
                 LogicalNode {
@@ -3290,6 +3653,7 @@ fn build_logical_tree(
                     },
                     scrollbar,
                     children,
+                    subtree_has_scroller,
                 },
             )
         }
@@ -3374,6 +3738,7 @@ fn build_logical_tree(
                     }),
                     scrollbar: None,
                     children: Vec::new(),
+                    subtree_has_scroller: false,
                 },
             )
         }
@@ -3399,6 +3764,7 @@ fn build_logical_tree(
                     }),
                     scrollbar: None,
                     children: Vec::new(),
+                    subtree_has_scroller: false,
                 },
             )
         }
@@ -3418,6 +3784,8 @@ fn build_logical_tree(
                 children.push(child_node);
             }
             let layout_id = window.request_layout(g.style.clone(), child_ids, cx);
+            // Issue #59: scroller-free flag for node culling, bottom-up.
+            let subtree_has_scroller = children.iter().any(|c| c.subtree_has_scroller);
             (
                 layout_id,
                 LogicalNode {
@@ -3426,6 +3794,7 @@ fn build_logical_tree(
                     paint: NodePaint::Group,
                     scrollbar: None,
                     children,
+                    subtree_has_scroller,
                 },
             )
         }
@@ -3450,6 +3819,7 @@ fn build_logical_tree(
                     paint: NodePaint::Chrome(c.clone()),
                     scrollbar: None,
                     children: Vec::new(),
+                    subtree_has_scroller: false,
                 },
             )
         }
@@ -3556,7 +3926,9 @@ fn prepaint_scroller(
 
 /// Recurse into a node's children in TREE ORDER with the accumulated
 /// inner scroll offset (item 5) — factored out of [`prepaint_tree`] so
-/// the borrow structure stays simple.
+/// the borrow structure stays simple. `cull_window`/`node_culling` are
+/// the issue-#59 node-culling inputs, threaded unchanged from the canvas
+/// root (see [`prepaint_tree`]).
 #[allow(clippy::too_many_arguments)]
 fn prepaint_children(
     children: &mut [LogicalNode],
@@ -3574,6 +3946,8 @@ fn prepaint_children(
     hitboxes: &mut Vec<Hitbox>,
     logical_rects: &mut Vec<(String, Bounds<Pixels>)>,
     screen_rects: &mut Vec<(String, Bounds<Pixels>)>,
+    cull_window: Bounds<Pixels>,
+    node_culling: bool,
 ) -> Vec<PaintNode> {
     children
         .iter_mut()
@@ -3594,6 +3968,8 @@ fn prepaint_children(
                 hitboxes,
                 logical_rects,
                 screen_rects,
+                cull_window,
+                node_culling,
             )
         })
         .collect()
@@ -3620,6 +3996,22 @@ fn prepaint_children(
 /// native scrollbar prepaints after the content children, inside the
 /// same border-inset mask (production appends the scrollbar as the
 /// scroller div's last child).
+///
+/// Issue #59 (node-level viewport culling): after the node's own
+/// prepaint duties (hitbox, probe records, shaping) and the scroller
+/// duties, the cull decision prunes the SUBTREE recursion — a culled
+/// node returns a PaintNode flagged `culled` with no children, and
+/// `paint_tree` early-returns on the flag, skipping the subtree's paint
+/// commands. The culled node's OWN hitbox and probe records are kept:
+/// they were computed for the decision, they are fully clipped by the
+/// content mask today (hence inert for hit-testing), and keeping them
+/// preserves the probe's observation contract and hitbox/rect index
+/// alignment for every walked node. No stale hitbox can result: GPUI
+/// hitboxes are per-frame, and the retained router hitboxes belong to
+/// scrollers, which are never cull roots. `cull_window` is the
+/// canvas-root content mask (see `CustomCanvas::prepaint`);
+/// `node_culling` `false` disables the decision entirely (measurement
+/// before-runs).
 #[allow(clippy::too_many_arguments)]
 fn prepaint_tree(
     node: &mut LogicalNode,
@@ -3637,6 +4029,8 @@ fn prepaint_tree(
     hitboxes: &mut Vec<Hitbox>,
     logical_rects: &mut Vec<(String, Bounds<Pixels>)>,
     screen_rects: &mut Vec<(String, Bounds<Pixels>)>,
+    cull_window: Bounds<Pixels>,
+    node_culling: bool,
 ) -> PaintNode {
     // Paint-only chrome derives its screen rect from screen-space
     // inputs — never from logical layout bounds (its zero-size absolute
@@ -3786,6 +4180,40 @@ fn prepaint_tree(
             None
         }
     };
+    // Issue #59: record the text cull extent for the probe (when one is
+    // attached), so window tests can pin that every painted glyph origin
+    // lies inside its node's extent — the over-estimate property culling
+    // safety rests on.
+    if let Some(probe) = probe
+        && let NodePaint::Text(spec) = &node.paint
+        && let Some((lines, _)) = &shaped
+    {
+        let (band_w, band_h) = text_glyph_band(lines, spec.line_height, scale);
+        probe.text_cull_extents.borrow_mut().push((
+            node.path.clone(),
+            text_cull_extent(screen, band_w, band_h, spec.font_size, scale),
+        ));
+    }
+    // Issue #59: the node-level cull decision. It is computed AFTER the
+    // node's own prepaint duties (hitbox, probe records, shaping) so
+    // those observations stay exactly as before culling existed, and
+    // acted on at the recursion point below: a culled node keeps its own
+    // hitbox and records (both fully clipped by the mask today, hence
+    // inert) but its SUBTREE recursion is pruned and `paint_tree` skips
+    // the subtree via the `culled` flag. A text leaf's extent includes
+    // the shaped glyph band (`nowrap` content and over-long words paint
+    // past a narrower laid-out box), which is why the decision needs the
+    // shaped lines computed above.
+    let culled = node_culling
+        && node_culls(
+            &node.paint,
+            node.subtree_has_scroller,
+            screen,
+            shaped.as_ref(),
+            scale,
+            window.scale_factor(),
+            cull_window,
+        );
     // Item 5: publish the scroller's metrics and re-clamp its handle
     // BEFORE mapping the children; descendants receive the accumulated
     // SCREEN offset (this scroller's clamped handle offset added to the
@@ -3817,6 +4245,38 @@ fn prepaint_tree(
         NodePaint::Group => ChildKind::Group,
         NodePaint::Text(_) | NodePaint::Chrome(_) | NodePaint::Image(_) => ChildKind::Leaf,
     };
+    // Issue #59: the cull early-out, BEFORE recursing. The node's own
+    // duties above (router registration for scrollers — never culled —,
+    // hitbox, probe records, shaping, metrics publish) all ran; only the
+    // SUBTREE walk is pruned. The node's own hitbox and records stay:
+    // they are fully clipped by the content mask today (the extent missed
+    // the cull window), so hit-testing never reaches them and keeping
+    // them preserves the probe's observation contract and its
+    // hitbox/rect index alignment. No STALE hitbox can result: GPUI
+    // hitboxes are per-frame, and the retained router hitboxes belong to
+    // scrollers, which are never cull roots (subtree_has_scroller).
+    // `paint_tree` replays the decision via the `culled` flag and skips
+    // the subtree's paint commands (all fully clipped today).
+    if culled {
+        if let Some(probe) = probe {
+            probe.culled_nodes.set(probe.culled_nodes.get() + 1);
+        }
+        return PaintNode {
+            path: node.path.clone(),
+            screen,
+            paint: node.paint.clone(),
+            shaped,
+            // Culled nodes are scroller-free (subtree_has_scroller
+            // excludes them), so no native scrollbar exists here and no
+            // scrollbar phase is skipped.
+            scrollbar: None,
+            children: Vec::new(),
+            culled: true,
+        };
+    }
+    if let Some(probe) = probe {
+        probe.prepainted_nodes.set(probe.prepainted_nodes.get() + 1);
+    }
     let mut scrollbar = node.scrollbar.take();
     let children = match kind {
         ChildKind::Box { border, clip } => {
@@ -3850,6 +4310,8 @@ fn prepaint_tree(
                         hitboxes,
                         logical_rects,
                         screen_rects,
+                        cull_window,
+                        node_culling,
                     );
                     // Item 5: the native scrollbar is the scroller's LAST
                     // child in production, so it prepaints after the
@@ -3876,6 +4338,8 @@ fn prepaint_tree(
                     hitboxes,
                     logical_rects,
                     screen_rects,
+                    cull_window,
+                    node_culling,
                 );
                 if let Some(bar) = scrollbar.as_mut() {
                     let _ = bar.prepaint(window, cx);
@@ -3902,6 +4366,8 @@ fn prepaint_tree(
             hitboxes,
             logical_rects,
             screen_rects,
+            cull_window,
+            node_culling,
         ),
         ChildKind::Leaf => Vec::new(),
     };
@@ -3912,6 +4378,7 @@ fn prepaint_tree(
         shaped,
         scrollbar,
         children,
+        culled: false,
     }
 }
 
@@ -4075,6 +4542,7 @@ fn prepaint_label_chip(
         shaped: Some((lines, text_origin)),
         scrollbar: None,
         children: Vec::new(),
+        culled: false,
     }
 }
 
@@ -4184,6 +4652,7 @@ fn prepaint_frame_title(
         shaped: Some((lines, origin)),
         scrollbar: None,
         children: Vec::new(),
+        culled: false,
     }
 }
 
@@ -4301,6 +4770,7 @@ fn prepaint_player_button(
         shaped: Some((lines, text_origin)),
         scrollbar: None,
         children: Vec::new(),
+        culled: false,
     }
 }
 
@@ -4422,6 +4892,13 @@ fn paint_tree(
     scale: f32,
     probe: &Option<Rc<Probe>>,
 ) {
+    // Issue #59: a node culled at prepaint paints nothing — its extent
+    // missed the cull window, so every primitive it would emit is fully
+    // clipped today. The decision is replayed, not recomputed (the mask
+    // structure is identical across prepaint and paint).
+    if node.culled {
+        return;
+    }
     match &node.paint {
         NodePaint::Box {
             background,
@@ -5957,6 +6434,348 @@ mod tests {
         // The midpoint of the content stays fixed relative to the element.
         let half = map_point(point(px(100.0), px(50.0)), root, element, 2.0);
         assert_eq!((half.x.as_f32(), half.y.as_f32()), (700.0, 600.0));
+    }
+
+    // -- issue #59 node-level cull math --------------------------------
+
+    /// A box paint with no background/border, for cull tests.
+    fn cull_box_paint(clip: bool, shadows: Vec<BoxShadow>) -> NodePaint {
+        NodePaint::Box {
+            background: None,
+            border: None,
+            radius: 0.0,
+            shadows,
+            clip_children: clip,
+            scroll: None,
+        }
+    }
+
+    fn cull_text_paint() -> NodePaint {
+        NodePaint::Text(TextSpec {
+            content: SharedString::from("x"),
+            a11y_key: "x".into(),
+            font_size: px(16.0),
+            line_height: px(24.0),
+            color: Hsla::from(gpui_kit::rgb(0x000000)),
+            font: Font::default(),
+            wrap: TextWrap::Wrap,
+        })
+    }
+
+    fn cull_shadow(ox: f32, oy: f32, blur: f32, spread: f32, inset: bool) -> BoxShadow {
+        BoxShadow {
+            color: Hsla::from(gpui_kit::rgb(0x000000)),
+            offset: point(px(ox), px(oy)),
+            blur_radius: px(blur),
+            spread_radius: px(spread),
+            inset,
+        }
+    }
+
+    #[test]
+    fn shadow_bleed_none_or_inset_only_bleeds_nothing() {
+        assert_eq!(shadow_bleed_screen(&[], 1.0, 2.0), [0.0; 4]);
+        assert_eq!(
+            shadow_bleed_screen(&[cull_shadow(4.0, 4.0, 8.0, 2.0, true)], 1.0, 2.0),
+            [0.0; 4],
+            "inset shadows never paint through paint_drop_shadows"
+        );
+    }
+
+    #[test]
+    fn shadow_bleed_replicates_gpui_primitive_bounds() {
+        // GPUI paint_drop_shadows (window.rs:5360-5391): shape =
+        // (bounds + offset).dilate(spread) cover-rounded outward (≤ 1
+        // device px per side), primitive = shape.dilate(3 * blur *
+        // display_scale). At zoom 1.0, dsf 2.0, offset (4, 4), blur 8,
+        // spread 2: tail = 2 + 24 + 0.5 = 26.5; the sides the offset
+        // points at gain the offset magnitude.
+        let bleed = shadow_bleed_screen(&[cull_shadow(4.0, 4.0, 8.0, 2.0, false)], 1.0, 2.0);
+        assert_eq!(bleed, [26.5, 30.5, 30.5, 26.5]);
+        // A negative offset bleeds the opposite sides.
+        let bleed = shadow_bleed_screen(&[cull_shadow(-4.0, -4.0, 8.0, 2.0, false)], 1.0, 2.0);
+        assert_eq!(bleed, [30.5, 26.5, 26.5, 30.5]);
+    }
+
+    #[test]
+    fn shadow_bleed_scales_metrics_with_zoom_not_cover_rounding() {
+        // At zoom 2.0 the offset/blur/spread double; the cover term
+        // stays one DEVICE px (0.5 screen px at dsf 2.0):
+        // tail = 4 + 48 + 0.5 = 52.5.
+        let bleed = shadow_bleed_screen(&[cull_shadow(4.0, 4.0, 8.0, 2.0, false)], 2.0, 2.0);
+        assert_eq!(bleed, [52.5, 60.5, 60.5, 52.5]);
+        // A larger display scale shrinks the cover term in screen px.
+        let bleed = shadow_bleed_screen(&[cull_shadow(0.0, 0.0, 0.0, 0.0, false)], 1.0, 4.0);
+        assert_eq!(bleed, [0.25; 4]);
+    }
+
+    #[test]
+    fn shadow_bleed_takes_the_per_side_max_over_shadows() {
+        let bleed = shadow_bleed_screen(
+            &[
+                cull_shadow(0.0, 10.0, 0.0, 0.0, false),
+                cull_shadow(0.0, -3.0, 5.0, 0.0, false),
+            ],
+            1.0,
+            1.0,
+        );
+        // dsf 1.0 → cover 1.0. First shadow: bottom 10+1 = 11, others 1.
+        // Second: tail 15+1 = 16, top 3+16 = 19. Per-side max wins.
+        assert_eq!(bleed, [19.0, 16.0, 16.0, 16.0]);
+    }
+
+    #[test]
+    fn box_cull_extent_adds_bleed_then_safety_margin() {
+        // The layout_gallery `$shadow.menu` metrics (offset 0/8, blur 24,
+        // spread 0) — the maximal shadow in the example fixtures.
+        let screen = logical_rect(100.0, 100.0, 50.0, 50.0);
+        let extent = box_cull_extent(screen, &[cull_shadow(0.0, 8.0, 24.0, 0.0, false)], 1.0, 2.0);
+        // bleed: tail = 72 + 0.5 = 72.5; bottom = 8 + 72.5 = 80.5;
+        // top/right/left = 72.5. Then the 2.0 safety margin per side.
+        assert_eq!(extent.origin.x.as_f32(), 100.0 - 72.5 - 2.0);
+        assert_eq!(extent.origin.y.as_f32(), 100.0 - 72.5 - 2.0);
+        assert_eq!(extent.size.width.as_f32(), 50.0 + 2.0 * (72.5 + 2.0));
+        assert_eq!(
+            extent.size.height.as_f32(),
+            50.0 + (72.5 + 2.0) + (80.5 + 2.0)
+        );
+        // No shadows: just the safety margin.
+        let extent = box_cull_extent(screen, &[], 1.0, 2.0);
+        assert_eq!(extent.origin.x.as_f32(), 100.0 - CULL_SAFETY_MARGIN_SCREEN);
+        assert_eq!(
+            extent.size.width.as_f32(),
+            50.0 + 2.0 * CULL_SAFETY_MARGIN_SCREEN
+        );
+    }
+
+    #[test]
+    fn text_cull_extent_covers_glyph_band_and_hitbox_rect() {
+        let screen = logical_rect(100.0, 100.0, 50.0, 20.0);
+        let margin = 16.0 * TEXT_OVERHANG_EM + CULL_SAFETY_MARGIN_SCREEN;
+        // Empty glyph band: just the screen rect plus the allowance.
+        let extent = text_cull_extent(screen, 0.0, 0.0, px(16.0), 1.0);
+        assert_eq!(extent.origin.x.as_f32(), 100.0 - margin);
+        assert_eq!(extent.size.width.as_f32(), 50.0 + 2.0 * margin);
+        // nowrap overflow: the glyph band extends past the narrow box and
+        // bounds the right edge.
+        let extent = text_cull_extent(screen, 500.0, 20.0, px(16.0), 1.0);
+        assert_eq!(extent.size.width.as_f32(), 500.0 + 2.0 * margin);
+        // A wider hitbox rect than the band keeps its own right edge.
+        let wide = logical_rect(100.0, 100.0, 800.0, 20.0);
+        let extent = text_cull_extent(wide, 500.0, 20.0, px(16.0), 1.0);
+        assert_eq!(extent.size.width.as_f32(), 800.0 + 2.0 * margin);
+        // Zoom scales the overhang allowance; the band arrives
+        // pre-scaled from the caller.
+        let extent = text_cull_extent(screen, 500.0, 40.0, px(16.0), 2.0);
+        let margin2 = 16.0 * 2.0 * TEXT_OVERHANG_EM + CULL_SAFETY_MARGIN_SCREEN;
+        assert_eq!(extent.size.height.as_f32(), 40.0 + 2.0 * margin2);
+    }
+
+    #[test]
+    fn image_cull_extent_is_screen_plus_safety_margin() {
+        let screen = logical_rect(10.0, 20.0, 30.0, 40.0);
+        let extent = image_cull_extent(screen);
+        assert_eq!(extent.origin.x.as_f32(), 10.0 - CULL_SAFETY_MARGIN_SCREEN);
+        assert_eq!(extent.origin.y.as_f32(), 20.0 - CULL_SAFETY_MARGIN_SCREEN);
+        assert_eq!(
+            extent.size.width.as_f32(),
+            30.0 + 2.0 * CULL_SAFETY_MARGIN_SCREEN
+        );
+        assert_eq!(
+            extent.size.height.as_f32(),
+            40.0 + 2.0 * CULL_SAFETY_MARGIN_SCREEN
+        );
+    }
+
+    #[test]
+    fn node_culls_excludes_non_cullable_categories() {
+        let window = logical_rect(0.0, 0.0, 800.0, 600.0);
+        let far_outside = logical_rect(5000.0, 5000.0, 100.0, 100.0);
+        // Groups never cull: overflow-visible children may paint outside.
+        assert!(!node_culls(
+            &NodePaint::Group,
+            false,
+            far_outside,
+            None,
+            1.0,
+            2.0,
+            window
+        ));
+        // Non-clipping boxes never cull (same reason).
+        assert!(!node_culls(
+            &cull_box_paint(false, vec![]),
+            false,
+            far_outside,
+            None,
+            1.0,
+            2.0,
+            window
+        ));
+        // Scroller-containing subtrees never cull: retained router
+        // hitboxes/metrics/scrollbar phases must keep running.
+        assert!(!node_culls(
+            &cull_box_paint(true, vec![]),
+            true,
+            far_outside,
+            None,
+            1.0,
+            2.0,
+            window
+        ));
+        // Chrome never culls (defensive arm; chrome early-returns in
+        // prepaint_tree before the decision is ever reached).
+        let chrome = NodePaint::Chrome(ProtoChrome {
+            path: "c".into(),
+            offset_screen: (0.0, 0.0),
+            kind: ChromeKind::LabelChip(LabelChipPlan {
+                text: SharedString::from("x"),
+                chip_bg: Hsla::from(gpui_kit::rgb(0xffffff)),
+                text_color: Hsla::from(gpui_kit::rgb(0x000000)),
+                padding_rem: 0.25,
+                font_size_rem: 1.0,
+                line_height_rem: 1.25,
+                font: Font::default(),
+            }),
+        });
+        assert!(!node_culls(
+            &chrome,
+            false,
+            far_outside,
+            None,
+            1.0,
+            2.0,
+            window
+        ));
+        // Text without shaped lines stays unculled (defensive arm: text
+        // is always shaped before the decision in the real flow).
+        assert!(!node_culls(
+            &cull_text_paint(),
+            false,
+            far_outside,
+            None,
+            1.0,
+            2.0,
+            window
+        ));
+    }
+
+    #[test]
+    fn node_culls_culls_clipping_boxes_only_when_fully_outside() {
+        let window = logical_rect(0.0, 0.0, 800.0, 600.0);
+        let inside = logical_rect(100.0, 100.0, 50.0, 50.0);
+        let outside = logical_rect(5000.0, 5000.0, 100.0, 100.0);
+        assert!(!node_culls(
+            &cull_box_paint(true, vec![]),
+            false,
+            inside,
+            None,
+            1.0,
+            2.0,
+            window
+        ));
+        assert!(node_culls(
+            &cull_box_paint(true, vec![]),
+            false,
+            outside,
+            None,
+            1.0,
+            2.0,
+            window
+        ));
+        // Partial overlap keeps the node alive.
+        let partial = logical_rect(780.0, 100.0, 50.0, 50.0);
+        assert!(!node_culls(
+            &cull_box_paint(true, vec![]),
+            false,
+            partial,
+            None,
+            1.0,
+            2.0,
+            window
+        ));
+        // An empty cull window culls everything cullable (nothing is
+        // visible; today everything would be fully clipped anyway).
+        let empty = logical_rect(0.0, 0.0, 0.0, 0.0);
+        assert!(node_culls(
+            &cull_box_paint(true, vec![]),
+            false,
+            inside,
+            None,
+            1.0,
+            2.0,
+            empty
+        ));
+    }
+
+    #[test]
+    fn node_culls_keeps_edge_touching_nodes_alive() {
+        let window = logical_rect(0.0, 0.0, 800.0, 600.0);
+        // Right edge exactly at the window's left edge (x = 0): bare
+        // rects do not intersect (strict inequality), but the safety
+        // margin dilation keeps the node alive.
+        let touching = logical_rect(-50.0, 100.0, 50.0, 50.0);
+        assert!(!node_culls(
+            &cull_box_paint(true, vec![]),
+            false,
+            touching,
+            None,
+            1.0,
+            2.0,
+            window
+        ));
+        // Half a px past the margin: truly invisible, culled.
+        let beyond = logical_rect(-50.0 - CULL_SAFETY_MARGIN_SCREEN - 0.5, 100.0, 50.0, 50.0);
+        assert!(node_culls(
+            &cull_box_paint(true, vec![]),
+            false,
+            beyond,
+            None,
+            1.0,
+            2.0,
+            window
+        ));
+    }
+
+    #[test]
+    fn node_culls_keeps_boxes_whose_shadow_bleeds_into_the_window() {
+        let window = logical_rect(0.0, 0.0, 800.0, 600.0);
+        let bleed = shadow_bleed_screen(&[cull_shadow(0.0, 8.0, 24.0, 0.0, false)], 1.0, 2.0);
+        let bottom_bleed = bleed[2] + CULL_SAFETY_MARGIN_SCREEN;
+        // Box fully above the window; the shadow reaches 5px past the
+        // window's top edge, so the box must NOT be culled.
+        let box_y = -20.0 - bottom_bleed + 5.0;
+        let screen = logical_rect(100.0, box_y, 50.0, 20.0);
+        assert!(!node_culls(
+            &cull_box_paint(true, vec![cull_shadow(0.0, 8.0, 24.0, 0.0, false)]),
+            false,
+            screen,
+            None,
+            1.0,
+            2.0,
+            window
+        ));
+        // The same box without the shadow is fully outside: culled.
+        assert!(node_culls(
+            &cull_box_paint(true, vec![]),
+            false,
+            screen,
+            None,
+            1.0,
+            2.0,
+            window
+        ));
+        // Pushed further up than the bleed reaches: culled even with the
+        // shadow.
+        let far = logical_rect(100.0, box_y - bottom_bleed - 10.0, 50.0, 20.0);
+        assert!(node_culls(
+            &cull_box_paint(true, vec![cull_shadow(0.0, 8.0, 24.0, 0.0, false)]),
+            false,
+            far,
+            None,
+            1.0,
+            2.0,
+            window
+        ));
     }
 
     #[test]
@@ -16823,8 +17642,776 @@ mod tests {
             .unwrap();
         }
 
+        /// Issue #59 node-level culling behavior pin. A canvas larger
+        /// than the window (2000x2000 logical in an 800x600 window, so
+        /// the cull window is the window viewport) hosts visible and
+        /// fully-offscreen subtrees of every node category. With culling
+        /// ON: offscreen cullable subtrees are pruned at prepaint (their
+        /// children are not walked) and skipped at paint; the culled
+        /// root's OWN hitbox and geometry records stay (fully clipped by
+        /// the mask, hence inert); groups, non-clipping boxes, scrollers
+        /// and chrome are never cull roots. Toggling culling OFF
+        /// restores the exact pre-culling behavior.
+        #[gpui_kit::test]
+        async fn node_culling_prunes_offscreen_subtrees_at_prepaint_and_paint(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            use gpui_kit::test::TestWindowExt as _;
+            fn abs_box(
+                path: &str,
+                x: f32,
+                y: f32,
+                w: f32,
+                h: f32,
+                clip: bool,
+                children: Vec<ProtoNode>,
+            ) -> ProtoNode {
+                let mut style = base_style();
+                style.position = Position::Absolute;
+                style.inset = Edges {
+                    top: Length::from(px(y)),
+                    left: Length::from(px(x)),
+                    ..Edges::auto()
+                };
+                style.size = size(Length::from(px(w)), Length::from(px(h)));
+                ProtoNode::Box(ProtoBox {
+                    path: path.into(),
+                    style,
+                    background: Some(Background::from(Hsla::from(gpui_kit::rgb(0xcccccc)))),
+                    border: None,
+                    radius: 0.0,
+                    shadows: Vec::new(),
+                    clip_children: clip,
+                    scroll: None,
+                    children,
+                })
+            }
+            fn abs_text(path: &str, x: f32, y: f32, content: &str) -> ProtoNode {
+                let mut style = base_style();
+                style.position = Position::Absolute;
+                style.inset = Edges {
+                    top: Length::from(px(y)),
+                    left: Length::from(px(x)),
+                    ..Edges::auto()
+                };
+                ProtoNode::Text(ProtoText {
+                    path: path.into(),
+                    a11y_key: path.into(),
+                    style,
+                    content: SharedString::from(content),
+                    font_size: px(16.0),
+                    font_size_rem: None,
+                    line_height: px(24.0),
+                    line_height_rem: None,
+                    color: Hsla::from(gpui_kit::rgb(0x000000)),
+                    font: Font::default(),
+                    wrap: TextWrap::Wrap,
+                })
+            }
+            // An offscreen scroller (excluded from culling) with three
+            // offscreen children (individually cullable).
+            let (scroller_node, scroll_plan) = scroller_tree(
+                "root/scroller",
+                100.0,
+                100.0,
+                &[100.0, 100.0, 100.0],
+                Scroll::Vertical,
+                None,
+            );
+            let ProtoNode::Box(mut scroller_box) = scroller_node else {
+                panic!("scroller must convert to a box")
+            };
+            scroller_box.style.position = Position::Absolute;
+            scroller_box.style.inset = Edges {
+                top: Length::from(px(1200.0)),
+                left: Length::from(px(1000.0)),
+                ..Edges::auto()
+            };
+            // An offscreen overflow-visible Group (never a cull root)
+            // with one offscreen clipping child (cullable itself).
+            let mut group_style = base_style();
+            group_style.position = Position::Absolute;
+            group_style.inset = Edges {
+                top: Length::from(px(1000.0)),
+                left: Length::from(px(1000.0)),
+                ..Edges::auto()
+            };
+            group_style.size = size(Length::from(px(100.0)), Length::from(px(100.0)));
+            let group = ProtoNode::Group(ProtoGroup {
+                path: "root/group".into(),
+                style: group_style,
+                children: vec![abs_box(
+                    "root/group/child",
+                    0.0,
+                    0.0,
+                    50.0,
+                    50.0,
+                    true,
+                    vec![],
+                )],
+            });
+            let root = abs_box(
+                "root",
+                0.0,
+                0.0,
+                2000.0,
+                2000.0,
+                true,
+                vec![
+                    abs_box(
+                        "root/visible",
+                        10.0,
+                        10.0,
+                        100.0,
+                        100.0,
+                        true,
+                        vec![abs_text("root/visible/text", 0.0, 0.0, "Hello")],
+                    ),
+                    abs_box(
+                        "root/offscreen",
+                        1000.0,
+                        1000.0,
+                        100.0,
+                        100.0,
+                        true,
+                        vec![
+                            abs_box("root/offscreen/inner", 10.0, 10.0, 50.0, 50.0, true, vec![]),
+                            abs_text("root/offscreen/text", 0.0, 60.0, "X"),
+                        ],
+                    ),
+                    abs_text("root/offscreen_text", 1000.0, 500.0, "Offscreen"),
+                    group,
+                    ProtoNode::Box(scroller_box),
+                ],
+            );
+            let probe = Rc::new(Probe::default());
+            let canvas = CustomCanvas::new(
+                ElementId::Name(SharedString::from("cull-fixture")),
+                1.0,
+                size(px(2000.0), px(2000.0)),
+                root,
+            )
+            .with_probe(probe.clone());
+            let (handle, view) = open_host_canvas(cx, canvas).await;
+            cx.update_window(handle, |_view, window, cx| {
+                // The counters are cumulative across frames (the host
+                // rendered an initial frame on open): read deltas.
+                let culled0 = probe.culled_nodes.get();
+                let pre0 = probe.prepainted_nodes.get();
+                window.render_frame(cx);
+                // 13 nodes total; the culled root/offscreen subtree
+                // prunes 2 children from the walk. Culled: offscreen,
+                // offscreen_text, group/child, scroller/c0..c2 = 6.
+                // Walked but not culled: root, visible, visible/text,
+                // group, scroller = 5.
+                assert_eq!(probe.culled_nodes.get() - culled0, 6, "culled set");
+                assert_eq!(probe.prepainted_nodes.get() - pre0, 5, "prepainted set");
+                let screen_paths: Vec<String> = probe
+                    .screen_rects
+                    .borrow()
+                    .iter()
+                    .map(|(p, _)| p.clone())
+                    .collect();
+                // Culled roots keep their own records...
+                for p in [
+                    "root",
+                    "root/visible",
+                    "root/visible/text",
+                    "root/offscreen",
+                    "root/offscreen_text",
+                    "root/group",
+                    "root/group/child",
+                    "root/scroller",
+                    "root/scroller/c0",
+                    "root/scroller/c1",
+                    "root/scroller/c2",
+                ] {
+                    assert!(
+                        screen_paths.iter().any(|s| s == p),
+                        "walked node {p} must keep its screen record: {screen_paths:?}"
+                    );
+                }
+                // ...but pruned children leave none.
+                for p in ["root/offscreen/inner", "root/offscreen/text"] {
+                    assert!(
+                        !screen_paths.iter().any(|s| s == p),
+                        "pruned node {p} must leave no screen record"
+                    );
+                }
+                // Paint: only the visible subtree and the (excluded)
+                // scroller paint; culled subtrees emit nothing.
+                let painted: Vec<String> = probe
+                    .paint_order
+                    .borrow()
+                    .iter()
+                    .map(|(p, _)| p.clone())
+                    .collect();
+                for p in ["root", "root/visible", "root/visible/text", "root/scroller"] {
+                    assert!(
+                        painted.iter().any(|s| s == p),
+                        "visible node {p} must paint: {painted:?}"
+                    );
+                }
+                for p in [
+                    "root/offscreen",
+                    "root/offscreen_text",
+                    "root/group/child",
+                    "root/scroller/c0",
+                    "root/scroller/c1",
+                    "root/scroller/c2",
+                ] {
+                    assert!(
+                        !painted.iter().any(|s| s == p),
+                        "culled node {p} must not paint: {painted:?}"
+                    );
+                }
+                // Glyphs: only the visible text paints glyphs.
+                let glyph_paths: Vec<String> = probe
+                    .painted_glyphs
+                    .borrow()
+                    .iter()
+                    .map(|g| g.path.clone())
+                    .collect();
+                assert!(
+                    glyph_paths.iter().any(|p| p == "root/visible/text"),
+                    "visible text glyphs paint"
+                );
+                assert!(
+                    !glyph_paths.iter().any(|p| p == "root/offscreen_text"),
+                    "culled text paints no glyphs"
+                );
+                // The culled root's own hitbox is KEPT (fully clipped by
+                // the mask, hence inert) — 10 walked non-Group nodes
+                // insert hitboxes (the Group inserts none). (Short-lived
+                // borrows: a held Ref guard would panic the next frame's
+                // prepaint borrow_mut.)
+                assert_eq!(
+                    probe.hitboxes.borrow().len(),
+                    10,
+                    "one hitbox per walked non-Group node"
+                );
+                assert!(
+                    probe.hitboxes.borrow().iter().any(|h| h.bounds
+                        == Bounds {
+                            origin: point(px(1000.0), px(1000.0)),
+                            size: size(px(100.0), px(100.0)),
+                        }),
+                    "the culled root/offscreen hitbox is kept but mask-clipped"
+                );
+                // The offscreen scroller keeps its retained-state
+                // duties: router hitbox registered, metrics published.
+                assert!(
+                    scroll_plan.owner.borrow().is_live(),
+                    "offscreen scroller still registers its router hitbox"
+                );
+                assert_eq!(
+                    scroll_plan.metrics.max_offset.borrow().y,
+                    px(200.0),
+                    "offscreen scroller still publishes metrics"
+                );
+
+                // Toggle culling OFF: the exact pre-culling behavior
+                // returns (nothing pruned, everything paints).
+                view.update(cx, |v, cx| {
+                    v.canvas.set_node_culling(false);
+                    cx.notify();
+                });
+                let culled_before = probe.culled_nodes.get();
+                window.render_frame(cx);
+                assert_eq!(
+                    probe.culled_nodes.get() - culled_before,
+                    0,
+                    "culling disabled culls nothing"
+                );
+                let painted_off: Vec<String> = probe
+                    .paint_order
+                    .borrow()
+                    .iter()
+                    .map(|(p, _)| p.clone())
+                    .collect();
+                assert!(
+                    painted_off.iter().any(|s| s == "root/offscreen"),
+                    "with culling off the offscreen subtree paints again"
+                );
+                let screen_off: Vec<String> = probe
+                    .screen_rects
+                    .borrow()
+                    .iter()
+                    .map(|(p, _)| p.clone())
+                    .collect();
+                assert!(
+                    screen_off.iter().any(|s| s == "root/offscreen/inner"),
+                    "with culling off the pruned children are walked again"
+                );
+            })
+            .unwrap();
+        }
+
+        /// Issue #59 node-culling MEASUREMENT (the driver-window proxy
+        /// for frame time — this repo has no frame-time harness):
+        /// scripted zoom and pan sweeps over
+        /// `examples/component_catalog_proto` (490 declared nodes,
+        /// >1000 expanded per placement, two placements) with culling ON
+        /// vs OFF, reporting per-frame counts of prepainted nodes,
+        /// culled nodes, paint emissions, painted glyphs, hitboxes and
+        /// screen records. Pins: culling engages; ON work <= OFF work at
+        /// every camera state; every glyph painted ON is also painted OFF
+        /// at the same origin (culling only removes fully-clipped work);
+        /// every node painted OFF but not ON has its screen rect fully
+        /// outside the scroll viewport.
+        #[gpui_kit::test]
+        async fn node_culling_zoom_and_pan_sweeps_measurement(cx: &mut gpui_kit::TestAppContext) {
+            use gpui_kit::test::TestWindowExt as _;
+            let project = example_project("component_catalog_proto");
+            let board = board_of(&project, "catalog.board.json");
+            let rects =
+                super::super::super::board_canvas::placement_rects(&project.workspace, board);
+            let colors = gpui_kit::component::ColorTokens::light();
+            let probe = Rc::new(Probe::default());
+            let canvas = with_test_registry("catalog.board.json", |scrolls| {
+                prototype_content(
+                    &project,
+                    board,
+                    "catalog.board.json",
+                    &rects,
+                    1.0,
+                    4000.0,
+                    4000.0,
+                    1,
+                    &colors,
+                    scrolls,
+                    None,
+                )
+            })
+            .with_probe(probe.clone());
+            let (handle, view, scroll_handle) = open_offset_scroll_host(cx, canvas).await;
+            cx.update_window(handle, |_view, window, cx| {
+                // Per-frame work counts: (prepainted, culled,
+                // paint_order emissions, painted glyphs, hitboxes,
+                // screen records). The first two are cumulative-counter
+                // deltas; the rest are per-frame vec lengths.
+                let measure_frame = |window: &mut Window, cx: &mut gpui_kit::App| {
+                    let pre0 = probe.prepainted_nodes.get();
+                    let cull0 = probe.culled_nodes.get();
+                    window.render_frame(cx);
+                    (
+                        probe.prepainted_nodes.get() - pre0,
+                        probe.culled_nodes.get() - cull0,
+                        probe.paint_order.borrow().len(),
+                        probe.painted_glyphs.borrow().len(),
+                        probe.hitboxes.borrow().len(),
+                        probe.screen_rects.borrow().len(),
+                    )
+                };
+                let glyph_keys = |probe: &Rc<Probe>| {
+                    probe
+                        .painted_glyphs
+                        .borrow()
+                        .iter()
+                        .map(|g| {
+                            (
+                                g.path.clone(),
+                                g.origin.x.as_f32().to_bits(),
+                                g.origin.y.as_f32().to_bits(),
+                                g.font_size.as_f32().to_bits(),
+                            )
+                        })
+                        .collect::<std::collections::BTreeSet<_>>()
+                };
+                let paint_paths = |probe: &Rc<Probe>| {
+                    probe
+                        .paint_order
+                        .borrow()
+                        .iter()
+                        .map(|(p, _)| p.clone())
+                        .collect::<std::collections::BTreeSet<_>>()
+                };
+
+                // Phase ON (culling is the default): warmup, steady
+                // frame at scale 1.0 / offset (0,0), then the sweeps.
+                window.render_frame(cx);
+                window.render_frame(cx);
+                let steady_on = measure_frame(window, cx);
+                let glyphs_on = glyph_keys(&probe);
+                let paths_on = paint_paths(&probe);
+                let mut zoom_on = Vec::new();
+                for step in 1..=10u32 {
+                    let zoom = 1.0 + step as f32 * 0.05;
+                    view.update(cx, |v, cx| {
+                        v.canvas.set_scale(zoom);
+                        cx.notify();
+                    });
+                    zoom_on.push(measure_frame(window, cx));
+                }
+                view.update(cx, |v, cx| {
+                    v.canvas.set_scale(1.0);
+                    cx.notify();
+                });
+                window.render_frame(cx);
+                let mut pan_on = Vec::new();
+                for step in 1..=10u32 {
+                    scroll_handle
+                        .set_offset(point(px(-40.0 * step as f32), px(-30.0 * step as f32)));
+                    pan_on.push(measure_frame(window, cx));
+                }
+                scroll_handle.set_offset(point(px(0.0), px(0.0)));
+                window.render_frame(cx);
+
+                // Phase OFF: same camera states with culling disabled.
+                view.update(cx, |v, cx| {
+                    v.canvas.set_node_culling(false);
+                    cx.notify();
+                });
+                window.render_frame(cx);
+                let steady_off = measure_frame(window, cx);
+                let glyphs_off = glyph_keys(&probe);
+                let paths_off = paint_paths(&probe);
+                let screen_off = probe.screen_rects.borrow().clone();
+                let mut zoom_off = Vec::new();
+                for step in 1..=10u32 {
+                    let zoom = 1.0 + step as f32 * 0.05;
+                    view.update(cx, |v, cx| {
+                        v.canvas.set_scale(zoom);
+                        cx.notify();
+                    });
+                    zoom_off.push(measure_frame(window, cx));
+                }
+                view.update(cx, |v, cx| {
+                    v.canvas.set_scale(1.0);
+                    cx.notify();
+                });
+                window.render_frame(cx);
+                let mut pan_off = Vec::new();
+                for step in 1..=10u32 {
+                    scroll_handle
+                        .set_offset(point(px(-40.0 * step as f32), px(-30.0 * step as f32)));
+                    pan_off.push(measure_frame(window, cx));
+                }
+
+                eprintln!(
+                    "issue #59 node-culling measurement (component_catalog_proto):\n  \
+                     steady ON  (prepainted, culled, paint, glyphs, hitboxes, records) = {steady_on:?}\n  \
+                     steady OFF (prepainted, culled, paint, glyphs, hitboxes, records) = {steady_off:?}\n  \
+                     zoom ON  per-frame = {zoom_on:?}\n  \
+                     zoom OFF per-frame = {zoom_off:?}\n  \
+                     pan ON  per-frame = {pan_on:?}\n  \
+                     pan OFF per-frame = {pan_off:?}"
+                );
+
+                // Culling engages on the catalog (4000x4000 content in a
+                // 776x460 scroll viewport: most nodes are offscreen).
+                assert!(steady_on.1 > 0, "culling must engage: {steady_on:?}");
+                assert!(
+                    steady_on.0 < steady_off.0,
+                    "fewer nodes fully prepainted with culling: {steady_on:?} vs {steady_off:?}"
+                );
+                assert!(
+                    steady_on.2 < steady_off.2,
+                    "fewer paint emissions with culling: {steady_on:?} vs {steady_off:?}"
+                );
+                assert!(
+                    steady_on.3 <= steady_off.3,
+                    "no more glyphs with culling: {steady_on:?} vs {steady_off:?}"
+                );
+                // Correctness pin 1: culling only REMOVES work — every
+                // glyph and paint path painted ON is painted OFF at the
+                // same camera state.
+                assert!(
+                    glyphs_on.is_subset(&glyphs_off),
+                    "every glyph painted with culling must paint without it"
+                );
+                assert!(
+                    paths_on.is_subset(&paths_off),
+                    "every path painted with culling must paint without it"
+                );
+                // Correctness pin 2: everything painted OFF but culled ON
+                // has its screen rect fully outside the scroll viewport
+                // (24,140,776,460) — nothing visible is ever culled.
+                let viewport = Bounds {
+                    origin: point(px(24.0), px(140.0)),
+                    size: size(px(776.0), px(460.0)),
+                };
+                let mut culled_visible = Vec::new();
+                for path in paths_off.difference(&paths_on) {
+                    if let Some((_, rect)) = screen_off.iter().find(|(p, _)| p == path)
+                        && rect.intersects(&viewport)
+                    {
+                        culled_visible.push((path.clone(), *rect));
+                    }
+                }
+                assert!(
+                    culled_visible.is_empty(),
+                    "nodes culled despite intersecting the viewport: {culled_visible:?}"
+                );
+                // Per-step monotonicity: ON never does more paint work
+                // than OFF at the same camera state.
+                for (on, off) in zoom_on.iter().zip(zoom_off.iter()) {
+                    assert!(on.2 <= off.2 && on.3 <= off.3, "zoom step ON {on:?} vs OFF {off:?}");
+                }
+                for (on, off) in pan_on.iter().zip(pan_off.iter()) {
+                    assert!(on.2 <= off.2 && on.3 <= off.3, "pan step ON {on:?} vs OFF {off:?}");
+                }
+            })
+            .unwrap();
+        }
+
+        /// Issue #59 margin MEASUREMENT on `examples/component_catalog_proto`
+        /// (the approved plan requires measuring shadow/overflow bleed
+        /// before fixing margin values). The canvas holds ONE placement
+        /// (built through `build_placement` directly): the board mounts
+        /// the same frame twice and probe paths are frame-relative, so a
+        /// two-placement canvas would collide paths across placements and
+        /// corrupt every per-path measurement. Three measurements,
+        /// reported via eprintln! as the issue record:
+        ///
+        /// 1. SHADOW bleed: every box's drop shadows evaluated with the
+        ///    exact GPUI primitive-bounds formula ([`shadow_bleed_screen`],
+        ///    zoom 1.0, display scale 2.0). The catalog declares NO
+        ///    shadows, so the measured max is 0 — the per-node formula,
+        ///    not a global margin, is what covers shadow content; the
+        ///    maximal in-repo shadow (layout_gallery `$shadow.menu`:
+        ///    offset 0/8, blur 24, spread 0) is evaluated for scale.
+        /// 2. OVERFLOW bleed: from one culling-OFF frame's logical
+        ///    records, the maximal amount a direct child's bounds extend
+        ///    beyond its overflow-visible parent's bounds (non-clipping
+        ///    boxes and Groups). This justifies the structural exclusion
+        ///    of those categories from cull roots.
+        /// 3. TEXT extent coverage (the core safety property): every
+        ///    painted glyph origin must lie inside its node's recorded
+        ///    cull extent ([`Probe::text_cull_extents`] — screen rect ∪
+        ///    shaped glyph band + overhang allowance + safety margin).
+        ///    Also reported: the maximal glyph-origin distance past the
+        ///    screen rect alone (ink bounds are not exposed by GPUI's
+        ///    shaped lines; origins are a lower bound on ink spread),
+        ///    showing why the glyph band — not the screen rect — is the
+        ///    text extent's load-bearing term.
+        #[gpui_kit::test]
+        async fn node_culling_bleed_measurement_on_catalog(cx: &mut gpui_kit::TestAppContext) {
+            use gpui_kit::test::TestWindowExt as _;
+            let project = example_project("component_catalog_proto");
+            let board = board_of(&project, "catalog.board.json");
+            let rects =
+                super::super::super::board_canvas::placement_rects(&project.workspace, board);
+            let colors = gpui_kit::component::ColorTokens::light();
+            let probe = Rc::new(Probe::default());
+            // ONE placement at its board rect (catalog-desktop at 0,0),
+            // wrapped in a content root like `prototype_content_impl`.
+            let placement = &board.frames[0];
+            let id_prefix = placement_id_prefix(1, "catalog.board.json", &placement.id);
+            let build = build_placement(&project, &id_prefix, placement, &rects[0], &colors);
+            let mut content_style = base_style();
+            content_style.display = Display::Flex;
+            content_style.flex_direction = FlexDirection::Column;
+            content_style.size = size(Length::from(px(4000.0)), Length::from(px(4000.0)));
+            let root = ProtoNode::Box(ProtoBox {
+                path: "root".into(),
+                style: content_style,
+                background: None,
+                border: None,
+                radius: 0.0,
+                shadows: Vec::new(),
+                clip_children: true,
+                scroll: None,
+                children: vec![build.node],
+            });
+            let canvas = CustomCanvas::new(
+                ElementId::Name(SharedString::from("bleed-measurement")),
+                1.0,
+                size(px(4000.0), px(4000.0)),
+                root,
+            )
+            .with_probe(probe.clone());
+
+            // Measurement 1: walk the built tree for category counts and
+            // shadow bleed (computed from style values, zoom 1.0 / dsf 2.0).
+            #[derive(Default)]
+            struct Counts {
+                nodes: usize,
+                boxes: usize,
+                texts: usize,
+                images: usize,
+                groups: usize,
+                chromes: usize,
+                scrollers: usize,
+                non_clipping_boxes: usize,
+                max_shadow_bleed: f32,
+                max_shadow_path: String,
+            }
+            fn walk(node: &ProtoNode, acc: &mut Counts, non_clipping: &mut Vec<String>) {
+                acc.nodes += 1;
+                match node {
+                    ProtoNode::Box(b) => {
+                        acc.boxes += 1;
+                        if b.scroll.is_some() {
+                            acc.scrollers += 1;
+                        }
+                        if !b.clip_children {
+                            acc.non_clipping_boxes += 1;
+                            non_clipping.push(b.path.clone());
+                        }
+                        let bleed = shadow_bleed_screen(&b.shadows, 1.0, 2.0);
+                        let max_side = bleed.into_iter().fold(0.0f32, f32::max);
+                        if max_side > acc.max_shadow_bleed {
+                            acc.max_shadow_bleed = max_side;
+                            acc.max_shadow_path = b.path.clone();
+                        }
+                        for child in &b.children {
+                            walk(child, acc, non_clipping);
+                        }
+                    }
+                    ProtoNode::Text(_) => acc.texts += 1,
+                    ProtoNode::Image(_) => acc.images += 1,
+                    ProtoNode::Group(g) => {
+                        acc.groups += 1;
+                        non_clipping.push(g.path.clone());
+                        for child in &g.children {
+                            walk(child, acc, non_clipping);
+                        }
+                    }
+                    ProtoNode::Chrome(_) => acc.chromes += 1,
+                }
+            }
+            let mut counts = Counts::default();
+            let mut non_clipping = Vec::new();
+            walk(&canvas.root, &mut counts, &mut non_clipping);
+            // The maximal in-repo shadow for scale (layout_gallery
+            // `$shadow.menu`: offset 0/8, blur 24, spread 0).
+            let gallery_bleed = shadow_bleed_screen(
+                &[BoxShadow {
+                    color: Hsla::from(gpui_kit::rgb(0x000000)),
+                    offset: point(px(0.0), px(8.0)),
+                    blur_radius: px(24.0),
+                    spread_radius: px(0.0),
+                    inset: false,
+                }],
+                1.0,
+                2.0,
+            );
+
+            let (handle, view) = open_host_canvas(cx, canvas).await;
+            cx.update_window(handle, |_view, window, cx| {
+                // Measurements 2+3 want FULL records: culling OFF.
+                view.update(cx, |v, cx| {
+                    v.canvas.set_node_culling(false);
+                    cx.notify();
+                });
+                window.render_frame(cx);
+
+                // Measurement 2: maximal direct-child overflow past
+                // overflow-visible parents (non-clipping boxes, Groups),
+                // from the logical records.
+                let logical = probe.logical_rects.borrow().clone();
+                let rect_of = |path: &str| {
+                    logical.iter().find(|(p, _)| p == path).map(|(_, r)| *r)
+                };
+                let mut max_overflow = 0.0f32;
+                let mut max_overflow_path = String::new();
+                for parent in &non_clipping {
+                    let Some(pr) = rect_of(parent) else { continue };
+                    for (path, cr) in &logical {
+                        // Direct child: parent path + exactly one segment.
+                        let Some(rest) = path
+                            .strip_prefix(parent.as_str())
+                            .and_then(|r| r.strip_prefix('/'))
+                        else {
+                            continue;
+                        };
+                        if rest.contains('/') {
+                            continue;
+                        }
+                        let beyond = (pr.origin.x.as_f32() - cr.origin.x.as_f32())
+                            .max(cr.right().as_f32() - pr.right().as_f32())
+                            .max(pr.origin.y.as_f32() - cr.origin.y.as_f32())
+                            .max(cr.bottom().as_f32() - pr.bottom().as_f32())
+                            .max(0.0);
+                        if beyond > max_overflow {
+                            max_overflow = beyond;
+                            max_overflow_path = format!("{parent} <- {path}");
+                        }
+                    }
+                }
+
+                // Measurement 3: glyph-origin coverage. Every painted
+                // glyph origin must lie inside its node's recorded cull
+                // extent (the over-estimate property); also report the
+                // maximal origin distance past the screen rect alone.
+                let screen = probe.screen_rects.borrow().clone();
+                let extents = probe.text_cull_extents.borrow().clone();
+                let glyphs = probe.painted_glyphs.borrow().clone();
+                let mut uncovered = Vec::new();
+                let mut max_past_rect = 0.0f32;
+                let mut max_past_rect_path = String::new();
+                for g in &glyphs {
+                    let Some((_, extent)) = extents.iter().find(|(p, _)| p == &g.path) else {
+                        continue;
+                    };
+                    let inside = g.origin.x.as_f32() >= extent.origin.x.as_f32()
+                        && g.origin.y.as_f32() >= extent.origin.y.as_f32()
+                        && g.origin.x.as_f32() <= extent.right().as_f32()
+                        && g.origin.y.as_f32() <= extent.bottom().as_f32();
+                    if !inside {
+                        uncovered.push((g.path.clone(), g.origin));
+                    }
+                    if let Some((_, tr)) = screen.iter().find(|(p, _)| p == &g.path) {
+                        let past = (tr.origin.x.as_f32() - g.origin.x.as_f32())
+                            .max(g.origin.x.as_f32() - tr.right().as_f32())
+                            .max(tr.origin.y.as_f32() - g.origin.y.as_f32())
+                            .max(g.origin.y.as_f32() - tr.bottom().as_f32())
+                            .max(0.0);
+                        if past > max_past_rect {
+                            max_past_rect = past;
+                            max_past_rect_path = g.path.clone();
+                        }
+                    }
+                }
+
+                eprintln!(
+                    "issue #59 bleed measurement (component_catalog_proto, single placement):\n  \
+                     tree: {0} nodes = {1} boxes + {2} texts + {3} images + {4} groups + {5} chromes; \
+                     scrollers = {6}, non-clipping boxes = {7}\n  \
+                     shadow bleed: catalog max = {8:?} px at '{9}'; \
+                     layout_gallery $shadow.menu (0/8/24/0) bleed [t,r,b,l] = {10:?} px\n  \
+                     overflow past overflow-visible parents: max = {11:?} px at '{12}'\n  \
+                     glyph origins past the screen rect alone: max = {13:?} px at '{14}'; \
+                     glyph origins outside their cull extent = {15}",
+                    counts.nodes,
+                    counts.boxes,
+                    counts.texts,
+                    counts.images,
+                    counts.groups,
+                    counts.chromes,
+                    counts.scrollers,
+                    counts.non_clipping_boxes,
+                    counts.max_shadow_bleed,
+                    counts.max_shadow_path,
+                    gallery_bleed,
+                    max_overflow,
+                    max_overflow_path,
+                    max_past_rect,
+                    max_past_rect_path,
+                    uncovered.len(),
+                );
+                // The catalog declares no shadows: the measured max must
+                // be zero (the per-node formula covers shadow content
+                // generally; no global shadow margin exists to fix).
+                assert_eq!(
+                    counts.max_shadow_bleed, 0.0,
+                    "the catalog fixture declares no shadows"
+                );
+                assert!(counts.nodes > 1000, "expanded catalog tree: {}", counts.nodes);
+                assert!(counts.scrollers > 0, "the catalog has inner scrollers");
+                // The core safety property: no painted glyph origin lies
+                // outside its node's cull extent.
+                assert!(
+                    uncovered.is_empty(),
+                    "painted glyphs outside their cull extent: {uncovered:?}"
+                );
+            })
+            .unwrap();
+        }
+
         /// Fixture C (part 3): scroll/padding snapping residual at
-        /// fractional zoom. The custom path snaps the padding edges in
+        /// fractional zoom." The custom path snaps the padding edges in
         /// LOGICAL space (`prepaint_scroller`) and publishes
         /// round2(max_logical * scale) clamped at 0 (`publish_max_screen`);
         /// production snaps padding in SCREEN space (documented divergence,
