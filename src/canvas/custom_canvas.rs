@@ -25,11 +25,18 @@
 //!   with a key that excludes the zoom scale: between a zoom-only change
 //!   the keyed MEASURE CLOSURE is not re-run and the logical bounds stay
 //!   identical. This does NOT mean zero layout work: `compute_layout`
-//!   and `shape_text` still run every frame/prepaint, and glyphs are
-//!   re-rasterized at the scaled font size at every zoom — with the
-//!   painted size snapped to whole device pixels (issue #62) so zoom
-//!   steps that land on the same device pixel share one glyph-cache
-//!   entry (see the production tests for exactly what is measured). Fill sizing follows
+//!   still runs every frame/prepaint, and glyphs are re-rasterized at
+//!   the scaled font size at every zoom — with the painted size snapped
+//!   to whole device pixels (issue #62) so zoom steps that land on the
+//!   same device pixel share one glyph-cache entry (see the production
+//!   tests for exactly what is measured). `shape_text`, however, no
+//!   longer runs every frame: since issue #61 every prepaint shaping
+//!   site goes through a view-owned, size-bounded LRU cache keyed on the
+//!   shaping inputs themselves (content/font/size/wrap width/display
+//!   scale — see `ShapeKey` for the verified per-call-site shaping-size
+//!   answer), so zoom-only and pan-only frames are all cache hits
+//!   (measured on the component catalog sweeps: 1018 `shape_text` calls
+//!   per frame before, 0 after). Fill sizing follows
 //!   the production parent contexts: a frame root Fill under the
 //!   viewport maps to `w_full`/`h_full` (100% of the parent); main-axis
 //!   Fill in a flex parent maps to production's `flex_1()` semantics
@@ -2512,6 +2519,16 @@ pub struct PaintedImage {
 pub struct Probe {
     /// Number of times a text measure closure ran (layout instrumentation).
     pub measure_count: Cell<usize>,
+    /// Number of `shape_text` invocations in the canvas engine, cumulative
+    /// across frames (issue #61 measurement): every call site increments
+    /// this — the measure closure and, since issue #61, the cached prepaint
+    /// sites on a cache MISS only. Read deltas around `render_frame` to
+    /// obtain per-frame shaping work.
+    pub shape_count: Cell<usize>,
+    /// Number of shaping-cache hits, cumulative across frames (issue #61).
+    /// Always zero before the shaping cache existed; read together with
+    /// `shape_count` deltas for hit-rate observations.
+    pub shape_cache_hits: Cell<usize>,
     /// Hitboxes inserted during the last prepaint, in insertion order.
     pub hitboxes: RefCell<Vec<Hitbox>>,
     /// `(path, screen rect)` pairs from the last prepaint.
@@ -2585,6 +2602,11 @@ pub struct CustomCanvas {
     /// the same order space as the board's native [`OwnerHitbox`];
     /// [`CustomCanvas::new`] creates a standalone counter for tests.
     owner_counter: Rc<Cell<u64>>,
+    /// Shared shaping cache (issue #61). The production hook passes the
+    /// view-owned cache (`with_shaping_cache`) so shaping survives across
+    /// frames — the element itself is rebuilt every render;
+    /// [`CustomCanvas::new`] creates a standalone cache for tests.
+    shaping_cache: Rc<RefCell<ShapingCache>>,
 }
 
 impl CustomCanvas {
@@ -2603,6 +2625,7 @@ impl CustomCanvas {
             root,
             probe: None,
             owner_counter: Rc::new(Cell::new(0)),
+            shaping_cache: Rc::new(RefCell::new(ShapingCache::new())),
         }
     }
 
@@ -2612,6 +2635,15 @@ impl CustomCanvas {
     /// scroll area's [`OwnerHitbox`].
     pub(crate) fn with_owner_counter(mut self, counter: Rc<Cell<u64>>) -> Self {
         self.owner_counter = counter;
+        self
+    }
+
+    /// Share the view-owned shaping cache (issue #61, production hook
+    /// only): the cache must survive across frames, but the canvas element
+    /// is rebuilt every render, so the view owns the `Rc` and lends it
+    /// here — the same pattern as [`CustomCanvas::with_owner_counter`].
+    pub(crate) fn with_shaping_cache(mut self, cache: Rc<RefCell<ShapingCache>>) -> Self {
+        self.shaping_cache = cache;
         self
     }
 
@@ -2726,12 +2758,15 @@ pub struct RequestState {
 /// A paint-ready node in tree order: screen rect, paint data and (for
 /// text) the shaped lines at the resolved logical font metrics plus
 /// screen origin. Lines include explicit newlines and automatic wraps
-/// at the final logical width.
+/// at the final logical width. The lines are `Rc`-shared with the
+/// shaping cache (issue #61) — `WrappedLine` is not `Clone`, so the
+/// cache lends the same shaped lines to every frame's paint nodes
+/// instead of copying them.
 struct PaintNode {
     path: String,
     screen: Bounds<Pixels>,
     paint: NodePaint,
-    shaped: Option<(Vec<gpui_kit::WrappedLine>, Point<Pixels>)>,
+    shaped: Option<(Rc<Vec<gpui_kit::WrappedLine>>, Point<Pixels>)>,
     /// The native scrollbar element, moved from the [`LogicalNode`] at
     /// prepaint and painted after the children, before the logical
     /// border (item 5).
@@ -2807,6 +2842,209 @@ struct TextKey {
     /// The wrapping mode changes the measured size for the same content
     /// and width, so it is a key field.
     wrap: TextWrap,
+}
+
+/// Canonical f32 bits for cache keys: `-0.0` and `0.0` must hash equal
+/// (wrap widths are clamped at 0 and can arrive as either), and NaN
+/// never appears in these metrics.
+fn canonical_f32_bits(value: f32) -> u32 {
+    if value == 0.0 {
+        0.0f32.to_bits()
+    } else {
+        value.to_bits()
+    }
+}
+
+/// Key for the shaping cache (issue #61). VERIFIED SHAPING-SIZE ANSWER
+/// (empirical, driver sweep test
+/// `shaping_cache_zoom_and_pan_sweeps_eliminate_repeat_shaping`): NONE of
+/// the five production `shape_text` call sites shapes at a canvas-zoom-
+/// scaled size —
+///
+/// - the measure closure (request_layout) and the prepaint text arm shape
+///   at the resolved LOGICAL font size (`resolve_text_metric` is
+///   scale-free) against logical wrap widths;
+/// - the label chip, frame title and player-button glyph shape at
+///   constant rem-ratio screen metrics (`font_size_rem * window.rem_size()`,
+///   no zoom multiplication anywhere in their plan construction).
+///
+/// The ONLY zoom-dependent shaping input in the engine is the label
+/// chip's wrap width (derived from the parent's SCREEN rect), and wrap
+/// width is a key field — so the canvas zoom scale itself is deliberately
+/// NOT a key field and zoom-only frames hit the cache (measured: per-frame
+/// `shape_text` calls drop from 1018 to 0 on the catalog zoom sweep).
+/// The DISPLAY scale factor IS a key field, matching [`TextKey`]: display
+/// scale affects pixel snapping and glyph shaping, so a window moved
+/// between monitors must not be served stale shaping; it is constant
+/// during zoom/pan sweeps.
+///
+/// Deliberately EXCLUDED fields, with reasons:
+/// - `color`: paint applies color at paint time (`paint_text_lines`
+///   takes it as a parameter) and no consumer reads the `WrappedLine`
+///   decoration runs, so color cannot change the shaped glyphs. If a
+///   future consumer needs per-run decorations, add color to this key.
+/// - `line_height`: every call site passes `line_clamp: None` and applies
+///   line height afterwards via `WrappedLine::size`, so it is not a
+///   shaping input.
+/// - canvas zoom scale: see the verification above.
+///
+/// Known limitation (same as [`TextKey`]): gpui's `font_generation()` is
+/// `pub(crate)` (text_system.rs:757), so loading new fonts mid-session
+/// cannot invalidate entries; the internal line-layout cache
+/// self-invalidates but a cached `WrappedLine` vec could go stale, the
+/// same edge production solves with its own generation counter.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ShapeKey {
+    /// The content itself is the invalidation: content changes (arriving
+    /// via the live bridge's `content_revision`) produce a different key,
+    /// so stale shaping is never served and no explicit invalidation pass
+    /// exists.
+    content: SharedString,
+    /// The whole `Font` (family/weight/style/features/fallbacks): any of
+    /// them can change the shaped result.
+    font: Font,
+    font_size_bits: u32,
+    /// `None` for `nowrap`/single-line sites, `Some(bits)` otherwise.
+    wrap_width_bits: Option<u32>,
+    /// Display scale factor (NOT the canvas zoom — see the doc above).
+    scale_factor_bits: u32,
+}
+
+/// One shaping-cache entry: the shaped lines plus the LRU timestamp.
+struct ShapingEntry {
+    lines: Rc<Vec<gpui_kit::WrappedLine>>,
+    last_used: u64,
+}
+
+/// Size-bounded LRU cache of shaped text lines (issue #61). Before this
+/// cache, `shape_text` ran for every text site at every prepaint —
+/// measured 1018 invocations per frame on `examples/component_catalog_proto`
+/// (steady, zoom and pan frames alike); with the cache, zoom-only and
+/// pan-only frames perform ZERO invocations (all hits).
+///
+/// BOUND JUSTIFICATION (`SHAPING_CACHE_BOUND = 2048`): the catalog example
+/// declares 490 nodes and expands to ~509 text-shaping sites per placement
+/// (measured: 1018 sites per frame over the board's two placements, which
+/// mount the same frame at identical sizes and therefore SHARE entries);
+/// the distinct-key working set of that board is ~509 keys. 2048 is ~4x
+/// that working set, so the whole board stays resident across pan/zoom
+/// frames while growth from wrap-width churn (window resizes, zoom steps
+/// on boards with unresolved label chips, content edits) is capped. Each
+/// entry holds an `Rc<Vec<WrappedLine>>` whose glyph layouts are
+/// `Arc`-shared with gpui's internal line-layout cache, so resident memory
+/// is bounded by the bound times the average shaped-line size.
+///
+/// The cache is view-owned and shared into the canvas by `Rc` (the
+/// [`CustomCanvas::with_shaping_cache`] pattern, same as
+/// [`CustomCanvas::with_owner_counter`]) because the element is rebuilt
+/// every render while the cache must survive across frames.
+pub(crate) struct ShapingCache {
+    entries: std::collections::HashMap<ShapeKey, ShapingEntry>,
+    tick: u64,
+}
+
+/// The cache bound; see the [`ShapingCache`] doc for the justification.
+const SHAPING_CACHE_BOUND: usize = 2048;
+
+impl ShapingCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: std::collections::HashMap::new(),
+            tick: 0,
+        }
+    }
+
+    /// Look up `key`, refreshing its recency on a hit (true LRU via
+    /// timestamps; the eviction scan runs only when a FULL cache accepts
+    /// a new key, never on the steady-state hit path).
+    fn get(&mut self, key: &ShapeKey) -> Option<Rc<Vec<gpui_kit::WrappedLine>>> {
+        self.tick += 1;
+        match self.entries.get_mut(key) {
+            Some(entry) => {
+                entry.last_used = self.tick;
+                Some(entry.lines.clone())
+            }
+            None => None,
+        }
+    }
+
+    fn insert(&mut self, key: ShapeKey, lines: Rc<Vec<gpui_kit::WrappedLine>>) {
+        self.tick += 1;
+        if !self.entries.contains_key(&key) && self.entries.len() >= SHAPING_CACHE_BOUND {
+            // Evict the least-recently-used entry. O(n) scan, but only on
+            // insert-into-full — steady-state frames never pay it.
+            if let Some(victim) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(key, _)| key.clone())
+            {
+                self.entries.remove(&victim);
+            }
+        }
+        self.entries.insert(
+            key,
+            ShapingEntry {
+                lines,
+                last_used: self.tick,
+            },
+        );
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+/// Shape one text run through the shaping cache (issue #61). On a hit the
+/// cached lines are returned without calling `shape_text`; on a miss the
+/// text is shaped exactly like the pre-cache call sites did (same run
+/// construction, same total fallback: unshapeable text yields no lines,
+/// never a panic) and the result is cached. The returned `Rc` is shared
+/// with the cache, so the paint nodes borrow the same shaped lines the
+/// cache retains — `WrappedLine` is not `Clone`, which is why the cache
+/// stores and lends `Rc<Vec<WrappedLine>>` instead of copying.
+#[allow(clippy::too_many_arguments)]
+fn shape_cached(
+    cache: &Rc<RefCell<ShapingCache>>,
+    probe: Option<&Rc<Probe>>,
+    window: &Window,
+    content: &SharedString,
+    font_size: Pixels,
+    font: &Font,
+    color: Hsla,
+    wrap_width: Option<Pixels>,
+) -> Rc<Vec<gpui_kit::WrappedLine>> {
+    let key = ShapeKey {
+        content: content.clone(),
+        font: font.clone(),
+        font_size_bits: canonical_f32_bits(font_size.as_f32()),
+        wrap_width_bits: wrap_width.map(|width| canonical_f32_bits(width.as_f32())),
+        scale_factor_bits: canonical_f32_bits(window.scale_factor()),
+    };
+    if let Some(lines) = cache.borrow_mut().get(&key) {
+        if let Some(probe) = probe {
+            probe.shape_cache_hits.set(probe.shape_cache_hits.get() + 1);
+        }
+        return lines;
+    }
+    if let Some(probe) = probe {
+        probe.shape_count.set(probe.shape_count.get() + 1);
+    }
+    let run = TextRun {
+        len: content.len(),
+        font: font.clone(),
+        color,
+        ..Default::default()
+    };
+    let shaped = window
+        .text_system()
+        .shape_text(content.clone(), font_size, &[run], wrap_width, None)
+        .unwrap_or_default();
+    let lines: Rc<Vec<gpui_kit::WrappedLine>> = Rc::new(shaped.into_iter().collect());
+    cache.borrow_mut().insert(key, lines.clone());
+    lines
 }
 
 impl Element for CustomCanvas {
@@ -2918,6 +3156,7 @@ impl Element for CustomCanvas {
         // so reverse hit-test order gives later siblings priority.
         let mask = gpui_kit::ContentMask { bounds };
         let owner_counter = self.owner_counter.clone();
+        let shaping_cache = self.shaping_cache.clone();
         let probe = self.probe.clone();
         let tree = window.with_content_mask(Some(mask), |window| {
             prepaint_tree(
@@ -2929,6 +3168,7 @@ impl Element for CustomCanvas {
                 scale,
                 Point::default(),
                 &owner_counter,
+                &shaping_cache,
                 probe.as_ref(),
                 &mut a11y_labels,
                 bounds,
@@ -3080,6 +3320,7 @@ fn build_logical_tree(
                 move |known, available, window, _cx| {
                     if let Some(probe) = &measure_probe {
                         probe.measure_count.set(probe.measure_count.get() + 1);
+                        probe.shape_count.set(probe.shape_count.get() + 1);
                     }
                     let run = TextRun {
                         len: content.len(),
@@ -3326,6 +3567,7 @@ fn prepaint_children(
     scale: f32,
     scroll_offset: Point<Pixels>,
     owner_counter: &Rc<Cell<u64>>,
+    shaping_cache: &Rc<RefCell<ShapingCache>>,
     probe: Option<&Rc<Probe>>,
     a11y_labels: &mut Vec<A11yLabel>,
     parent_screen: Bounds<Pixels>,
@@ -3345,6 +3587,7 @@ fn prepaint_children(
                 scale,
                 scroll_offset,
                 owner_counter,
+                shaping_cache,
                 probe,
                 a11y_labels,
                 parent_screen,
@@ -3362,7 +3605,8 @@ fn prepaint_children(
 /// intersects the captured content mask, gpui window.rs:
 /// 1188-1189/6287-6294, so ancestor overflow clips apply to pointer
 /// hit-testing; tree-order insertion gives later siblings priority under
-/// reverse hit-test), shape text at the logical font size, then recurse
+/// reverse hit-test), shape text at the logical font size (through the
+/// issue-#61 shaping cache), then recurse
 /// into children inside this box's screen-bounds mask — the same mask
 /// structure the paint pass replays, giving overflow clipping for both
 /// hit-testing and paint.
@@ -3386,6 +3630,7 @@ fn prepaint_tree(
     scale: f32,
     scroll_offset: Point<Pixels>,
     owner_counter: &Rc<Cell<u64>>,
+    shaping_cache: &Rc<RefCell<ShapingCache>>,
     probe: Option<&Rc<Probe>>,
     a11y_labels: &mut Vec<A11yLabel>,
     parent_screen: Bounds<Pixels>,
@@ -3412,6 +3657,8 @@ fn prepaint_tree(
             node,
             &chrome,
             window,
+            shaping_cache,
+            probe,
             root_origin,
             element_origin,
             scale,
@@ -3494,27 +3741,26 @@ fn prepaint_tree(
             // text paints one line per explicit newline even when an
             // explicit width made the laid-out box narrower than the
             // content — the glyphs overflow visibly instead of wrapping.
-            let run = TextRun {
-                len: spec.content.len(),
-                font: spec.font.clone(),
-                color: spec.color,
-                ..Default::default()
-            };
+            // Issue #61: the shaping goes through the view-owned cache
+            // (keyed on content/font/size/wrap/display-scale — see
+            // [`ShapeKey`]); zoom-only and pan-only frames are all hits,
+            // so `shape_text` itself runs only when a shaping input
+            // actually changed.
             let wrap_width = if spec.wrap == TextWrap::Nowrap {
                 None
             } else {
                 Some(logical.size.width)
             };
-            let lines = window
-                .text_system()
-                .shape_text(
-                    spec.content.clone(),
-                    spec.font_size,
-                    &[run],
-                    wrap_width,
-                    None,
-                )
-                .unwrap_or_default();
+            let lines = shape_cached(
+                shaping_cache,
+                probe,
+                window,
+                &spec.content,
+                spec.font_size,
+                &spec.font,
+                spec.color,
+                wrap_width,
+            );
             if let Some(probe) = probe {
                 let visual_line_count = lines
                     .iter()
@@ -3534,7 +3780,7 @@ fn prepaint_tree(
                 scale,
                 scroll_offset,
             );
-            Some((lines.into_iter().collect(), screen_origin))
+            Some((lines, screen_origin))
         }
         NodePaint::Box { .. } | NodePaint::Group | NodePaint::Chrome(_) | NodePaint::Image(_) => {
             None
@@ -3597,6 +3843,7 @@ fn prepaint_tree(
                         scale,
                         child_scroll_offset,
                         owner_counter,
+                        shaping_cache,
                         probe,
                         a11y_labels,
                         screen,
@@ -3622,6 +3869,7 @@ fn prepaint_tree(
                     scale,
                     child_scroll_offset,
                     owner_counter,
+                    shaping_cache,
                     probe,
                     a11y_labels,
                     screen,
@@ -3647,6 +3895,7 @@ fn prepaint_tree(
             scale,
             child_scroll_offset,
             owner_counter,
+            shaping_cache,
             probe,
             a11y_labels,
             screen,
@@ -3671,6 +3920,8 @@ fn prepaint_chrome(
     node: &LogicalNode,
     chrome: &ProtoChrome,
     window: &mut Window,
+    shaping_cache: &Rc<RefCell<ShapingCache>>,
+    probe: Option<&Rc<Probe>>,
     root_origin: Point<Pixels>,
     element_origin: Point<Pixels>,
     scale: f32,
@@ -3687,6 +3938,8 @@ fn prepaint_chrome(
             chrome,
             chip,
             window,
+            shaping_cache,
+            probe,
             a11y_labels,
             parent_screen,
             hitboxes,
@@ -3698,6 +3951,8 @@ fn prepaint_chrome(
             chrome,
             title,
             window,
+            shaping_cache,
+            probe,
             root_origin,
             element_origin,
             scale,
@@ -3711,6 +3966,8 @@ fn prepaint_chrome(
             chrome,
             button,
             window,
+            shaping_cache,
+            probe,
             root_origin,
             element_origin,
             scale,
@@ -3731,6 +3988,8 @@ fn prepaint_label_chip(
     chrome: &ProtoChrome,
     chip: &LabelChipPlan,
     window: &mut Window,
+    shaping_cache: &Rc<RefCell<ShapingCache>>,
+    probe: Option<&Rc<Probe>>,
     a11y_labels: &mut Vec<A11yLabel>,
     parent_screen: Bounds<Pixels>,
     hitboxes: &mut Vec<Hitbox>,
@@ -3753,18 +4012,23 @@ fn prepaint_label_chip(
     // total fallback as the text measure closure: unshapeable text yields
     // no lines and paints nothing, never a panic. WrappedLine::size
     // includes soft-wrap boundaries in its height.
-    let run = TextRun {
-        len: chip.text.len(),
-        font: chip.font.clone(),
-        color: chip.text_color,
-        ..Default::default()
-    };
-    let lines = window
-        .text_system()
-        .shape_text(chip.text.clone(), font_size, &[run], Some(wrap_width), None)
-        .unwrap_or_default();
+    // Issue #61: through the shaping cache (see [`ShapeKey`] for the
+    // verified shaping-size answer). The chip's wrap width derives from
+    // the parent's SCREEN rect, so it — unlike every other shaping input
+    // in the engine — does change on zoom steps; the key captures that,
+    // so a zoomed chip re-shapes exactly when its wrap width changed.
+    let lines = shape_cached(
+        shaping_cache,
+        probe,
+        window,
+        &chip.text,
+        font_size,
+        &chip.font,
+        chip.text_color,
+        Some(wrap_width),
+    );
     let mut text_height = px(0.0);
-    for line in &lines {
+    for line in lines.iter() {
         text_height += line.size(line_height).height;
     }
     // Chip rect: parent screen origin + constant screen offset, stretched
@@ -3808,7 +4072,7 @@ fn prepaint_label_chip(
         path: node.path.clone(),
         screen,
         paint: node.paint.clone(),
-        shaped: Some((lines.into_iter().collect(), text_origin)),
+        shaped: Some((lines, text_origin)),
         scrollbar: None,
         children: Vec::new(),
     }
@@ -3831,6 +4095,8 @@ fn prepaint_frame_title(
     chrome: &ProtoChrome,
     title: &FrameTitlePlan,
     window: &mut Window,
+    shaping_cache: &Rc<RefCell<ShapingCache>>,
+    probe: Option<&Rc<Probe>>,
     root_origin: Point<Pixels>,
     element_origin: Point<Pixels>,
     scale: f32,
@@ -3847,18 +4113,20 @@ fn prepaint_frame_title(
     // path: unshapeable text yields no lines and paints nothing, never
     // a panic. WrappedLine::size includes soft-wrap boundaries in its
     // height.
-    let run = TextRun {
-        len: title.text.len(),
-        font: title.font.clone(),
-        color: title.color,
-        ..Default::default()
-    };
-    let lines = window
-        .text_system()
-        .shape_text(title.text.clone(), font_size, &[run], None, None)
-        .unwrap_or_default();
+    // Issue #61: through the shaping cache; the title's metrics are
+    // constant rem ratios, so every frame after the first is a hit.
+    let lines = shape_cached(
+        shaping_cache,
+        probe,
+        window,
+        &title.text,
+        font_size,
+        &title.font,
+        title.color,
+        None,
+    );
     let mut text_size: Size<Pixels> = Size::default();
-    for line in &lines {
+    for line in lines.iter() {
         let line_size = line.size(line_height);
         text_size.height += line_size.height;
         text_size.width = text_size.width.max(line_size.width).ceil();
@@ -3913,7 +4181,7 @@ fn prepaint_frame_title(
         path: node.path.clone(),
         screen,
         paint: node.paint.clone(),
-        shaped: Some((lines.into_iter().collect(), origin)),
+        shaped: Some((lines, origin)),
         scrollbar: None,
         children: Vec::new(),
     }
@@ -3937,6 +4205,8 @@ fn prepaint_player_button(
     _chrome: &ProtoChrome,
     plan: &PlayerButtonPlan,
     window: &mut Window,
+    shaping_cache: &Rc<RefCell<ShapingCache>>,
+    probe: Option<&Rc<Probe>>,
     root_origin: Point<Pixels>,
     element_origin: Point<Pixels>,
     scale: f32,
@@ -4002,18 +4272,20 @@ fn prepaint_player_button(
     // (a single glyph), then center it in the button rect. Same total
     // fallback as every other text path: unshapeable text yields no
     // lines and paints nothing, never a panic.
-    let run = TextRun {
-        len: plan.glyph.len(),
-        font: plan.font.clone(),
-        color: plan.glyph_color,
-        ..Default::default()
-    };
-    let lines = window
-        .text_system()
-        .shape_text(plan.glyph.clone(), font_size, &[run], None, None)
-        .unwrap_or_default();
+    // Issue #61: through the shaping cache; the glyph metrics are
+    // constant rem ratios, so every frame after the first is a hit.
+    let lines = shape_cached(
+        shaping_cache,
+        probe,
+        window,
+        &plan.glyph,
+        font_size,
+        &plan.font,
+        plan.glyph_color,
+        None,
+    );
     let mut text_size: Size<Pixels> = Size::default();
-    for line in &lines {
+    for line in lines.iter() {
         let line_size = line.size(line_height);
         text_size.height += line_size.height;
         text_size.width = text_size.width.max(line_size.width).ceil();
@@ -4026,7 +4298,7 @@ fn prepaint_player_button(
         path: node.path.clone(),
         screen,
         paint: node.paint.clone(),
-        shaped: Some((lines.into_iter().collect(), text_origin)),
+        shaped: Some((lines, text_origin)),
         scrollbar: None,
         children: Vec::new(),
     }
@@ -5233,16 +5505,22 @@ pub fn prototype_content(
     player: Option<PlayerChromeInput<'_>>,
 ) -> CustomCanvas {
     // Direct/test callers stay unculled: no viewport is supplied here.
+    // They also get a standalone shaping cache (issue #61): the canvas
+    // owns it from construction, and hosting the built canvas across
+    // frames (the element is `Clone`, sharing the `Rc`) still caches.
     prototype_content_impl(
         project, board, board_path, rects, None, scale, content_w, content_h, generation, colors,
-        scrolls, player, None,
+        scrolls, player, None, None,
     )
 }
 
 /// Production board-content entry with the project-owned frame-plan cache
-/// (issue #58). `content_revision` is the live bridge's invalidation boundary.
+/// (issue #58) and the view-owned shaping cache (issue #61).
+/// `content_revision` is the live bridge's invalidation boundary.
 /// `culling_viewport` uses the same shifted, unscaled logical space as
-/// `rects`; `None` keeps the path unculled.
+/// `rects`; `None` keeps the path unculled. `shaping_cache` is lent into
+/// the built canvas so shaped lines survive across frames (the element is
+/// rebuilt every render).
 pub(crate) fn prototype_content_with_cache(
     project: &LoadedProject,
     board: &Board,
@@ -5258,6 +5536,7 @@ pub(crate) fn prototype_content_with_cache(
     player: Option<PlayerChromeInput<'_>>,
     plan_cache: &mut FramePlanCache,
     content_revision: u64,
+    shaping_cache: &Rc<RefCell<ShapingCache>>,
 ) -> CustomCanvas {
     prototype_content_impl(
         project,
@@ -5273,6 +5552,7 @@ pub(crate) fn prototype_content_with_cache(
         scrolls,
         player,
         Some((plan_cache, content_revision)),
+        Some(shaping_cache),
     )
 }
 
@@ -5290,6 +5570,7 @@ fn prototype_content_impl(
     scrolls: &mut ScrollRegistry<'_>,
     player: Option<PlayerChromeInput<'_>>,
     mut plan_cache: Option<(&mut FramePlanCache, u64)>,
+    shaping_cache: Option<&Rc<RefCell<ShapingCache>>>,
 ) -> CustomCanvas {
     #[cfg(test)]
     PROTOTYPE_CONTENT_CALLS.with(|c| c.set(c.get() + 1));
@@ -5414,7 +5695,7 @@ fn prototype_content_impl(
 
     #[cfg(test)]
     PROTOTYPE_CANVAS_BUILT.with(|c| c.set(c.get() + 1));
-    CustomCanvas::new(
+    let canvas = CustomCanvas::new(
         custom_canvas_element_id(generation, board_path),
         scale,
         size(px(content_w), px(content_h)),
@@ -5422,7 +5703,14 @@ fn prototype_content_impl(
     )
     // Item 5: custom scroller prepaints allocate router sequences in
     // the same order space as the board's OwnerHitbox.
-    .with_owner_counter(scrolls.owner_counter.clone())
+    .with_owner_counter(scrolls.owner_counter.clone());
+    // Issue #61: the production hook lends the view-owned shaping cache
+    // so shaped lines survive across frames; direct/test callers keep
+    // the standalone cache `CustomCanvas::new` created.
+    match shaping_cache {
+        Some(cache) => canvas.with_shaping_cache(cache.clone()),
+        None => canvas,
+    }
 }
 
 /// Build the [`CustomCanvas`] for ONE frame placement (issue #42): the
@@ -5452,6 +5740,7 @@ pub(crate) fn prototype_frame_content(
     scale: f32,
     colors: &ColorTokens,
     scrolls: &mut ScrollRegistry<'_>,
+    shaping_cache: &Rc<RefCell<ShapingCache>>,
 ) -> Option<CustomCanvas> {
     let frame = project
         .workspace
@@ -5498,7 +5787,10 @@ pub(crate) fn prototype_frame_content(
             size(px(w as f32), px(h as f32)),
             root,
         )
-        .with_owner_counter(scrolls.owner_counter.clone()),
+        .with_owner_counter(scrolls.owner_counter.clone())
+        // Issue #61: the fullscreen view lends its own shaping cache so
+        // shaped lines survive across its frames too.
+        .with_shaping_cache(shaping_cache.clone()),
     )
 }
 
@@ -9767,6 +10059,148 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    // -- Issue #61: shaping cache (pure, no window) --
+
+    /// Build a cache key with the given dimension values; everything not
+    /// mentioned stays at the baseline so each test varies ONE dimension.
+    fn shape_key(
+        content: &str,
+        font: &Font,
+        font_size: f32,
+        wrap_width: Option<f32>,
+        scale_factor: f32,
+    ) -> ShapeKey {
+        ShapeKey {
+            content: SharedString::from(content),
+            font: font.clone(),
+            font_size_bits: canonical_f32_bits(font_size),
+            wrap_width_bits: wrap_width.map(canonical_f32_bits),
+            scale_factor_bits: canonical_f32_bits(scale_factor),
+        }
+    }
+
+    fn baseline_key() -> ShapeKey {
+        shape_key("Hello", &Font::default(), 16.0, Some(100.0), 2.0)
+    }
+
+    fn default_lines() -> Rc<Vec<gpui_kit::WrappedLine>> {
+        Rc::new(vec![gpui_kit::WrappedLine::default()])
+    }
+
+    #[test]
+    fn shaping_cache_hits_on_an_identical_key() {
+        let mut cache = ShapingCache::new();
+        let key = baseline_key();
+        let lines = default_lines();
+        cache.insert(key.clone(), lines.clone());
+        let hit = cache.get(&key).expect("identical key must hit");
+        assert!(
+            Rc::ptr_eq(&hit, &lines),
+            "a hit lends the SAME shaped lines, never a copy"
+        );
+        assert_eq!(cache.len(), 1, "a hit must not duplicate the entry");
+    }
+
+    #[test]
+    fn shaping_cache_misses_on_each_key_dimension_change() {
+        let mut cache = ShapingCache::new();
+        cache.insert(baseline_key(), default_lines());
+        let bold = Font {
+            weight: FontWeight::from(700.0),
+            ..Font::default()
+        };
+        let cases: Vec<(&str, ShapeKey)> = vec![
+            (
+                "content",
+                shape_key("World", &Font::default(), 16.0, Some(100.0), 2.0),
+            ),
+            ("font", shape_key("Hello", &bold, 16.0, Some(100.0), 2.0)),
+            (
+                "font size",
+                shape_key("Hello", &Font::default(), 17.0, Some(100.0), 2.0),
+            ),
+            (
+                "wrap width value",
+                shape_key("Hello", &Font::default(), 16.0, Some(120.0), 2.0),
+            ),
+            (
+                "wrap width presence",
+                shape_key("Hello", &Font::default(), 16.0, None, 2.0),
+            ),
+            (
+                "display scale factor",
+                shape_key("Hello", &Font::default(), 16.0, Some(100.0), 1.0),
+            ),
+        ];
+        for (dimension, key) in cases {
+            assert!(cache.get(&key).is_none(), "a changed {dimension} must miss");
+        }
+        assert!(
+            cache.get(&baseline_key()).is_some(),
+            "the baseline still hits after all the misses"
+        );
+    }
+
+    #[test]
+    fn shaping_cache_evicts_the_least_recently_used_entry_at_the_bound() {
+        let mut cache = ShapingCache::new();
+        let keys: Vec<ShapeKey> = (0..SHAPING_CACHE_BOUND)
+            .map(|i| {
+                shape_key(
+                    &format!("text {i}"),
+                    &Font::default(),
+                    16.0,
+                    Some(100.0),
+                    2.0,
+                )
+            })
+            .collect();
+        for key in &keys {
+            cache.insert(key.clone(), default_lines());
+        }
+        assert_eq!(cache.len(), SHAPING_CACHE_BOUND);
+        // Refresh key 0 so it becomes the MOST recently used; the next
+        // insert must evict key 1 (the new LRU), not key 0.
+        assert!(cache.get(&keys[0]).is_some());
+        let extra = shape_key("overflow", &Font::default(), 16.0, Some(100.0), 2.0);
+        cache.insert(extra.clone(), default_lines());
+        assert_eq!(cache.len(), SHAPING_CACHE_BOUND, "the bound must hold");
+        assert!(
+            cache.get(&keys[0]).is_some(),
+            "the refreshed entry survives eviction"
+        );
+        assert!(
+            cache.get(&keys[1]).is_none(),
+            "the least-recently-used entry is evicted"
+        );
+        assert!(cache.get(&extra).is_some());
+    }
+
+    #[test]
+    fn shaping_cache_never_serves_stale_shaping_after_a_content_change() {
+        // Content is part of the key, so invalidation is automatic: the
+        // live bridge bumps content_revision and the rebuilt tree carries
+        // the new string, which can never collide with the old entry.
+        let mut cache = ShapingCache::new();
+        let old = shape_key("Hello", &Font::default(), 16.0, Some(100.0), 2.0);
+        cache.insert(old.clone(), default_lines());
+        let new = shape_key("Hello!", &Font::default(), 16.0, Some(100.0), 2.0);
+        assert!(
+            cache.get(&new).is_none(),
+            "changed content must miss, never hit the old entry"
+        );
+        let new_lines = default_lines();
+        cache.insert(new.clone(), new_lines.clone());
+        // Both revisions coexist as DISTINCT entries; the old content still
+        // resolves to its own lines, never to the new content's shaping.
+        let old_hit = cache.get(&old).expect("old content keeps its entry");
+        assert!(!Rc::ptr_eq(&old_hit, &new_lines));
+        assert!(Rc::ptr_eq(
+            &cache.get(&new).expect("new content hits its own entry"),
+            &new_lines
+        ));
+    }
+
     #[test]
     fn build_placement_plan_cache_hits_and_invalidates_on_revision_and_generation() {
         let mut project = example_project("component_catalog_proto");
@@ -9894,6 +10328,7 @@ mod tests {
         let view_states = super::super::player::FrameViewStore::new();
         let hits = Rc::new(RefCell::new(Vec::new()));
         let mut cache = FramePlanCache::new();
+        let shaping_cache = Rc::new(RefCell::new(ShapingCache::new()));
         let calls = || FRAME_PLAN_CALLS.with(|c| c.get());
         let mobile = placement_id_prefix(7, "hello.board.json", "hello-mobile");
         let watch = placement_id_prefix(7, "hello.board.json", "hello-watch");
@@ -9921,6 +10356,7 @@ mod tests {
                 }),
                 &mut cache,
                 1,
+                &shaping_cache,
             )
         });
         assert_eq!(calls(), before + 1, "only the visible placement plans");
@@ -9965,6 +10401,7 @@ mod tests {
                 }),
                 &mut cache,
                 1,
+                &shaping_cache,
             )
         });
         assert_eq!(calls(), before + 2, "None builds all; one new plan");
@@ -9995,6 +10432,7 @@ mod tests {
         rects[1].resolved = true;
         let colors = ColorTokens::light();
         let mut cache = FramePlanCache::new();
+        let shaping_cache = Rc::new(RefCell::new(ShapingCache::new()));
         let viewport = PlacementViewport::from_scroll_offset(0.0, 0.0, 400.0, 900.0, 1.0);
         let watch = placement_id_prefix(7, "hello.board.json", "hello-watch");
         let canvas = with_test_registry("hello.board.json", |scrolls| {
@@ -10013,6 +10451,7 @@ mod tests {
                 None,
                 &mut cache,
                 1,
+                &shaping_cache,
             )
         });
         let watch_box = canvas_root(&canvas)
@@ -10046,6 +10485,7 @@ mod tests {
         let rects = super::super::board_canvas::placement_rects(&project.workspace, board);
         let colors = ColorTokens::light();
         let mut cache = FramePlanCache::new();
+        let shaping_cache = Rc::new(RefCell::new(ShapingCache::new()));
         let calls = || FRAME_PLAN_CALLS.with(|c| c.get());
         let both = PlacementViewport::from_scroll_offset(0.0, 0.0, 2000.0, 2000.0, 1.0);
         let mobile_only = PlacementViewport::from_scroll_offset(0.0, 0.0, 400.0, 900.0, 1.0);
@@ -10066,6 +10506,7 @@ mod tests {
                     None,
                     cache,
                     1,
+                    &shaping_cache,
                 )
             })
         };
@@ -12486,10 +12927,11 @@ mod tests {
         }
 
         /// Zoom-only change: logical bounds identical, keyed measure closure
-        /// not re-run. Does NOT claim zero relayout/shaping — `compute_layout`
-        /// and `shape_text` still run per frame/prepaint and glyphs are
-        /// re-rasterized per zoom (at the device-pixel-snapped painted size,
-        /// issue #62).
+        /// not re-run. Does NOT claim zero relayout — `compute_layout` still
+        /// runs per frame/prepaint and glyphs are re-rasterized per zoom (at
+        /// the device-pixel-snapped painted size, issue #62); shaping itself
+        /// is cached since issue #61 (zoom-only frames are all cache hits,
+        /// pinned by `shaping_cache_zoom_and_pan_sweeps_eliminate_repeat_shaping`).
         #[gpui_kit::test]
         async fn logical_layout_is_zoom_independent_and_measurement_is_reused(
             cx: &mut gpui_kit::TestAppContext,
@@ -12542,10 +12984,11 @@ mod tests {
                 // Measured evidence, precisely scoped: between the zoom-only
                 // change the keyed MEASURE CLOSURE was not re-run and the
                 // logical bounds were identical. This does NOT prove zero
-                // layout/shaping work: `compute_layout` and `shape_text` still
-                // run every frame/prepaint, and glyphs are re-rasterized at
-                // the scaled font size at each zoom (snapped to whole device
-                // pixels, issue #62).
+                // layout work: `compute_layout` still runs every frame and
+                // glyphs are re-rasterized at the scaled font size at each
+                // zoom (snapped to whole device pixels, issue #62). Shaping
+                // is separately cached since issue #61 — this test pins the
+                // measurement reuse, the sweep test pins the shaping hits.
                 assert_eq!(
                     measures_at_1, measures_at_2,
                     "zoom-only change re-ran the keyed measure closure (count {measures_at_1} -> {measures_at_2})"
@@ -13149,6 +13592,66 @@ mod tests {
                         "height must scale: {r1:?} -> {r2:?}"
                     );
                 }
+            })
+            .unwrap();
+        }
+
+        /// Issue #61 end-to-end invalidation through the real prepaint
+        /// path: a content change must MISS the shaping cache (the frame
+        /// re-shapes), and the following unchanged frame must be all hits
+        /// — no stale shaping is ever served, and the cache still
+        /// eliminates the repeat work.
+        #[gpui_kit::test]
+        async fn shaping_cache_content_change_misses_then_steady_frames_hit(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            use gpui_kit::test::TestWindowExt as _;
+            let probe = Rc::new(Probe::default());
+            let (handle, view) = open_host_tree(
+                cx,
+                1.0,
+                probe.clone(),
+                text_tree("root/text", "Hello", 16.0, 24.0, Font::default()),
+            )
+            .await;
+            cx.update_window(handle, |_view, window, cx| {
+                window.render_frame(cx);
+                window.render_frame(cx);
+                // Steady frame: every shaping site is a cache hit.
+                let before = probe.shape_count.get();
+                window.render_frame(cx);
+                assert_eq!(
+                    probe.shape_count.get() - before,
+                    0,
+                    "a steady frame must not re-shape"
+                );
+                assert!(
+                    probe.shape_cache_hits.get() > 0,
+                    "the steady frame must be served by the cache"
+                );
+
+                // Content change: the new string is a different key, so
+                // this frame re-shapes (measure closure + prepaint miss).
+                view.update(cx, |v, cx| {
+                    v.canvas
+                        .set_root(text_tree("root/text", "World", 16.0, 24.0, Font::default()));
+                    cx.notify();
+                });
+                let before = probe.shape_count.get();
+                window.render_frame(cx);
+                assert!(
+                    probe.shape_count.get() - before > 0,
+                    "changed content must re-shape, never serve the old entry"
+                );
+
+                // The next unchanged frame is all hits again.
+                let before = probe.shape_count.get();
+                window.render_frame(cx);
+                assert_eq!(
+                    probe.shape_count.get() - before,
+                    0,
+                    "the post-change steady frame must not re-shape"
+                );
             })
             .unwrap();
         }
@@ -16221,6 +16724,101 @@ mod tests {
                 // the 101 continuous ones the pre-#62 paint path produced
                 // (one per zoom step, every one a glyph-cache miss).
                 assert_eq!(distinct.len(), 28, "distinct painted sizes: {distinct:?}");
+            })
+            .unwrap();
+        }
+
+        /// Issue #61 measurement (the driver-window proxy for frame time —
+        /// this repo has no frame-time harness): count `shape_text`
+        /// invocations per frame through the Probe counters on a scripted
+        /// ZOOM sweep and a scripted PAN sweep over
+        /// `examples/component_catalog_proto` (490 declared nodes,
+        /// text-heavy; the board mounts the same frame twice at identical
+        /// sizes). BEFORE the shaping cache every frame re-shapes every
+        /// text site; AFTER, zoom-only and pan-only frames must perform
+        /// ZERO `shape_text` calls — every shaping input is zoom/pan
+        /// invariant (per-call-site verification in the [`ShapeKey`] doc) —
+        /// which this test pins as the cache contract. The eprintln summary
+        /// is the before/after record for the issue.
+        #[gpui_kit::test]
+        async fn shaping_cache_zoom_and_pan_sweeps_eliminate_repeat_shaping(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            use gpui_kit::test::TestWindowExt as _;
+            let project = example_project("component_catalog_proto");
+            let board = board_of(&project, "catalog.board.json");
+            let rects =
+                super::super::super::board_canvas::placement_rects(&project.workspace, board);
+            let colors = gpui_kit::component::ColorTokens::light();
+            let probe = Rc::new(Probe::default());
+            let canvas = with_test_registry("catalog.board.json", |scrolls| {
+                prototype_content(
+                    &project,
+                    board,
+                    "catalog.board.json",
+                    &rects,
+                    1.0,
+                    4000.0,
+                    4000.0,
+                    1,
+                    &colors,
+                    scrolls,
+                    None,
+                )
+            })
+            .with_probe(probe.clone());
+            let (handle, view, scroll_handle) = open_offset_scroll_host(cx, canvas).await;
+            cx.update_window(handle, |_view, window, cx| {
+                // Warmup frames, then one measured steady-state frame.
+                window.render_frame(cx);
+                window.render_frame(cx);
+                let before = probe.shape_count.get();
+                window.render_frame(cx);
+                let steady = probe.shape_count.get() - before;
+
+                // Scripted zoom sweep: 10 steps of +0.05 from 1.0.
+                let mut zoom_deltas = Vec::new();
+                for step in 1..=10 {
+                    let zoom = 1.0 + step as f32 * 0.05;
+                    view.update(cx, |v, cx| {
+                        v.canvas.set_scale(zoom);
+                        cx.notify();
+                    });
+                    let before = probe.shape_count.get();
+                    window.render_frame(cx);
+                    zoom_deltas.push(probe.shape_count.get() - before);
+                }
+
+                // Scripted pan sweep: 10 steps of (-40, -30) screen px.
+                let mut pan_deltas = Vec::new();
+                for step in 1..=10 {
+                    scroll_handle
+                        .set_offset(point(px(-40.0 * step as f32), px(-30.0 * step as f32)));
+                    let before = probe.shape_count.get();
+                    window.render_frame(cx);
+                    pan_deltas.push(probe.shape_count.get() - before);
+                }
+
+                eprintln!(
+                    "issue #61 shaping measurement (component_catalog_proto): \
+                     steady-frame shape_text calls = {steady}, \
+                     zoom sweep per-frame calls = {zoom_deltas:?}, \
+                     pan sweep per-frame calls = {pan_deltas:?}, \
+                     cumulative cache hits = {}",
+                    probe.shape_cache_hits.get()
+                );
+                assert!(
+                    probe.shape_cache_hits.get() > 0,
+                    "the shaping cache must actually serve hits"
+                );
+                assert!(
+                    zoom_deltas.iter().all(|d| *d == 0),
+                    "zoom-only frames must not re-shape: {zoom_deltas:?}"
+                );
+                assert!(
+                    pan_deltas.iter().all(|d| *d == 0),
+                    "pan-only frames must not re-shape: {pan_deltas:?}"
+                );
             })
             .unwrap();
         }

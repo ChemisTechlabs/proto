@@ -893,6 +893,11 @@ pub struct ProjectState {
     /// #58). The render path borrows this behind a `RefCell` because it holds
     /// `&self`; the live bridge invalidates through `content_revision`.
     pub(crate) plan_cache: std::cell::RefCell<custom_canvas::FramePlanCache>,
+    /// View-owned shaping cache (issue #61), shared into the canvas element
+    /// every render by `Rc` clone (the element is rebuilt each frame; the
+    /// cache must survive across frames). Keyed on the shaping inputs
+    /// themselves, so live-bridge content changes invalidate automatically.
+    pub(crate) shaping_cache: std::rc::Rc<std::cell::RefCell<custom_canvas::ShapingCache>>,
     /// Per-board viewport (zoom scale) state, keyed by stable board path.
     /// Preserved when switching board tabs within this project.
     pub viewports: ViewportStore,
@@ -974,6 +979,9 @@ impl ProjectState {
             db: None,
             content_revision: 0,
             plan_cache: std::cell::RefCell::new(custom_canvas::FramePlanCache::new()),
+            shaping_cache: std::rc::Rc::new(std::cell::RefCell::new(
+                custom_canvas::ShapingCache::new(),
+            )),
             viewports: ViewportStore::new(),
             scroll_handles,
             viewport_sizes: std::cell::RefCell::new(std::collections::HashMap::new()),
@@ -3307,6 +3315,7 @@ impl CanvasView {
                 }),
                 &mut plan_cache,
                 state.content_revision,
+                &state.shaping_cache,
             )
             .into_any_element()
         };

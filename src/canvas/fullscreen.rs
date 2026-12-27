@@ -83,6 +83,9 @@ pub struct FullscreenFrameView {
     scroll_entries: RefCell<HashMap<String, FrameScrollEntry>>,
     /// This window's own owner-hitbox sequence counter.
     owner_counter: Rc<Cell<u64>>,
+    /// This window's own shaping cache (issue #61), lent into the canvas
+    /// the render builds each frame so shaped lines survive across frames.
+    shaping_cache: Rc<RefCell<custom_canvas::ShapingCache>>,
     /// Scroll gesture owner latch (issue #46 step 2): the owner selected
     /// at the first event of a non-zoom scroll gesture, kept fixed for
     /// the whole gesture — the same policy as the board's latch
@@ -130,6 +133,7 @@ impl FullscreenFrameView {
             frame_view,
             scroll_entries: RefCell::new(HashMap::new()),
             owner_counter: Rc::new(Cell::new(0)),
+            shaping_cache: Rc::new(RefCell::new(custom_canvas::ShapingCache::new())),
             scroll_gesture_owner: None,
             scroll_gesture_last_instant: None,
             focus_handle,
@@ -390,6 +394,7 @@ impl Render for FullscreenFrameView {
                 geo.scale,
                 &colors,
                 &mut registry,
+                &self.shaping_cache,
             )
         };
         if let Some(canvas) = content {
