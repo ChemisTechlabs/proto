@@ -387,6 +387,8 @@ use crate::{Board, Placement, Workspace};
 // - `PROTOTYPE_CANVAS_BUILT`: times it built a [`CustomCanvas`].
 // - `FRAME_PLAN_CALLS`: times the resolved-placement path actually ran
 //   `plan_frame`, used to prove plan-cache hits and invalidation.
+// - `FRAME_CONVERT_CALLS`: times `convert_frame_plan` actually ran, used
+//   to prove conversion-cache hits and fingerprint invalidation (issue #74).
 //
 // Thread-local keeps parallel tests isolated: each `#[gpui_kit::test]`
 // renders on its own thread, so increments from other tests cannot
@@ -396,6 +398,7 @@ thread_local! {
     static PROTOTYPE_CONTENT_CALLS: Cell<usize> = const { Cell::new(0) };
     static PROTOTYPE_CANVAS_BUILT: Cell<usize> = const { Cell::new(0) };
     static FRAME_PLAN_CALLS: Cell<usize> = const { Cell::new(0) };
+    static FRAME_CONVERT_CALLS: Cell<usize> = const { Cell::new(0) };
 }
 
 // ------------------------------------------------------------------
@@ -922,10 +925,16 @@ pub struct ProtoBox {
 /// Inner-scroll runtime plan of a prototype box (item 5). Pure cloneable
 /// data: the canvas stays `Clone` and stores no `AnyElement`. The
 /// retained runtime state (handle, owner hitbox state) is wired in by
-/// [`patch_scroll_handles`] against the view-owned scroll registry; the
-/// metrics `Rc`s are created here and shared with the registry entry, so
-/// the prepaint publish is visible to the router and to the native
-/// scrollbar handle.
+/// [`patch_scroll_handles`] against the view-owned scroll registry. All
+/// three mutable fields are REPLACED there every frame — handle and owner
+/// with the registry entry's retained state, metrics with FRESH `Rc`s
+/// (issue #74 review: the derived `Clone` would otherwise share the
+/// metrics `Rc`s between a cached subtree original and its per-frame
+/// clone, letting prepaint publishes write through into the cached
+/// copy) — so a cloned subtree never shares live mutable state with the
+/// copy it was cloned from. The entry, the frame's tree and the native
+/// scrollbar handle share the frame's fresh metrics `Rc`s, so the
+/// prepaint publish is visible to the router and the scrollbar.
 #[derive(Debug, Clone)]
 pub struct ProtoScroll {
     /// Registry key (`scroll_registry_key` of the node's element id) —
@@ -945,8 +954,12 @@ pub struct ProtoScroll {
     /// REPLACED by [`patch_scroll_handles`] with the registry entry's
     /// shared state.
     pub owner: Rc<RefCell<OwnerHitState>>,
-    /// Live metrics published at this scroller's prepaint (SCREEN px);
-    /// shared with the registry entry's custom override.
+    /// Live metrics published at this scroller's prepaint (SCREEN px).
+    /// Created fresh at conversion and REPLACED by
+    /// [`patch_scroll_handles`] with fresh `Rc`s every frame before being
+    /// shared with the registry entry's custom override (issue #74
+    /// review) — standalone test canvases keep the fresh conversion-time
+    /// values.
     pub metrics: CustomScrollMetrics,
     /// Logical padding edges [top, right, bottom, left] in px (the IR
     /// values; production snaps them to the device pixel grid when
@@ -1252,7 +1265,14 @@ const PLAYER_BUTTON_RADIUS_SCREEN: f32 = 4.0;
 /// App-chrome colors captured for one conversion pass. Placeholder labels
 /// are the only converted content that uses the live app foreground;
 /// ordinary text keeps its IR-resolved color.
-#[derive(Clone, Copy)]
+///
+/// This struct is the conversion-cache fingerprint (issue #74): a
+/// plan-cache hit compares the WHOLE struct against the fingerprint the
+/// cached conversion was built with, so any future convert-time color
+/// input added here invalidates the cached conversion automatically.
+/// `Hsla`'s `PartialEq` (gpui 0.3.0 color.rs) compares every channel with
+/// `total_cmp` — bit-exact, the right semantics for a fingerprint.
+#[derive(Clone, Copy, PartialEq)]
 struct ConvertColors {
     placeholder_text: Hsla,
 }
@@ -5370,20 +5390,66 @@ impl FramePlanKey {
     }
 }
 
-/// The scale-independent half of a resolved placement build. Conversion to
-/// `ProtoNode` deliberately stays outside the cache: it runs with the current
-/// editor colors and creates fresh scroll state for `patch_scroll_handles`.
+/// The scale-independent half of a resolved placement build (issue #58),
+/// plus the cached conversion of that plan (issue #74). The plan carries
+/// no viewport-derived metrics, so both halves are rect-independent; the
+/// only convert-time input that can change under a stable key is the
+/// app-color fingerprint [`ConvertColors`], compared on every hit.
 struct CachedFramePlan {
     plan: NodePlan,
     overlays: Vec<NodePlan>,
+    /// Planning-phase diagnostics only (recorded before conversion ran).
+    /// Stored exactly once per entry; the conversion-phase diagnostics
+    /// live in [`CachedConversion::diags`] (issue #74 review dedupe).
+    diags: super::diagnostics::RenderDiagnostics,
+    /// The PRE-patch converted subtree for one color fingerprint.
+    /// `patch_scroll_handles` mutates `ProtoNode` in place, so every
+    /// frame clones this content and patches the clone — exactly what
+    /// the uncached path patches fresh conversion output. Which mutable
+    /// state the clone shares with this cached original (issue #74
+    /// review): scroll `handle` and `owner` are REPLACED on the clone by
+    /// `patch_scroll_handles` (this copy keeps its conversion-time
+    /// values, never written through); scroll `metrics` `Rc`s WOULD be
+    /// shared by the derived `Clone`, so `patch_scroll_handles` assigns
+    /// FRESH metrics to the tree node every frame before aliasing them
+    /// into the registry entry — this copy's metrics stay pristine
+    /// conversion-time defaults. No other field of the cached subtree
+    /// carries shared mutable state.
+    converted: Option<CachedConversion>,
+}
+
+/// The conversion half of a cached resolved-placement build (issue #74):
+/// the `ProtoNode` subtree [`convert_frame_plan`] produced for one
+/// [`ConvertColors`] fingerprint, plus the CONVERSION-PHASE diagnostics
+/// only (the delta `convert_frame_plan` appended). The planning
+/// diagnostics are stored once in [`CachedFramePlan::diags`]; a
+/// fingerprint-fresh hit merges the two, reproducing the miss's
+/// diagnostics 1:1 (issue #74 review dedupe).
+struct CachedConversion {
+    colors: ConvertColors,
+    content: Vec<ProtoNode>,
     diags: super::diagnostics::RenderDiagnostics,
 }
 
-/// GPUI-side frame-plan cache (issue #58). `live_update::RenderCache` stays
-/// free of GPUI and canvas types; this owner holds the actual plans and uses
-/// the project generation/content revision that the live bridge maintains as
-/// the invalidation boundary. Changing either boundary clears every entry, so
-/// old revisions cannot accumulate or serve stale content.
+/// GPUI-side frame-plan cache (issues #58, #74). `live_update::RenderCache`
+/// stays free of GPUI and canvas types; this owner holds the actual plans
+/// and uses the project generation/content revision that the live bridge
+/// maintains as the invalidation boundary. Changing either boundary
+/// clears every entry, so old revisions cannot accumulate or serve stale
+/// content. Each entry holds BOTH halves of a resolved-placement build:
+/// the scale-independent plan (issue #58) and, since issue #74, the
+/// converted `ProtoNode` subtree for one [`ConvertColors`] fingerprint,
+/// invalidated on hit by fingerprint comparison (editor-color changes
+/// bypass the live bridge with no revision bump).
+///
+/// GROWTH CONTRACT (issue #74 review): entries accumulate per
+/// (board_path, frame, placement) within one (generation,
+/// content_revision) boundary with NO eviction — a boundary change is
+/// the only clear. Each entry now also holds a full converted subtree
+/// plus the dead conversion-time `ScrollHandle`/`OwnerHitState`/
+/// metrics `Rc`s of each scroller (replaced per frame on the clones,
+/// never written through). An entry cap is a deferred open point, not
+/// implemented now.
 #[derive(Default)]
 pub(crate) struct FramePlanCache {
     boundary: Option<(u64, u64)>,
@@ -5406,6 +5472,11 @@ impl FramePlanCache {
     fn get(&mut self, key: &FramePlanKey) -> Option<&CachedFramePlan> {
         self.sync(key.generation, key.content_revision);
         self.entries.get(key)
+    }
+
+    fn get_mut(&mut self, key: &FramePlanKey) -> Option<&mut CachedFramePlan> {
+        self.sync(key.generation, key.content_revision);
+        self.entries.get_mut(key)
     }
 
     fn insert(&mut self, key: FramePlanKey, entry: CachedFramePlan) {
@@ -5451,9 +5522,13 @@ fn build_placement(
     build_placement_impl(project, id_prefix, placement, rect, colors, None)
 }
 
-/// Resolved placements may reuse the cached scale-independent plan. The
-/// caller supplies the key, which carries the project generation, content
-/// revision, board, frame and placement identity (issue #58).
+/// Resolved placements may reuse the cached scale-independent plan and,
+/// when the app-color fingerprint matches, the cached conversion too
+/// (issues #58, #74). The caller supplies the key, which carries the
+/// project generation, content revision, board, frame and placement
+/// identity; editor-color (app-appearance) changes bypass that key with no
+/// revision bump, so the [`ConvertColors`] fingerprint comparison on a hit
+/// is the conversion cache's only invalidation for them.
 fn build_placement_impl(
     project: &LoadedProject,
     id_prefix: &str,
@@ -5475,14 +5550,62 @@ fn build_placement_impl(
         (true, Some(frame)) => {
             if let Some((cache, key)) = cache.as_mut() {
                 if let Some(cached) = cache.get(key) {
+                    let convert_colors = ConvertColors {
+                        placeholder_text: colors.foreground,
+                    };
+                    // Fingerprint-fresh hit: serve the cached conversion.
+                    // The clone is wrapped and patched per frame by the
+                    // caller exactly like freshly converted content (issue
+                    // #74). The served diagnostics merge the single stored
+                    // planning list with the single stored conversion
+                    // delta, reproducing the miss's list 1:1.
+                    let fresh = match &cached.converted {
+                        Some(converted) if converted.colors == convert_colors => {
+                            let mut diags = cached.diags.clone();
+                            for d in converted.diags.items() {
+                                diags.push(d.clone());
+                            }
+                            Some((converted.content.clone(), diags))
+                        }
+                        _ => None,
+                    };
+                    if let Some((content, diags)) = fresh {
+                        return PlacementBuild {
+                            node: ProtoNode::Box(placement_proto_box(
+                                id_prefix, rect, fill, colors, content,
+                            )),
+                            diags,
+                        };
+                    }
+                    // Stale fingerprint (editor colors changed under a
+                    // stable key): re-convert against the cached plan with
+                    // the current colors — planning stays cached — and
+                    // refresh the entry's conversion. Conversion runs
+                    // against a fresh collector so the entry stores the
+                    // planning list and the conversion delta exactly once
+                    // each (issue #74 review dedupe).
                     let mut diags = cached.diags.clone();
+                    let mut conversion_diags = super::diagnostics::RenderDiagnostics::new();
                     let content = convert_frame_plan(
                         id_prefix,
                         &cached.plan,
                         &cached.overlays,
                         colors,
-                        &mut diags,
+                        &mut conversion_diags,
                     );
+                    for d in conversion_diags.items() {
+                        diags.push(d.clone());
+                    }
+                    let refreshed = CachedConversion {
+                        colors: convert_colors,
+                        content: content.clone(),
+                        diags: conversion_diags,
+                    };
+                    // Every use of `cached` above is done, so its borrow
+                    // has ended and the entry can be mutated here.
+                    if let Some(entry) = cache.get_mut(key) {
+                        entry.converted = Some(refreshed);
+                    }
                     return PlacementBuild {
                         node: ProtoNode::Box(placement_proto_box(
                             id_prefix, rect, fill, colors, content,
@@ -5514,7 +5637,16 @@ fn build_placement_impl(
             // non-overlay content (paint order is tree order).
             let (plan, overlays) = hoist_overlays(plan);
             let planning_diags = diags.clone();
-            let content = convert_frame_plan(id_prefix, &plan, &overlays, colors, &mut diags);
+            // Convert against a fresh collector so the entry stores the
+            // planning list and the conversion delta exactly once each
+            // (issue #74 review dedupe); the returned build diagnostics
+            // merge them in record order, as before.
+            let mut conversion_diags = super::diagnostics::RenderDiagnostics::new();
+            let content =
+                convert_frame_plan(id_prefix, &plan, &overlays, colors, &mut conversion_diags);
+            for d in conversion_diags.items() {
+                diags.push(d.clone());
+            }
             if let Some((cache, key)) = cache.as_mut() {
                 cache.insert(
                     key.clone(),
@@ -5522,6 +5654,13 @@ fn build_placement_impl(
                         plan,
                         overlays,
                         diags: planning_diags,
+                        converted: Some(CachedConversion {
+                            colors: ConvertColors {
+                                placeholder_text: colors.foreground,
+                            },
+                            content: content.clone(),
+                            diags: conversion_diags,
+                        }),
                     },
                 );
             }
@@ -5542,10 +5681,17 @@ fn build_placement_impl(
 }
 
 /// Convert a resolved frame plan and its hoisted overlays into placement
-/// content. This runs on both cache misses and hits, always with the current
-/// editor colors; only evaluation/planning is cached (issue #58). The
-/// defensive root-conversion diagnostic remains local to this call and is
-/// therefore never hidden by a cached plan.
+/// content. Since issue #74 this runs only on cache misses and on hits
+/// whose [`ConvertColors`] fingerprint no longer matches the cached
+/// conversion; a fingerprint-fresh hit clones the cached subtree instead
+/// (the caller patches the clone per frame — scroll handle/owner are
+/// replaced on the clone and metrics are re-created fresh, so the cached
+/// original keeps its pristine conversion-time state; see
+/// [`CachedFramePlan::converted`]). Evaluation/planning stays cached
+/// independently (issue #58). The defensive root-conversion diagnostic
+/// remains local to this call and is therefore never hidden by a cached
+/// plan; call sites pass a fresh collector and merge it after the
+/// planning diagnostics (issue #74 review dedupe).
 fn convert_frame_plan(
     id_prefix: &str,
     plan: &NodePlan,
@@ -5553,6 +5699,8 @@ fn convert_frame_plan(
     colors: &ColorTokens,
     diags: &mut super::diagnostics::RenderDiagnostics,
 ) -> Vec<ProtoNode> {
+    #[cfg(test)]
+    FRAME_CONVERT_CALLS.with(|c| c.set(c.get() + 1));
     let overlay_nodes: Vec<ProtoNode> = overlays
         .iter()
         .filter_map(|overlay| {
@@ -5992,8 +6140,12 @@ pub fn prototype_content(
 }
 
 /// Production board-content entry with the project-owned frame-plan cache
-/// (issue #58) and the view-owned shaping cache (issue #61).
-/// `content_revision` is the live bridge's invalidation boundary.
+/// (issues #58, #74: each entry holds the scale-independent plan AND the
+/// converted subtree for one app-color fingerprint, served on hit when
+/// the fingerprint matches) and the view-owned shaping cache (issue #61).
+/// `content_revision` is the live bridge's invalidation boundary for
+/// planning; editor-color changes invalidate only the cached conversion,
+/// via the fingerprint comparison on hit.
 /// `culling_viewport` uses the same shifted, unscaled logical space as
 /// `rects`; `None` keeps the path unculled. `shaping_cache` is lent into
 /// the built canvas so shaped lines survive across frames (the element is
@@ -6312,6 +6464,23 @@ fn patch_scroll_handles(
                 // ever becomes dynamic.
                 entry.mode = scroll.mode;
                 entry.placement_id = placement_id.to_string();
+                // Issue #74 review: `ProtoScroll`'s derived `Clone` SHARES
+                // the metrics `Rc`s, so a conversion-cache hit's cloned
+                // subtree would alias the cached original's metrics and
+                // every prepaint publish would write through into the
+                // cached copy. Pre-#74 every frame carried freshly
+                // converted (default) metrics; restore that exactly by
+                // assigning FRESH metrics to the tree node every frame
+                // BEFORE aliasing them into the registry entry. The
+                // cached original keeps its pristine conversion-time
+                // `Rc`s; the entry, this frame's tree and the native
+                // scrollbar handle share the fresh `Rc`s, so the prepaint
+                // publish stays visible to every reader. Nothing reads
+                // metric VALUES between build and prepaint (the scrollbar
+                // handle reads them in its own prepaint, after this
+                // scroller's publish), so the fresh defaults are never
+                // observed stale.
+                scroll.metrics = CustomScrollMetrics::default();
                 entry.custom_metrics = Some(scroll.metrics.clone());
                 scroll.handle = entry.handle.clone();
                 scroll.owner = entry.owner.clone();
@@ -11030,6 +11199,7 @@ mod tests {
         let colors = ColorTokens::light();
         let mut cache = FramePlanCache::new();
         let calls = || FRAME_PLAN_CALLS.with(|c| c.get());
+        let convert_calls = || FRAME_CONVERT_CALLS.with(|c| c.get());
         let build = |project: &LoadedProject,
                      rect: &PlacementRect,
                      cache: &mut FramePlanCache,
@@ -11064,34 +11234,47 @@ mod tests {
         };
 
         let before = calls();
+        let convert_before = convert_calls();
         let first = build(&project, &rect, &mut cache, 7, 11);
         assert_eq!(calls(), before + 1, "first build must plan");
+        assert_eq!(
+            convert_calls(),
+            convert_before + 1,
+            "first build must convert"
+        );
 
-        // Pan/zoom changes the placement rect, not the scale-independent
-        // plan key. The hit must still convert with the current geometry.
-        let mut panned_zoomed = rect.clone();
-        panned_zoomed.x += 37.0;
-        panned_zoomed.y -= 19.0;
-        panned_zoomed.w *= 1.25;
-        panned_zoomed.h *= 1.25;
-        let second = build(&project, &panned_zoomed, &mut cache, 7, 11);
+        // Under a stable key production only ever varies the rect's x/y
+        // (pan, via the hook's shifted_rects): w/h derive from the
+        // placement/frame viewport, which is content-revision-scoped, so
+        // zoom never changes logical rect geometry. The w/h mutation
+        // below is therefore a deliberate SYNTHETIC stress, not a
+        // production scenario: it pins that the hit serves the cached
+        // conversion regardless of rect geometry (converted content is
+        // rect-independent by construction — convert_frame_plan takes no
+        // rect), while the placement box wrap still uses the current
+        // rect. The hit must not re-run convert_frame_plan (issue #74).
+        let mut varied_rect = rect.clone();
+        varied_rect.x += 37.0;
+        varied_rect.y -= 19.0;
+        varied_rect.w *= 1.25;
+        varied_rect.h *= 1.25;
+        let second = build(&project, &varied_rect, &mut cache, 7, 11);
         assert_eq!(
             calls(),
             before + 1,
-            "pan/zoom with the same key must hit the plan cache"
+            "varied rect geometry with the same key must hit the plan cache"
+        );
+        assert_eq!(
+            convert_calls(),
+            convert_before + 1,
+            "varied rect geometry with the same key and colors must not re-convert"
         );
         assert_eq!(paths(&first), paths(&second), "hit must preserve content");
         let ProtoNode::Box(second_box) = &second.node else {
             panic!("placement node must be a box")
         };
-        assert_eq!(
-            second_box.style.inset.left,
-            Length::from(px(panned_zoomed.x))
-        );
-        assert_eq!(
-            second_box.style.size.width,
-            Length::from(px(panned_zoomed.w))
-        );
+        assert_eq!(second_box.style.inset.left, Length::from(px(varied_rect.x)));
+        assert_eq!(second_box.style.size.width, Length::from(px(varied_rect.w)));
         assert_eq!(cache.len(), 1);
 
         // A content change without a revision bump is outside the contract;
@@ -11107,6 +11290,11 @@ mod tests {
         }
         let third = build(&project, &rect, &mut cache, 7, 12);
         assert_eq!(calls(), before + 2, "a new content revision must miss");
+        assert_eq!(
+            convert_calls(),
+            convert_before + 2,
+            "a new content revision must re-convert"
+        );
         assert!(
             paths(&third)
                 .iter()
@@ -11117,7 +11305,466 @@ mod tests {
 
         let _fourth = build(&project, &rect, &mut cache, 8, 12);
         assert_eq!(calls(), before + 3, "a new project generation must miss");
+        assert_eq!(
+            convert_calls(),
+            convert_before + 3,
+            "a new project generation must re-convert"
+        );
         assert_eq!(cache.len(), 1, "old generation entries must be cleared");
+    }
+
+    #[test]
+    fn build_placement_conversion_cache_invalidates_on_editor_color_change() {
+        // Issue #74: app-appearance (editor-color) changes bypass the live
+        // bridge, so no content_revision bump marks them; the ConvertColors
+        // fingerprint comparison on a plan-cache hit is the conversion
+        // cache's only invalidation for them. Building the same key under
+        // light then dark tokens must re-convert (FRAME_CONVERT_CALLS
+        // increments) WITHOUT re-planning (FRAME_PLAN_CALLS unchanged), and
+        // the placeholder label color must follow the new foreground.
+        fn placeholder_texts<'a>(node: &'a ProtoNode, out: &mut Vec<&'a ProtoText>) {
+            // Mirrors prototype_content_placeholder_labels_use_the_app_foreground:
+            // placeholder boxes carry a transparent dashed border and their
+            // label is a direct text child.
+            match node {
+                ProtoNode::Box(b) => {
+                    let placeholder = b.border.as_ref().is_some_and(|border| {
+                        border.color.is_transparent()
+                            && border.style == gpui_kit::BorderStyle::Dashed
+                    });
+                    if placeholder {
+                        for child in &b.children {
+                            if let ProtoNode::Text(text) = child {
+                                out.push(text);
+                            }
+                        }
+                    }
+                    for child in &b.children {
+                        placeholder_texts(child, out);
+                    }
+                }
+                ProtoNode::Group(group) => {
+                    for child in &group.children {
+                        placeholder_texts(child, out);
+                    }
+                }
+                ProtoNode::Text(_) | ProtoNode::Chrome(_) | ProtoNode::Image(_) => {}
+            }
+        }
+
+        let project = example_project("component_catalog_proto");
+        let board = board_of(&project, "catalog.board.json");
+        let placement = board.frames[0].clone();
+        let rects = super::super::board_canvas::placement_rects(&project.workspace, board);
+        let rect = rects[0].clone();
+        let mut cache = FramePlanCache::new();
+        let plan_calls = || FRAME_PLAN_CALLS.with(|c| c.get());
+        let convert_calls = || FRAME_CONVERT_CALLS.with(|c| c.get());
+        let build = |colors: &ColorTokens, cache: &mut FramePlanCache| {
+            let key =
+                FramePlanKey::new(7, 11, "catalog.board.json", &placement.frame, &placement.id);
+            let id_prefix = placement_id_prefix(7, "catalog.board.json", &placement.id);
+            build_placement_impl(
+                &project,
+                &id_prefix,
+                &placement,
+                &rect,
+                colors,
+                Some((cache, key)),
+            )
+        };
+
+        let light = ColorTokens::light();
+        let dark = ColorTokens::dark();
+        assert_ne!(
+            light.foreground, dark.foreground,
+            "the test needs distinct light/dark foregrounds"
+        );
+
+        let plan_before = plan_calls();
+        let convert_before = convert_calls();
+        let first = build(&light, &mut cache);
+        assert_eq!(plan_calls(), plan_before + 1, "first build must plan");
+        assert_eq!(
+            convert_calls(),
+            convert_before + 1,
+            "first build must convert"
+        );
+        let mut first_texts = Vec::new();
+        placeholder_texts(&first.node, &mut first_texts);
+        assert!(
+            !first_texts.is_empty(),
+            "fixture must contain unsupported-node placeholders"
+        );
+        for text in &first_texts {
+            assert_eq!(text.color, light.foreground, "path: {}", text.path);
+        }
+
+        // Same key, new editor colors: the fingerprint mismatch invalidates
+        // the CONVERSION only — planning stays cached.
+        let second = build(&dark, &mut cache);
+        assert_eq!(
+            plan_calls(),
+            plan_before + 1,
+            "an editor-color change must not re-plan"
+        );
+        assert_eq!(
+            convert_calls(),
+            convert_before + 2,
+            "an editor-color change must re-convert"
+        );
+        let mut second_texts = Vec::new();
+        placeholder_texts(&second.node, &mut second_texts);
+        assert_eq!(second_texts.len(), first_texts.len());
+        for text in &second_texts {
+            assert_eq!(text.color, dark.foreground, "path: {}", text.path);
+        }
+
+        // The entry holds ONE conversion per key: switching back to light
+        // mismatches the (now dark) fingerprint and re-converts again.
+        let third = build(&light, &mut cache);
+        assert_eq!(plan_calls(), plan_before + 1);
+        assert_eq!(
+            convert_calls(),
+            convert_before + 3,
+            "a fingerprint mismatch must re-convert in both directions"
+        );
+        let mut third_texts = Vec::new();
+        placeholder_texts(&third.node, &mut third_texts);
+        for text in &third_texts {
+            assert_eq!(text.color, light.foreground, "path: {}", text.path);
+        }
+    }
+
+    #[test]
+    fn conversion_cache_hit_patches_the_clone_and_never_the_cached_content() {
+        // Issue #74: patch_scroll_handles mutates ProtoNode in place, so a
+        // conversion-cache hit must clone the cached PRE-patch subtree and
+        // patch the clone. Two builds under one key against ONE retained
+        // ScrollRegistry (like the production view owns, mod.rs) must share
+        // the registry entries' owner/handle (Rc::ptr_eq), and the cached
+        // entry's stored content must remain unpatched by both passes —
+        // including the metrics Rcs, which the derived Clone would
+        // otherwise share (issue #74 review: patch_scroll_handles assigns
+        // fresh metrics to the tree node every frame).
+        fn scrolls_of<'a>(node: &'a ProtoNode, out: &mut Vec<&'a ProtoScroll>) {
+            match node {
+                ProtoNode::Box(b) => {
+                    if let Some(scroll) = &b.scroll {
+                        out.push(scroll);
+                    }
+                    for child in &b.children {
+                        scrolls_of(child, out);
+                    }
+                }
+                ProtoNode::Group(g) => {
+                    for child in &g.children {
+                        scrolls_of(child, out);
+                    }
+                }
+                ProtoNode::Text(_) | ProtoNode::Chrome(_) | ProtoNode::Image(_) => {}
+            }
+        }
+
+        let project = example_project("component_catalog_proto");
+        let board = board_of(&project, "catalog.board.json");
+        let placement = board.frames[0].clone();
+        let rects = super::super::board_canvas::placement_rects(&project.workspace, board);
+        let rect = rects[0].clone();
+        let colors = ColorTokens::light();
+        let mut cache = FramePlanCache::new();
+        let key = FramePlanKey::new(7, 11, "catalog.board.json", &placement.frame, &placement.id);
+        let id_prefix = placement_id_prefix(7, "catalog.board.json", &placement.id);
+
+        // One retained registry across both builds.
+        let mut entries: std::collections::HashMap<String, FrameScrollEntry> =
+            std::collections::HashMap::new();
+        let owner_counter = Rc::new(Cell::new(0));
+        let build =
+            |cache: &mut FramePlanCache,
+             entries: &mut std::collections::HashMap<String, FrameScrollEntry>| {
+                let mut build = build_placement_impl(
+                    &project,
+                    &id_prefix,
+                    &placement,
+                    &rect,
+                    &colors,
+                    Some((cache, key.clone())),
+                );
+                let mut registry = ScrollRegistry {
+                    entries,
+                    board_path: "catalog.board.json",
+                    owner_counter: owner_counter.clone(),
+                };
+                patch_scroll_handles(&mut build.node, &mut registry, &placement.id);
+                build
+            };
+
+        let convert_before = FRAME_CONVERT_CALLS.with(|c| c.get());
+        let first = build(&mut cache, &mut entries);
+        let second = build(&mut cache, &mut entries);
+        assert_eq!(
+            FRAME_CONVERT_CALLS.with(|c| c.get()),
+            convert_before + 1,
+            "the second build must hit the conversion cache"
+        );
+        assert!(
+            !entries.is_empty(),
+            "catalog fixture must contain scrollers"
+        );
+
+        let mut first_scrolls = Vec::new();
+        scrolls_of(&first.node, &mut first_scrolls);
+        let mut second_scrolls = Vec::new();
+        scrolls_of(&second.node, &mut second_scrolls);
+        assert!(!first_scrolls.is_empty());
+        assert_eq!(first_scrolls.len(), second_scrolls.len());
+
+        // Both patched trees share the registry entries' retained state.
+        for (first_scroll, second_scroll) in first_scrolls.iter().zip(second_scrolls.iter()) {
+            let entry = entries
+                .get(&first_scroll.registry_key)
+                .expect("registry entry");
+            assert!(Rc::ptr_eq(&first_scroll.owner, &entry.owner));
+            assert!(Rc::ptr_eq(&second_scroll.owner, &entry.owner));
+            assert!(Rc::ptr_eq(&first_scroll.owner, &second_scroll.owner));
+            // Issue #74 review: patch_scroll_handles assigns FRESH metrics
+            // Rcs to the tree node every frame, so the two builds' trees
+            // do NOT share metrics Rcs, and the entry aliases the LAST
+            // patch pass's fresh Rcs (last writer wins, as pre-#74).
+            assert!(
+                !Rc::ptr_eq(
+                    &first_scroll.metrics.viewport,
+                    &second_scroll.metrics.viewport
+                ),
+                "each frame's tree must carry fresh metrics Rcs"
+            );
+            let entry_metrics = entry.custom_metrics.as_ref().expect("entry metrics");
+            assert!(Rc::ptr_eq(
+                &entry_metrics.viewport,
+                &second_scroll.metrics.viewport
+            ));
+            assert!(Rc::ptr_eq(
+                &entry_metrics.max_offset,
+                &second_scroll.metrics.max_offset
+            ));
+        }
+
+        // The cached entry's stored content was NOT mutated by either patch
+        // pass: its scrollers still carry the fresh conversion-time
+        // owner/handle/metrics, not the registry's retained ones.
+        let cached = cache.entries.get(&key).expect("cached entry");
+        let converted = cached.converted.as_ref().expect("cached conversion");
+        let mut cached_scrolls = Vec::new();
+        for node in &converted.content {
+            scrolls_of(node, &mut cached_scrolls);
+        }
+        assert_eq!(cached_scrolls.len(), first_scrolls.len());
+        for (cached_scroll, patched_scroll) in cached_scrolls.iter().zip(first_scrolls.iter()) {
+            let entry = entries
+                .get(&cached_scroll.registry_key)
+                .expect("registry entry");
+            assert!(
+                !Rc::ptr_eq(&cached_scroll.owner, &entry.owner),
+                "cached content must keep its conversion-time owner"
+            );
+            assert!(!Rc::ptr_eq(&cached_scroll.owner, &patched_scroll.owner));
+            // Issue #74 review: the derived Clone would SHARE the metrics
+            // Rcs; patch_scroll_handles must have replaced them on the
+            // clone, so the cached original's metrics are different Rcs.
+            assert!(
+                !Rc::ptr_eq(
+                    &cached_scroll.metrics.viewport,
+                    &patched_scroll.metrics.viewport
+                ),
+                "cached content must not share the clone's metrics viewport Rc"
+            );
+            assert!(
+                !Rc::ptr_eq(
+                    &cached_scroll.metrics.max_offset,
+                    &patched_scroll.metrics.max_offset
+                ),
+                "cached content must not share the clone's metrics max_offset Rc"
+            );
+        }
+        // Handle state proves it too: writing through the registry entries
+        // is visible in both patched trees but not in the cached content.
+        for entry in entries.values() {
+            entry.handle.set_offset(point(px(0.0), px(-3.0)));
+        }
+        for patched_scroll in first_scrolls.iter().chain(second_scrolls.iter()) {
+            assert_eq!(patched_scroll.handle.offset().y, px(-3.0));
+        }
+        for cached_scroll in &cached_scrolls {
+            assert_eq!(
+                cached_scroll.handle.offset().y,
+                px(0.0),
+                "cached content must not share the registry handle"
+            );
+        }
+        // Metrics state proves it too (issue #74 review): writing through
+        // the patched clone's metrics — exactly what the scroller prepaint
+        // does every frame — must not be visible in the cached original,
+        // which keeps its pristine conversion-time defaults.
+        for patched_scroll in first_scrolls.iter().chain(second_scrolls.iter()) {
+            *patched_scroll.metrics.viewport.borrow_mut() = logical_rect(1.0, 2.0, 30.0, 40.0);
+            *patched_scroll.metrics.max_offset.borrow_mut() = point(px(5.0), px(6.0));
+        }
+        for cached_scroll in &cached_scrolls {
+            let viewport = cached_scroll.metrics.viewport.borrow();
+            assert_eq!(viewport.origin.x, px(0.0));
+            assert_eq!(viewport.origin.y, px(0.0));
+            assert_eq!(viewport.size.width, px(0.0));
+            assert_eq!(viewport.size.height, px(0.0));
+            let max_offset = cached_scroll.metrics.max_offset.borrow();
+            assert_eq!(max_offset.x, px(0.0));
+            assert_eq!(max_offset.y, px(0.0));
+        }
+    }
+
+    #[test]
+    fn conversion_cache_keeps_two_mounts_of_one_frame_scroll_independent() {
+        // Issue #74 review coverage: the catalog board mounts
+        // catalog.frame.json TWICE (catalog-desktop, catalog-dark). Each
+        // mount has its own FramePlanKey (the placement id is part of the
+        // key) and its own id prefix, so its scrollers get distinct
+        // registry keys and distinct retained state. Building both mounts
+        // through the conversion cache against ONE registry must keep
+        // their scroll state fully independent — on the cold builds and
+        // on cache hits alike.
+        fn scrolls_of<'a>(node: &'a ProtoNode, out: &mut Vec<&'a ProtoScroll>) {
+            match node {
+                ProtoNode::Box(b) => {
+                    if let Some(scroll) = &b.scroll {
+                        out.push(scroll);
+                    }
+                    for child in &b.children {
+                        scrolls_of(child, out);
+                    }
+                }
+                ProtoNode::Group(g) => {
+                    for child in &g.children {
+                        scrolls_of(child, out);
+                    }
+                }
+                ProtoNode::Text(_) | ProtoNode::Chrome(_) | ProtoNode::Image(_) => {}
+            }
+        }
+
+        let project = example_project("component_catalog_proto");
+        let board = board_of(&project, "catalog.board.json");
+        assert_eq!(board.frames.len(), 2, "catalog mounts the frame twice");
+        assert_eq!(
+            board.frames[0].frame, board.frames[1].frame,
+            "both mounts reference the same frame"
+        );
+        let rects = super::super::board_canvas::placement_rects(&project.workspace, board);
+        let colors = ColorTokens::light();
+        let mut cache = FramePlanCache::new();
+        let mut entries: std::collections::HashMap<String, FrameScrollEntry> =
+            std::collections::HashMap::new();
+        let owner_counter = Rc::new(Cell::new(0));
+
+        let build_mount =
+            |index: usize,
+             cache: &mut FramePlanCache,
+             entries: &mut std::collections::HashMap<String, FrameScrollEntry>| {
+                let placement = &board.frames[index];
+                let key =
+                    FramePlanKey::new(7, 11, "catalog.board.json", &placement.frame, &placement.id);
+                let id_prefix = placement_id_prefix(7, "catalog.board.json", &placement.id);
+                let mut build = build_placement_impl(
+                    &project,
+                    &id_prefix,
+                    placement,
+                    &rects[index],
+                    &colors,
+                    Some((cache, key)),
+                );
+                let mut registry = ScrollRegistry {
+                    entries,
+                    board_path: "catalog.board.json",
+                    owner_counter: owner_counter.clone(),
+                };
+                patch_scroll_handles(&mut build.node, &mut registry, &placement.id);
+                build
+            };
+
+        let convert_before = FRAME_CONVERT_CALLS.with(|c| c.get());
+        let first_a = build_mount(0, &mut cache, &mut entries);
+        let first_b = build_mount(1, &mut cache, &mut entries);
+        assert_eq!(
+            FRAME_CONVERT_CALLS.with(|c| c.get()),
+            convert_before + 2,
+            "each mount converts once on its cold build"
+        );
+        assert_eq!(cache.len(), 2, "each mount has its own cache entry");
+
+        let mut scrolls_a = Vec::new();
+        scrolls_of(&first_a.node, &mut scrolls_a);
+        let mut scrolls_b = Vec::new();
+        scrolls_of(&first_b.node, &mut scrolls_b);
+        assert!(
+            !scrolls_a.is_empty() && !scrolls_b.is_empty(),
+            "catalog fixture must have scrollers in both mounts"
+        );
+        assert_eq!(
+            entries.len(),
+            scrolls_a.len() + scrolls_b.len(),
+            "every scroller of both mounts gets a distinct registry entry"
+        );
+        let keys_a: std::collections::HashSet<&str> =
+            scrolls_a.iter().map(|s| s.registry_key.as_str()).collect();
+        let keys_b: std::collections::HashSet<&str> =
+            scrolls_b.iter().map(|s| s.registry_key.as_str()).collect();
+        assert!(
+            keys_a.is_disjoint(&keys_b),
+            "mounts are namespaced per placement id"
+        );
+        for scroll_a in &scrolls_a {
+            for scroll_b in &scrolls_b {
+                assert!(!Rc::ptr_eq(&scroll_a.owner, &scroll_b.owner));
+                assert!(!Rc::ptr_eq(
+                    &scroll_a.metrics.viewport,
+                    &scroll_b.metrics.viewport
+                ));
+            }
+        }
+        // Writing through mount A's retained handles is invisible to mount B.
+        for scroll_a in &scrolls_a {
+            let entry = entries.get(&scroll_a.registry_key).expect("entry");
+            entry.handle.set_offset(point(px(0.0), px(-9.0)));
+        }
+        for scroll_b in &scrolls_b {
+            assert_eq!(scroll_b.handle.offset().y, px(0.0));
+        }
+
+        // Cache hits for both mounts: no re-conversion, and the scroll
+        // state stays independent after re-patching the clones.
+        let second_a = build_mount(0, &mut cache, &mut entries);
+        let second_b = build_mount(1, &mut cache, &mut entries);
+        assert_eq!(
+            FRAME_CONVERT_CALLS.with(|c| c.get()),
+            convert_before + 2,
+            "both mounts hit the conversion cache"
+        );
+        let mut scrolls_a2 = Vec::new();
+        scrolls_of(&second_a.node, &mut scrolls_a2);
+        let mut scrolls_b2 = Vec::new();
+        scrolls_of(&second_b.node, &mut scrolls_b2);
+        for scroll_a in &scrolls_a2 {
+            for scroll_b in &scrolls_b2 {
+                assert!(!Rc::ptr_eq(&scroll_a.owner, &scroll_b.owner));
+            }
+        }
+        // Mount A's retained offset survived its own cache hit...
+        for scroll_a in &scrolls_a2 {
+            assert_eq!(scroll_a.handle.offset().y, px(-9.0));
+        }
+        // ...and never leaked into mount B.
+        for scroll_b in &scrolls_b2 {
+            assert_eq!(scroll_b.handle.offset().y, px(0.0));
+        }
     }
 
     // --- issue #59: placement-level viewport culling (tree-build level) ---
@@ -11298,7 +11945,10 @@ mod tests {
     fn culling_cull_visible_reuses_the_cached_plan() {
         // Issue #59: culling skips the build WITHOUT evicting the plan cache
         // (the key carries no rect/viewport), so a cull->visible transition
-        // converts the SAME cached plan instead of re-planning.
+        // converts the SAME cached plan instead of re-planning. Issue #74:
+        // the same holds for the cached conversion — a culled placement
+        // converts nothing, and a cull->visible transition serves the
+        // cached conversion without re-converting.
         let project = example_project("hello_tabs_proto");
         let board = board_of(&project, "hello.board.json");
         let rects = super::super::board_canvas::placement_rects(&project.workspace, board);
@@ -11306,6 +11956,7 @@ mod tests {
         let mut cache = FramePlanCache::new();
         let shaping_cache = Rc::new(RefCell::new(ShapingCache::new()));
         let calls = || FRAME_PLAN_CALLS.with(|c| c.get());
+        let convert_calls = || FRAME_CONVERT_CALLS.with(|c| c.get());
         let both = PlacementViewport::from_scroll_offset(0.0, 0.0, 2000.0, 2000.0, 1.0);
         let mobile_only = PlacementViewport::from_scroll_offset(0.0, 0.0, 400.0, 900.0, 1.0);
         let build = |viewport: Option<PlacementViewport>, cache: &mut FramePlanCache| {
@@ -11331,8 +11982,14 @@ mod tests {
         };
 
         let before = calls();
+        let convert_before = convert_calls();
         let _ = build(Some(both), &mut cache);
         assert_eq!(calls(), before + 2, "both placements plan initially");
+        assert_eq!(
+            convert_calls(),
+            convert_before + 2,
+            "both placements convert initially"
+        );
         assert_eq!(cache.len(), 2);
         let _ = build(Some(mobile_only), &mut cache);
         assert_eq!(
@@ -11340,9 +11997,19 @@ mod tests {
             before + 2,
             "culling the offscreen one plans nothing"
         );
+        assert_eq!(
+            convert_calls(),
+            convert_before + 2,
+            "a culled placement converts nothing and the visible one hits"
+        );
         assert_eq!(cache.len(), 2, "culling does not evict the cached plan");
         let _ = build(Some(both), &mut cache);
         assert_eq!(calls(), before + 2, "cull->visible reuses the cached plan");
+        assert_eq!(
+            convert_calls(),
+            convert_before + 2,
+            "cull->visible serves the cached conversion without re-converting"
+        );
         assert_eq!(cache.len(), 2);
     }
 
@@ -17637,6 +18304,222 @@ mod tests {
                 assert!(
                     pan_deltas.iter().all(|d| *d == 0),
                     "pan-only frames must not re-shape: {pan_deltas:?}"
+                );
+            })
+            .unwrap();
+        }
+
+        /// Host view for the issue #74 measurement. It drives the REAL
+        /// production entry function `prototype_content_with_cache` every
+        /// frame with view-retained plan cache, scroll entries and shaping
+        /// cache (so the counted per-frame build cost is the full-path
+        /// cost, not a direct builder call), but NOT the production hook
+        /// itself: `culling_viewport` is `None` (nothing is ever culled),
+        /// `player` is `None` (no player chrome), the retained state is
+        /// borrowed as direct fields instead of the hook's `RefCell`
+        /// borrows, and pan is simulated by shifting the rects like the
+        /// hook's `shifted_rects` rather than by a tracked scroll handle.
+        struct ConvertCacheHostView {
+            project: LoadedProject,
+            board_path: String,
+            generation: u64,
+            content_revision: u64,
+            scale: f32,
+            pan_x: f32,
+            pan_y: f32,
+            colors: ColorTokens,
+            plan_cache: FramePlanCache,
+            scroll_entries: std::collections::HashMap<String, FrameScrollEntry>,
+            owner_counter: Rc<Cell<u64>>,
+            shaping_cache: Rc<RefCell<ShapingCache>>,
+        }
+
+        impl gpui_kit::Render for ConvertCacheHostView {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut gpui_kit::Context<Self>,
+            ) -> impl IntoElement {
+                let board = board_of(&self.project, &self.board_path);
+                let rects = super::super::super::board_canvas::placement_rects(
+                    &self.project.workspace,
+                    board,
+                );
+                // Pan simulation: shift the placement rects, like the
+                // production hook's shifted_rects (mod.rs). Zoom is passed
+                // as the scale argument; neither changes the plan key.
+                let shifted: Vec<PlacementRect> = rects
+                    .iter()
+                    .map(|r| PlacementRect {
+                        x: r.x + self.pan_x,
+                        y: r.y + self.pan_y,
+                        ..r.clone()
+                    })
+                    .collect();
+                let mut registry = ScrollRegistry {
+                    entries: &mut self.scroll_entries,
+                    board_path: &self.board_path,
+                    owner_counter: self.owner_counter.clone(),
+                };
+                prototype_content_with_cache(
+                    &self.project,
+                    board,
+                    &self.board_path,
+                    &shifted,
+                    None,
+                    self.scale,
+                    4000.0,
+                    4000.0,
+                    self.generation,
+                    &self.colors,
+                    &mut registry,
+                    None,
+                    &mut self.plan_cache,
+                    self.content_revision,
+                    &self.shaping_cache,
+                )
+            }
+        }
+
+        /// Issue #74 measurement (the driver-window proxy for frame build
+        /// cost — this repo has no frame-time harness): count
+        /// `convert_frame_plan` invocations per frame through the
+        /// FRAME_CONVERT_CALLS counter on a scripted ZOOM sweep and a
+        /// scripted PAN sweep over `examples/component_catalog_proto`
+        /// (>1000 expanded nodes per placement; the board mounts the same
+        /// frame twice), driving the full per-frame build path via
+        /// [`ConvertCacheHostView`] (the real production entry function,
+        /// with the simplifications listed on that struct: no culling
+        /// viewport, no player chrome, direct field borrows). BEFORE
+        /// issue #74 every frame
+        /// re-converted every visible resolved placement (the plan cache
+        /// only saved planning); AFTER, zoom-only and pan-only frames must
+        /// perform ZERO conversions, and a content-revision bump must
+        /// re-convert exactly once per visible placement. The eprintln
+        /// summary is the before/after record for the issue.
+        #[gpui_kit::test]
+        async fn conversion_cache_zoom_and_pan_sweeps_eliminate_repeat_conversion(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            use gpui_kit::test::TestWindowExt as _;
+            let project = example_project("component_catalog_proto");
+            let board = board_of(&project, "catalog.board.json");
+            let rects =
+                super::super::super::board_canvas::placement_rects(&project.workspace, board);
+            // The culling viewport is None, so every resolved placement
+            // builds every frame; these are the "visible" placements.
+            let visible = rects.iter().filter(|r| r.resolved).count();
+            assert_eq!(visible, 2, "catalog board mounts the frame twice");
+
+            cx.update(gpui_kit::init);
+            let (handle, view) = cx
+                .update(move |cx| {
+                    gpui_kit::open_window(
+                        gpui_kit::WindowOptions {
+                            window_bounds: Some(gpui_kit::WindowBounds::Windowed(Bounds::new(
+                                Default::default(),
+                                size(px(800.0), px(600.0)),
+                            ))),
+                            ..Default::default()
+                        },
+                        cx,
+                        move |_window, cx| {
+                            cx.new(|_cx| ConvertCacheHostView {
+                                project,
+                                board_path: "catalog.board.json".to_string(),
+                                generation: 7,
+                                content_revision: 11,
+                                scale: 1.0,
+                                pan_x: 0.0,
+                                pan_y: 0.0,
+                                colors: ColorTokens::light(),
+                                plan_cache: FramePlanCache::new(),
+                                scroll_entries: std::collections::HashMap::new(),
+                                owner_counter: Rc::new(Cell::new(0)),
+                                shaping_cache: Rc::new(RefCell::new(ShapingCache::new())),
+                            })
+                        },
+                    )
+                })
+                .await
+                .expect("open test window");
+            let handle: gpui_kit::AnyWindowHandle = handle.into();
+
+            cx.update_window(handle, |_view, window, cx| {
+                let convert_calls = || FRAME_CONVERT_CALLS.with(|c| c.get());
+                let plan_calls = || FRAME_PLAN_CALLS.with(|c| c.get());
+                // Warmup frames, then measured steady-state frames.
+                window.render_frame(cx);
+                window.render_frame(cx);
+
+                // Scripted zoom sweep: 10 steps of +0.05 from 1.0.
+                let mut zoom_deltas = Vec::new();
+                for step in 1..=10 {
+                    let zoom = 1.0 + step as f32 * 0.05;
+                    view.update(cx, |v, cx| {
+                        v.scale = zoom;
+                        cx.notify();
+                    });
+                    let before = convert_calls();
+                    window.render_frame(cx);
+                    zoom_deltas.push(convert_calls() - before);
+                }
+
+                // Scripted pan sweep: 10 steps of (-40, -30) logical px.
+                let mut pan_deltas = Vec::new();
+                for step in 1..=10 {
+                    view.update(cx, |v, cx| {
+                        v.pan_x = -40.0 * step as f32;
+                        v.pan_y = -30.0 * step as f32;
+                        cx.notify();
+                    });
+                    let before = convert_calls();
+                    window.render_frame(cx);
+                    pan_deltas.push(convert_calls() - before);
+                }
+
+                // Simulated content-revision bump (the live bridge's
+                // invalidation boundary): the boundary sync clears the
+                // cache, so every visible placement re-plans AND
+                // re-converts exactly once. This cold frame also measures
+                // the per-frame conversion cost every frame carried BEFORE
+                // issue #74 (warm frames included).
+                let plan_before = plan_calls();
+                let convert_before = convert_calls();
+                view.update(cx, |v, cx| {
+                    v.content_revision += 1;
+                    cx.notify();
+                });
+                window.render_frame(cx);
+                let revision_plan_delta = plan_calls() - plan_before;
+                let revision_convert_delta = convert_calls() - convert_before;
+
+                eprintln!(
+                    "issue #74 conversion measurement (component_catalog_proto, \
+                     {visible} visible resolved placements per frame): \
+                     BEFORE (pre-#74 contract) every frame re-ran convert_frame_plan \
+                     once per visible placement = {revision_convert_delta} convert calls/frame \
+                     (measured on the cold revision-bump frame); \
+                     AFTER zoom sweep per-frame convert calls = {zoom_deltas:?}, \
+                     pan sweep per-frame convert calls = {pan_deltas:?}, \
+                     revision-bump frame: plan calls = {revision_plan_delta}, \
+                     convert calls = {revision_convert_delta}"
+                );
+                assert!(
+                    zoom_deltas.iter().all(|d| *d == 0),
+                    "zoom-only frames must not re-convert: {zoom_deltas:?}"
+                );
+                assert!(
+                    pan_deltas.iter().all(|d| *d == 0),
+                    "pan-only frames must not re-convert: {pan_deltas:?}"
+                );
+                assert_eq!(
+                    revision_convert_delta, visible,
+                    "a revision bump must re-convert exactly once per visible placement"
+                );
+                assert_eq!(
+                    revision_plan_delta, visible,
+                    "a revision bump must re-plan exactly once per visible placement"
                 );
             })
             .unwrap();

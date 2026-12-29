@@ -604,7 +604,11 @@ pub(crate) struct OwnerHitState {
 /// values are SCREEN px. Cloneable: the `Rc`s are shared between the
 /// registry entry, the canvas tree and the native scrollbar
 /// handle the canvas drives, so one prepaint publish is visible to
-/// every reader without re-registration. Since phase 3 the canvas
+/// every reader without re-registration. `patch_scroll_handles` assigns
+/// FRESH `Rc`s to the canvas tree every frame before sharing them with
+/// the registry entry (issue #74 review), so a conversion-cached subtree
+/// original never shares live metrics `Rc`s with its per-frame clones.
+/// Since phase 3 the canvas
 /// engine is the only writer of these (the native Div emitter is
 /// deleted), which is why the router reads
 /// [`frame_plan::FrameScrollEntry::effective_max_offset`].
@@ -889,9 +893,12 @@ pub struct ProjectState {
     /// Phase 3b-2: bumped on every applied live change; part of the tree
     /// sync key so content changes rebuild the component tree.
     pub(crate) content_revision: u64,
-    /// GPUI-side frame plans cached by generation/content revision (issue
-    /// #58). The render path borrows this behind a `RefCell` because it holds
-    /// `&self`; the live bridge invalidates through `content_revision`.
+    /// GPUI-side frame-plan cache (issues #58, #74): each entry holds the
+    /// scale-independent plan AND the converted subtree for one app-color
+    /// fingerprint. The render path borrows this behind a `RefCell` because
+    /// it holds `&self`; the live bridge invalidates planning through
+    /// `content_revision`, while editor-color changes invalidate only the
+    /// cached conversion via the fingerprint comparison on hit.
     pub(crate) plan_cache: std::cell::RefCell<custom_canvas::FramePlanCache>,
     /// View-owned shaping cache (issue #61), shared into the canvas element
     /// every render by `Rc` clone (the element is rebuilt each frame; the
