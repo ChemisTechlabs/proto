@@ -2831,6 +2831,12 @@ pub struct PaintedImage {
 /// are NOT included; `total - (build + request_layout + prepaint +
 /// paint)` is reported as a derived "other" bucket (GPUI-internal
 /// outer-tree layout, hit-testing, scene finalization, arena clear).
+///
+/// Sub-split (issue #76 decision gate): [`FramePhaseTimes::compute_layout`]
+/// records the `window.compute_layout` (taffy) share INSIDE the
+/// prepaint phase — prepaint = compute_layout + the `prepaint_tree`
+/// walk. It is a SUB-SPLIT of `prepaint`, not an additional phase, so
+/// the derived "other" bucket math above is unchanged.
 // Fields are read only by the driver-gated window tests; allow dead_code
 // everywhere else (non-test builds and plain-`gui` test builds), the
 // same pattern as `PaintedImage`.
@@ -2847,8 +2853,17 @@ pub struct FramePhaseTimes {
     /// element's own layout request.
     pub request_layout: Duration,
     /// [`CustomCanvas::prepaint`]: `compute_layout` plus the
-    /// `prepaint_tree` walk.
+    /// `prepaint_tree` walk. The `compute_layout` share of this phase
+    /// is recorded separately in [`FramePhaseTimes::compute_layout`]
+    /// (a sub-split, not an additional phase).
     pub prepaint: Duration,
+    /// SUB-SPLIT of the [`FramePhaseTimes::prepaint`] phase (issue #76
+    /// decision gate): the `window.compute_layout` (taffy) share only.
+    /// `prepaint` = `compute_layout` + the `prepaint_tree` walk; this
+    /// field is NOT an additional phase and is NOT added to the
+    /// derived "other" bucket math (`total - (build + request_layout +
+    /// prepaint + paint)`), which is unchanged.
+    pub compute_layout: Duration,
     /// [`CustomCanvas::paint`]: the `paint_tree` walk (scene emission).
     pub paint: Duration,
     /// Whole frame around `window.render_frame`, measured by the test.
@@ -3009,6 +3024,20 @@ impl Probe {
         }
         if let Some(entry) = self.frame_times.borrow_mut().last_mut() {
             entry.prepaint = elapsed;
+        }
+    }
+
+    /// Fill the compute_layout sub-split of the prepaint phase of the
+    /// current (last) frame-time entry (issue #76). Same pattern and
+    /// stale-entry failure mode as [`Probe::record_prepaint_time`]
+    /// (see [`Probe::record_request_layout_time`]); the borrow is
+    /// scoped inside this call, never held across frames.
+    fn record_compute_layout_time(&self, elapsed: Duration) {
+        if !self.record_frame_times.get() {
+            return;
+        }
+        if let Some(entry) = self.frame_times.borrow_mut().last_mut() {
+            entry.compute_layout = elapsed;
         }
     }
 
@@ -3623,6 +3652,15 @@ impl Element for CustomCanvas {
         }
         // Compute the logical (unscaled) layout tree once per frame and
         // read back the logical bounds of every node.
+        // Issue #76: sub-split clock for the compute_layout (taffy)
+        // share of the prepaint phase — same guarded ordering as the
+        // phase clocks (probe presence -> record flag -> Instant::now),
+        // so production executes zero clock reads.
+        let compute_layout_start = self
+            .probe
+            .as_ref()
+            .filter(|probe| probe.record_frame_times.get())
+            .map(|_| Instant::now());
         window.compute_layout(
             request_layout.logical_root,
             size(
@@ -3631,6 +3669,9 @@ impl Element for CustomCanvas {
             ),
             cx,
         );
+        if let (Some(probe), Some(start)) = (&self.probe, compute_layout_start) {
+            probe.record_compute_layout_time(start.elapsed());
+        }
         let root_origin = window.layout_bounds(request_layout.logical_root).origin;
         let element_origin = bounds.origin;
         let scale = self.scale;
@@ -20260,7 +20301,9 @@ mod tests {
         /// Issue #78 frame-time measurement harness: per-frame
         /// WALL-CLOCK times on scripted zoom/pan sweeps over
         /// `examples/component_catalog_proto`, with a phase breakdown
-        /// (build / request_layout / prepaint / paint / total) recorded
+        /// (build / request_layout / prepaint / paint / total, plus the
+        /// compute_layout sub-split of prepaint since issue #76)
+        /// recorded
         /// through the Probe's `frame_times`. All prior perf work
         /// (#58-#62, #74) is evidenced by call counters; this harness is
         /// the wall-clock correlate, feeding #76/#77.
@@ -20346,6 +20389,7 @@ mod tests {
                 build_med: u128,
                 request_layout_med: u128,
                 prepaint_med: u128,
+                compute_layout_med: u128,
                 paint_med: u128,
                 other_med: u128,
                 total_med: u128,
@@ -20410,7 +20454,9 @@ mod tests {
                     let totals = phase_us(|s| s.total);
                     // Derived "other" bucket: total minus the sum of the
                     // instrumented phases (GPUI-internal work outside
-                    // the canvas element and the build call).
+                    // the canvas element and the build call). The
+                    // compute_layout sub-split of prepaint is NOT added
+                    // here — prepaint already contains it.
                     let others: Vec<u128> = samples
                         .iter()
                         .map(|s| {
@@ -20427,6 +20473,7 @@ mod tests {
                         build_med: median_us(&phase_us(|s| s.build)),
                         request_layout_med: median_us(&phase_us(|s| s.request_layout)),
                         prepaint_med: median_us(&phase_us(|s| s.prepaint)),
+                        compute_layout_med: median_us(&phase_us(|s| s.compute_layout)),
                         paint_med: median_us(&phase_us(|s| s.paint)),
                         other_med: median_us(&others),
                         total_med: median_us(&totals),
@@ -20441,7 +20488,8 @@ mod tests {
                     eprintln!(
                         "issue #78 frame-time measurement (component_catalog_proto): {}: \
                          median total = {} ms [min {} / p90 {} / max {}], median build = {} ms, \
-                         request_layout = {} ms, prepaint = {} ms, paint = {} ms, \
+                         request_layout = {} ms, prepaint = {} ms (of which compute_layout = {} ms), \
+                         paint = {} ms, \
                          other (derived) = {} ms, median shape_text calls/frame = {}",
                         s.label,
                         ms(s.total_med),
@@ -20451,6 +20499,7 @@ mod tests {
                         ms(s.build_med),
                         ms(s.request_layout_med),
                         ms(s.prepaint_med),
+                        ms(s.compute_layout_med),
                         ms(s.paint_med),
                         ms(s.other_med),
                         s.shape_med,
