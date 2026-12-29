@@ -6,7 +6,7 @@ Using AI (i.e., LLMs) as tools for coding is welcome. A high bar is held for all
 
 Issues, pull requests, comments, discussions, releases and other artifacts created on GitHub or other hosts may be drafted with AI assistance, provided the artifact carries an AI-authorship disclosure note as its **first line**, written as a Markdown block quote (the line starts with `>`), in the strict format below, with every field filled in:
 
-> **AI-authorship disclosure:** this {artifact} was drafted by **{agent}** (model `{model}`) and **supervised, reviewed and approved by @{human}**, who takes responsibility for its content per [AI_POLICY.md](https://github.com/ChemisTechlabs/proto/blob/main/AI_POLICY.md).
+> **AI-authorship disclosure:** this {artifact} was drafted by **{agent}** (model `{model}`) and **supervised, reviewed and approved by @{human}**, who takes responsibility for its content per [AI_POLICY.md](https://tangled.org/chemis.tech/proto/blob/main/AI_POLICY.md).
 
 The fields are:
 

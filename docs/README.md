@@ -1,7 +1,7 @@
 # proto docs — wiki index
 
 Reading order. Tasks tracked in
-[issue tracker](https://github.com/ChemisTechlabs/proto/issues).
+[issue tracker](https://tangled.org/chemis.tech/proto/issues).
 
 IR reference (tasks #1, #2):
 

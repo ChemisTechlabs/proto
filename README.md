@@ -67,4 +67,4 @@ instead of opening a window.
 Read [AGENTS.md](AGENTS.md) for project rules and [AI_POLICY.md](AI_POLICY.md)
 for AI contribution policy before changing anything in this repository. Tasks
 and work items tracked in
-[issue tracker](https://github.com/ChemisTechlabs/proto/issues).
+[issue tracker](https://tangled.org/chemis.tech/proto/issues).
