@@ -353,6 +353,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use gpui_kit::base::{Scrollbar, ScrollbarAxis, ScrollbarHandle, ScrollbarMode};
 use gpui_kit::component::ColorTokens;
@@ -2811,6 +2812,49 @@ pub struct PaintedImage {
     pub clip: Bounds<Pixels>,
 }
 
+/// Wall-clock phase times for one frame, recorded by the issue #78
+/// frame-time measurement harness (the driver-gated
+/// `frame_time_zoom_and_pan_sweeps` window test). One entry per frame:
+/// opened by the harness host view's `render` with the BUILD phase (the
+/// host render's content-construction region runs inside the view
+/// render, before the canvas element's own phases, so it is timed
+/// there — zero production footprint), then filled in by the
+/// [`CustomCanvas`] Element methods at
+/// their exit, with `total` written by the test around
+/// `window.render_frame`.
+///
+/// Fidelity: `total` covers the synchronous CPU-side frame
+/// (`TestWindowExt::render_frame` = `refresh` + `draw` + arena clear:
+/// view render, layout request, `compute_layout`, prepaint, paint
+/// emission into the scene). The headless test window never submits the
+/// scene to a renderer, so GPU rasterization, compositing and present
+/// are NOT included; `total - (build + request_layout + prepaint +
+/// paint)` is reported as a derived "other" bucket (GPUI-internal
+/// outer-tree layout, hit-testing, scene finalization, arena clear).
+// Fields are read only by the driver-gated window tests; allow dead_code
+// everywhere else (non-test builds and plain-`gui` test builds), the
+// same pattern as `PaintedImage`.
+#[cfg_attr(not(all(test, feature = "driver")), allow(dead_code))]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FramePhaseTimes {
+    /// Host-view render timed region: the board lookup (`board_of`),
+    /// `placement_rects`, `ScrollRegistry` construction and the content
+    /// build call (`prototype_content_with_cache` / `prototype_content`)
+    /// — everything the harness host's `render` does before returning
+    /// the element tree, not just the build call itself.
+    pub build: Duration,
+    /// [`CustomCanvas::request_layout`]: `build_logical_tree` plus the
+    /// element's own layout request.
+    pub request_layout: Duration,
+    /// [`CustomCanvas::prepaint`]: `compute_layout` plus the
+    /// `prepaint_tree` walk.
+    pub prepaint: Duration,
+    /// [`CustomCanvas::paint`]: the `paint_tree` walk (scene emission).
+    pub paint: Duration,
+    /// Whole frame around `window.render_frame`, measured by the test.
+    pub total: Duration,
+}
+
 /// Shared observation state for tests: measurement-count instrumentation
 /// and the hitboxes/screen rects emitted during prepaint.
 ///
@@ -2902,6 +2946,82 @@ pub struct Probe {
     /// Visible a11y labels from the last prepaint, including their
     /// mask-clipped logical screen bounds for geometry assertions.
     a11y_labels: RefCell<Vec<A11yLabel>>,
+    /// Per-frame wall-clock phase times (issue #78 frame-time harness).
+    /// One entry per frame while [`Probe::record_frame_times`] is set:
+    /// opened by the harness host view's `render` (build phase) and
+    /// filled in by the [`CustomCanvas`] Element methods at their exit;
+    /// `total` is written by the test around `render_frame`. Read only
+    /// by the driver-gated window tests. Never hold a borrow across
+    /// frames (copy entries out and drop the borrow immediately).
+    pub frame_times: RefCell<Vec<FramePhaseTimes>>,
+    /// Enable wall-clock recording for the issue #78 harness. When
+    /// false — the default, and always in production where the canvas
+    /// holds `probe = None` — every recording site is inert and executes
+    /// ZERO clock reads (each site guards the `Instant::now()` on this
+    /// flag AND the probe's presence).
+    pub record_frame_times: Cell<bool>,
+}
+
+impl Probe {
+    /// Open a new frame-time entry with the measured build-phase
+    /// duration (issue #78). Called once per frame from the harness host
+    /// view's `render` — the build runs first within a frame, so each
+    /// entry is opened here and then filled in by the element methods.
+    /// Inert unless [`Probe::record_frame_times`] is set.
+    // Called only by the driver-gated harness host view; allow
+    // dead_code everywhere else (same pattern as `PaintedImage`).
+    #[cfg_attr(not(all(test, feature = "driver")), allow(dead_code))]
+    fn begin_frame_time(&self, build: Duration) {
+        if !self.record_frame_times.get() {
+            return;
+        }
+        self.frame_times.borrow_mut().push(FramePhaseTimes {
+            build,
+            ..FramePhaseTimes::default()
+        });
+    }
+
+    /// Fill the request_layout phase of the current (last) frame-time
+    /// entry (issue #78). Inert unless recording is enabled. Failure
+    /// mode if the pairing invariant breaks: when element phases run
+    /// without the host render having opened an entry for the same
+    /// frame, this writes into the PREVIOUS frame's last entry (a
+    /// stale-entry write that corrupts that entry's phase time) — only
+    /// a truly empty vector is a no-op. The harness prevents this by
+    /// construction (the host render opens exactly one entry per frame,
+    /// pinned by the test's opened==1 assertion around every
+    /// `render_frame`). The borrow is dropped within this call — never
+    /// held across frames.
+    fn record_request_layout_time(&self, elapsed: Duration) {
+        if !self.record_frame_times.get() {
+            return;
+        }
+        if let Some(entry) = self.frame_times.borrow_mut().last_mut() {
+            entry.request_layout = elapsed;
+        }
+    }
+
+    /// Fill the prepaint phase of the current (last) frame-time entry
+    /// (issue #78). See [`Probe::record_request_layout_time`].
+    fn record_prepaint_time(&self, elapsed: Duration) {
+        if !self.record_frame_times.get() {
+            return;
+        }
+        if let Some(entry) = self.frame_times.borrow_mut().last_mut() {
+            entry.prepaint = elapsed;
+        }
+    }
+
+    /// Fill the paint phase of the current (last) frame-time entry
+    /// (issue #78). See [`Probe::record_request_layout_time`].
+    fn record_paint_time(&self, elapsed: Duration) {
+        if !self.record_frame_times.get() {
+            return;
+        }
+        if let Some(entry) = self.frame_times.borrow_mut().last_mut() {
+            entry.paint = elapsed;
+        }
+    }
 }
 
 // ------------------------------------------------------------------
@@ -3443,6 +3563,15 @@ impl Element for CustomCanvas {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
+        // Issue #78 frame-time harness: the clock read is guarded by
+        // probe presence AND the record flag, so production (probe =
+        // None) executes zero clock reads — per the Probe doc's
+        // deliberate decision, the instrumentation is not cfg-gated.
+        let frame_time_start = self
+            .probe
+            .as_ref()
+            .filter(|probe| probe.record_frame_times.get())
+            .map(|_| Instant::now());
         // The element's own layout node carries the SCALED size so the
         // surrounding scroll container sizes and clamps correctly. Its
         // style changes with zoom; the logical tree below does not.
@@ -3465,6 +3594,9 @@ impl Element for CustomCanvas {
             &mut scrollbar_layout_ids,
         );
         let own = window.request_layout(own_style, scrollbar_layout_ids, cx);
+        if let (Some(probe), Some(start)) = (&self.probe, frame_time_start) {
+            probe.record_request_layout_time(start.elapsed());
+        }
         (own, RequestState { logical_root, tree })
     }
 
@@ -3477,6 +3609,13 @@ impl Element for CustomCanvas {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
+        // Issue #78 frame-time harness (guarded clock read, see
+        // `request_layout`).
+        let frame_time_start = self
+            .probe
+            .as_ref()
+            .filter(|probe| probe.record_frame_times.get())
+            .map(|_| Instant::now());
         if let Some(probe) = &self.probe {
             probe.text_metrics.borrow_mut().clear();
             probe.text_cull_extents.borrow_mut().clear();
@@ -3550,6 +3689,9 @@ impl Element for CustomCanvas {
             *probe.logical_rects.borrow_mut() = logical_rects;
             *probe.a11y_labels.borrow_mut() = a11y_labels.clone();
         }
+        if let (Some(probe), Some(start)) = (&self.probe, frame_time_start) {
+            probe.record_prepaint_time(start.elapsed());
+        }
 
         PrepaintState {
             tree,
@@ -3568,6 +3710,13 @@ impl Element for CustomCanvas {
         window: &mut Window,
         cx: &mut App,
     ) {
+        // Issue #78 frame-time harness (guarded clock read, see
+        // `request_layout`).
+        let frame_time_start = self
+            .probe
+            .as_ref()
+            .filter(|probe| probe.record_frame_times.get())
+            .map(|_| Instant::now());
         let scale = self.scale;
         let probe = self.probe.clone();
         // Per-frame probe reset: paint vectors describe THIS frame only.
@@ -3587,6 +3736,9 @@ impl Element for CustomCanvas {
         window.with_content_mask(Some(mask), |window| {
             paint_tree(window, cx, &mut prepaint.tree, scale, &probe);
         });
+        if let (Some(probe), Some(start)) = (&probe, frame_time_start) {
+            probe.record_paint_time(start.elapsed());
+        }
     }
 }
 
@@ -6532,6 +6684,71 @@ mod tests {
             origin: point(px(x), px(y)),
             size: size(px(w), px(h)),
         }
+    }
+
+    // -- Issue #78 frame-time harness statistics (pure helpers) --
+    //
+    // Placed in the OUTER test module (not the driver-gated
+    // `window_tests`) so plain `cargo test` covers them; the driver-gated
+    // harness test imports them via `use super::*`.
+
+    /// Median of microsecond samples (issue #78 harness): the middle
+    /// value of the sorted samples, or the integer mean of the two
+    /// middle values for an even count. Panics on an empty slice.
+    fn median_us(samples: &[u128]) -> u128 {
+        assert!(!samples.is_empty(), "median of an empty sample set");
+        let mut sorted = samples.to_vec();
+        sorted.sort_unstable();
+        let mid = sorted.len() / 2;
+        if sorted.len() % 2 == 1 {
+            sorted[mid]
+        } else {
+            (sorted[mid - 1] + sorted[mid]) / 2
+        }
+    }
+
+    /// Closest-observation percentile of microsecond samples (issue #78
+    /// harness) — NOT nearest-rank: the sorted sample at index
+    /// `round(p * (len - 1))`, so `p = 0.0` is the min and `p = 1.0` is
+    /// the max. Panics on an empty slice or `p` outside `0.0..=1.0`.
+    fn percentile_us(samples: &[u128], p: f64) -> u128 {
+        assert!(!samples.is_empty(), "percentile of an empty sample set");
+        assert!((0.0..=1.0).contains(&p), "percentile p out of range: {p}");
+        let mut sorted = samples.to_vec();
+        sorted.sort_unstable();
+        sorted[(p * (sorted.len() - 1) as f64).round() as usize]
+    }
+
+    /// Format microseconds as milliseconds with two decimals for the
+    /// harness eprintln lines (issue #78).
+    fn ms(us: u128) -> String {
+        format!("{:.2}", us as f64 / 1000.0)
+    }
+
+    #[test]
+    fn frame_time_stats_median_percentile_and_ms() {
+        // Median: odd count takes the middle; even count averages the
+        // two middle values (integer mean).
+        assert_eq!(median_us(&[5]), 5);
+        assert_eq!(median_us(&[3, 1, 2]), 2);
+        assert_eq!(median_us(&[1, 3]), 2);
+        assert_eq!(median_us(&[10, 1, 5, 3]), 4);
+        assert_eq!(median_us(&[7, 7, 7, 7]), 7);
+        // Percentile: closest-observation rank on the sorted samples;
+        // the extremes are the min and max.
+        let samples: Vec<u128> = (1..=10).collect();
+        assert_eq!(percentile_us(&samples, 0.0), 1);
+        assert_eq!(percentile_us(&samples, 1.0), 10);
+        assert_eq!(percentile_us(&samples, 0.5), 6); // round(0.5 * 9) = 5 -> sorted[5]
+        assert_eq!(percentile_us(&samples, 0.9), 9); // round(0.9 * 9) = 8 -> sorted[8]
+        assert_eq!(percentile_us(&[42], 0.37), 42);
+        // Unsorted input is sorted internally.
+        assert_eq!(percentile_us(&[10, 1, 5, 3], 1.0), 10);
+        assert_eq!(median_us(&[10, 1, 5, 3]), 4);
+        // Millisecond formatting for the report lines.
+        assert_eq!(ms(0), "0.00");
+        assert_eq!(ms(1234), "1.23");
+        assert_eq!(ms(1_000_000), "1000.00");
     }
 
     /// Parent context for converter tests that do not exercise
@@ -18214,8 +18431,9 @@ mod tests {
             .unwrap();
         }
 
-        /// Issue #61 measurement (the driver-window proxy for frame time —
-        /// this repo has no frame-time harness): count `shape_text`
+        /// Issue #61 measurement (call-counter evidence; the wall-clock
+        /// correlate is recorded by the issue #78 frame-time harness
+        /// `frame_time_zoom_and_pan_sweeps`): count `shape_text`
         /// invocations per frame through the Probe counters on a scripted
         /// ZOOM sweep and a scripted PAN sweep over
         /// `examples/component_catalog_proto` (490 declared nodes,
@@ -18381,8 +18599,9 @@ mod tests {
             }
         }
 
-        /// Issue #74 measurement (the driver-window proxy for frame build
-        /// cost — this repo has no frame-time harness): count
+        /// Issue #74 measurement (call-counter evidence; the wall-clock
+        /// correlate is recorded by the issue #78 frame-time harness
+        /// `frame_time_zoom_and_pan_sweeps`): count
         /// `convert_frame_plan` invocations per frame through the
         /// FRAME_CONVERT_CALLS counter on a scripted ZOOM sweep and a
         /// scripted PAN sweep over `examples/component_catalog_proto`
@@ -18830,8 +19049,9 @@ mod tests {
             .unwrap();
         }
 
-        /// Issue #59 node-culling MEASUREMENT (the driver-window proxy
-        /// for frame time — this repo has no frame-time harness):
+        /// Issue #59 node-culling MEASUREMENT (call-counter evidence; the
+        /// wall-clock correlate is recorded by the issue #78 frame-time
+        /// harness `frame_time_zoom_and_pan_sweeps`):
         /// scripted zoom and pan sweeps over
         /// `examples/component_catalog_proto` (490 declared nodes,
         /// >1000 expanded per placement, two placements) with culling ON
@@ -19811,6 +20031,647 @@ mod tests {
             })
             .unwrap();
             let _ = std::fs::remove_dir_all(&tmp);
+        }
+
+        /// Host view for the issue #78 frame-time measurement harness
+        /// (`frame_time_zoom_and_pan_sweeps`). It drives the REAL
+        /// production entry function `prototype_content_with_cache`
+        /// every frame in cached build mode, or the uncached test entry
+        /// `prototype_content` in uncached build mode — the #74
+        /// before/after with no production toggle — inside
+        /// [`OffsetScrollHostView`]-style app chrome (top bar + left
+        /// panel + a tracked scroll viewport at (24, 140), 776x460 in
+        /// the 800x600 test window). Comparability: content, viewport
+        /// and node-culling cull window match the #59/#61 sweep tests
+        /// (same catalog, same chrome, same scroll-handle pan); they do
+        /// NOT match the #74 sweep test — [`ConvertCacheHostView`]
+        /// returns the bare canvas at (0, 0) in the full 800x600 window
+        /// with no chrome and pans by shifting placement rects — so #74
+        /// build-phase numbers are comparable in kind (same entry
+        /// functions, same caches) but not in absolute magnitude.
+        /// Simplifications vs the production hook (same as
+        /// [`ConvertCacheHostView`]): `culling_viewport` is `None`
+        /// (placement-level culling off; node-level culling is toggled
+        /// per phase through `node_culling`), `player` is `None`, and
+        /// the retained state is borrowed as direct fields. Pan is the
+        /// tracked scroll handle's offset, applied by the test between
+        /// frames: production scrolling is likewise the track_scroll
+        /// container, but there mod.rs `render_offset` ALSO feeds the
+        /// placement-level `culling_viewport` (and offset
+        /// initialization); this host decouples pan from
+        /// placement-level culling (`culling_viewport` is `None`), so
+        /// pan sweeps rebuild ALL placements every frame where
+        /// production would placement-cull offscreen ones, and pan
+        /// affects only the node-level cull window here.
+        ///
+        /// `render` times its content-construction region (board
+        /// lookup, `placement_rects`, `ScrollRegistry` construction,
+        /// the build call) into the probe — it runs inside the view
+        /// render, before the canvas element's own phases, so it is
+        /// timed here (zero production footprint) and opens one
+        /// frame-time entry per frame, which the [`CustomCanvas`]
+        /// Element methods then fill in at their exit. NOTE on the
+        /// uncached build mode: `prototype_content` also builds each
+        /// canvas with a STANDALONE shaping cache, so uncached frames
+        /// re-plan/re-convert (pre-#74) AND re-shape at every prepaint
+        /// shaping site that runs (pre-#61) — but TWO mechanisms
+        /// suppress the re-shaping, in BOTH build modes: (a) the keyed
+        /// measured-layout cache is window-owned and keeps layout nodes
+        /// alive across frames (gpui-0.3.0 taffy.rs `LayoutCache`;
+        /// frame-end `clear()` evicts only UNREQUESTED nodes), so a
+        /// matching `TextKey` reuses the previous measurement without
+        /// running the measure closure — and the closure only executes
+        /// inside `compute_layout`, i.e. within
+        /// `CustomCanvas::prepaint`, never in `request_layout` (which
+        /// merely registers/updates measure contexts); (b) node culling
+        /// (ON in the culling-ON phases) prunes text sites before they
+        /// prepaint and shape. Observed on this host: uncached with
+        /// culling ON re-shapes only ~11-27 shape_text calls/frame
+        /// (visible sites only), NOT every text site; the pre-#61
+        /// regime is exposed only with culling OFF (the uncached +
+        /// culling-OFF phase), where every prepainted site misses the
+        /// fresh per-frame cache. The phase breakdown separates the two
+        /// issues: #74 shows in `build`, #61 in `prepaint`.
+        struct FrameTimeHostView {
+            project: LoadedProject,
+            board_path: String,
+            generation: u64,
+            content_revision: u64,
+            scale: f32,
+            colors: ColorTokens,
+            plan_cache: FramePlanCache,
+            scroll_entries: std::collections::HashMap<String, FrameScrollEntry>,
+            owner_counter: Rc<Cell<u64>>,
+            shaping_cache: Rc<RefCell<ShapingCache>>,
+            scroll_handle: ScrollHandle,
+            probe: Rc<Probe>,
+            /// Issue #59 node-level culling switch, applied to the
+            /// freshly built canvas on every render (the element is
+            /// rebuilt each frame).
+            node_culling: bool,
+            /// Build mode: `true` drives the cached production entry
+            /// (`prototype_content_with_cache`, issues #58/#74), `false`
+            /// the uncached test entry (`prototype_content`).
+            cached_build: bool,
+        }
+
+        impl gpui_kit::Render for FrameTimeHostView {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut gpui_kit::Context<Self>,
+            ) -> impl IntoElement {
+                use gpui_kit::{
+                    InteractiveElement as _, ParentElement as _, StatefulInteractiveElement as _,
+                    Styled as _,
+                };
+                // Issue #78: time the build call into the probe. The
+                // clock read is guarded by the record flag (this host is
+                // test-only and always holds a probe).
+                let build_start = self.probe.record_frame_times.get().then(Instant::now);
+                let board = board_of(&self.project, &self.board_path);
+                let rects = super::super::super::board_canvas::placement_rects(
+                    &self.project.workspace,
+                    board,
+                );
+                let mut registry = ScrollRegistry {
+                    entries: &mut self.scroll_entries,
+                    board_path: &self.board_path,
+                    owner_counter: self.owner_counter.clone(),
+                };
+                let mut canvas = if self.cached_build {
+                    prototype_content_with_cache(
+                        &self.project,
+                        board,
+                        &self.board_path,
+                        &rects,
+                        None,
+                        self.scale,
+                        4000.0,
+                        4000.0,
+                        self.generation,
+                        &self.colors,
+                        &mut registry,
+                        None,
+                        &mut self.plan_cache,
+                        self.content_revision,
+                        &self.shaping_cache,
+                    )
+                } else {
+                    prototype_content(
+                        &self.project,
+                        board,
+                        &self.board_path,
+                        &rects,
+                        self.scale,
+                        4000.0,
+                        4000.0,
+                        self.generation,
+                        &self.colors,
+                        &mut registry,
+                        None,
+                    )
+                };
+                if let Some(start) = build_start {
+                    // Opens this frame's entry; the element methods fill
+                    // in the remaining phases at their exit.
+                    self.probe.begin_frame_time(start.elapsed());
+                }
+                canvas.set_node_culling(self.node_culling);
+                let canvas = canvas.with_probe(self.probe.clone());
+                gpui_kit::div()
+                    .flex()
+                    .flex_col()
+                    .size_full()
+                    // Top app chrome bar: the scroll viewport starts at
+                    // y = 140, like the production tab bar + toolbar.
+                    .child(gpui_kit::div().h(px(140.0)))
+                    .child(
+                        gpui_kit::div()
+                            .flex()
+                            .flex_1()
+                            .min_h_0()
+                            // Left app chrome panel: the scroll viewport
+                            // starts at x = 24.
+                            .child(gpui_kit::div().w(px(24.0)))
+                            .child(
+                                gpui_kit::div()
+                                    .id("board-scroll")
+                                    .flex_1()
+                                    .overflow_scroll()
+                                    .track_scroll(&self.scroll_handle)
+                                    .child(canvas),
+                            ),
+                    )
+            }
+        }
+
+        /// Open a test window hosting [`FrameTimeHostView`] over
+        /// `examples/component_catalog_proto`; returns the window, the
+        /// view and the board scroll handle (pan is applied through it).
+        async fn open_frame_time_host(
+            cx: &mut gpui_kit::TestAppContext,
+            project: LoadedProject,
+            probe: Rc<Probe>,
+        ) -> (
+            gpui_kit::AnyWindowHandle,
+            gpui_kit::Entity<FrameTimeHostView>,
+            ScrollHandle,
+        ) {
+            cx.update(gpui_kit::init);
+            let scroll_handle = ScrollHandle::new();
+            let host_handle = scroll_handle.clone();
+            let (handle, view) = cx
+                .update(move |cx| {
+                    gpui_kit::open_window(
+                        gpui_kit::WindowOptions {
+                            window_bounds: Some(gpui_kit::WindowBounds::Windowed(Bounds::new(
+                                Default::default(),
+                                size(px(800.0), px(600.0)),
+                            ))),
+                            ..Default::default()
+                        },
+                        cx,
+                        move |_window, cx| {
+                            cx.new(|_cx| FrameTimeHostView {
+                                project,
+                                board_path: "catalog.board.json".to_string(),
+                                generation: 7,
+                                content_revision: 11,
+                                scale: 1.0,
+                                colors: ColorTokens::light(),
+                                plan_cache: FramePlanCache::new(),
+                                scroll_entries: std::collections::HashMap::new(),
+                                owner_counter: Rc::new(Cell::new(0)),
+                                shaping_cache: Rc::new(RefCell::new(ShapingCache::new())),
+                                scroll_handle: host_handle.clone(),
+                                probe,
+                                node_culling: true,
+                                cached_build: true,
+                            })
+                        },
+                    )
+                })
+                .await
+                .expect("open test window");
+            (handle.into(), view, scroll_handle)
+        }
+
+        /// Issue #78 frame-time measurement harness: per-frame
+        /// WALL-CLOCK times on scripted zoom/pan sweeps over
+        /// `examples/component_catalog_proto`, with a phase breakdown
+        /// (build / request_layout / prepaint / paint / total) recorded
+        /// through the Probe's `frame_times`. All prior perf work
+        /// (#58-#62, #74) is evidenced by call counters; this harness is
+        /// the wall-clock correlate, feeding #76/#77.
+        ///
+        /// Methodology (before/after): per camera state, WARMUP_FRAMES
+        /// warmup frames run with recording OFF and are excluded (cold
+        /// caches, first-touch diagnostics logging, allocator warmup),
+        /// then MEASURED_FRAMES frames are timed around
+        /// `window.render_frame` (total) with the phase breakdown read
+        /// from the probe. The MEDIAN over the N frames is the primary
+        /// statistic (robust to outlier frames on a shared machine),
+        /// reported with min/p90/max of the total. Absolute milliseconds
+        /// are machine-dependent (the test platform window's scale factor
+        /// is 2.0); only comparisons between phases of the same run are
+        /// meaningful, and the assertions are contractual only — never
+        /// absolute ms (CI flakiness).
+        ///
+        /// Fidelity limitation (verified against gpui-kit 1.0.0
+        /// `TestWindowExt::render_frame`, which is `Window::refresh` +
+        /// `Window::draw` + element-arena clear; gpui-0.3.0 window.rs
+        /// `draw`/`draw_roots`): a render_frame is a SYNCHRONOUS FULL
+        /// CPU-SIDE FRAME — view render (build), layout request,
+        /// compute_layout, prepaint, and paint emission into the scene —
+        /// but the headless test window never submits the scene to a
+        /// renderer: GPU rasterization, compositing and present are NOT
+        /// included, and glyph atlas rasterization happens at present
+        /// time, not in the measured paint phase. `total - (build +
+        /// request_layout + prepaint + paint)` is reported as a derived
+        /// "other" bucket (GPUI-internal outer-tree layout of the host
+        /// chrome, hit-testing, scene finalization, arena clear).
+        ///
+        /// Demonstrations (the before/after record for the issues):
+        /// (a) #59 node culling — culling ON vs OFF medians per camera
+        /// state (phase A vs B in cached mode, C vs D in uncached
+        /// mode); (b) #74 conversion cache — cached vs uncached
+        /// build-phase medians on warm frames (A vs C at culling ON,
+        /// B vs D at culling OFF), plus the cold revision-bump frame
+        /// (it must re-plan/re-convert every visible placement once,
+        /// so its build phase should approximate the uncached median —
+        /// the per-frame cost every frame carried before #74);
+        /// (c) #61 shaping cache — per-frame shape_count deltas
+        /// alongside the phase medians across build modes. READ WITH
+        /// TWO SUPPRESSING MECHANISMS IN MIND (verified in source; see
+        /// the [`FrameTimeHostView`] doc): the window-owned keyed
+        /// measured-layout cache reuses text measurements across frames
+        /// in BOTH build modes (measure closures do not re-run), and
+        /// node culling prunes text sites before they shape. So the
+        /// culling-ON comparison (A vs C) shows only the visible-site
+        /// re-shaping (~11-27 shape_text calls/frame uncached); the
+        /// full pre-#61 re-shaping regime is exposed only at culling
+        /// OFF — the clean #61 comparison is B vs D (same culling OFF,
+        /// differing only in build mode/shaping cache). Observed on the
+        /// dev machine (debug build, scale factor 2.0): 476 vs 0
+        /// shape_text calls/frame at steady, prepaint 7.04 vs 4.60 ms —
+        /// a ~2.4 ms/frame wall-clock correlate at full exposure. This
+        /// is a wall-clock CORRELATE of the counter evidence, not a
+        /// reproduction of the 1018-call regime.
+        ///
+        /// Reading the numbers — limitations: phase medians are
+        /// reported side by side and do NOT sum to the total median
+        /// (medians are not additive); the phases run as ONE ORDERED
+        /// sequence (A, cold frame, B, C, D) in a single window, so
+        /// small cross-phase deltas carry ordered-run drift (identical-
+        /// work build medians drift ~0.1 ms between phases) — only
+        /// large contractual gaps are asserted; `frame_times` grows by
+        /// one entry per recorded frame (cleared per camera state
+        /// today, unbounded within a state); the cold revision-bump
+        /// frame is n=1 — directionally robust, not a statistic.
+        #[gpui_kit::test]
+        async fn frame_time_zoom_and_pan_sweeps(cx: &mut gpui_kit::TestAppContext) {
+            use gpui_kit::test::TestWindowExt as _;
+            /// Warmup frames per camera state, excluded from the
+            /// statistics (recording is OFF during them).
+            const WARMUP_FRAMES: usize = 5;
+            /// Timed frames per camera state; the median over these is
+            /// the primary statistic.
+            const MEASURED_FRAMES: usize = 30;
+
+            /// Per-camera-state summary statistics, in microseconds
+            /// (shape_text calls as a count).
+            struct StateSummary {
+                label: String,
+                build_med: u128,
+                request_layout_med: u128,
+                prepaint_med: u128,
+                paint_med: u128,
+                other_med: u128,
+                total_med: u128,
+                total_min: u128,
+                total_p90: u128,
+                total_max: u128,
+                shape_med: u128,
+            }
+
+            let project = example_project("component_catalog_proto");
+            let probe = Rc::new(Probe::default());
+            let (handle, view, scroll_handle) =
+                open_frame_time_host(cx, project, probe.clone()).await;
+            cx.update_window(handle, |_view, window, cx| {
+                // One measured frame: total timed around render_frame,
+                // the phase breakdown copied out of the probe (borrows
+                // dropped immediately — never held across frames), plus
+                // the shape_text delta for the #61 correlate. Also
+                // returns how many frame entries the frame opened
+                // (pinned to exactly 1 by the callers).
+                let measure_frame = |window: &mut Window, cx: &mut gpui_kit::App| {
+                    let shape_before = probe.shape_count.get();
+                    let entries_before = probe.frame_times.borrow().len();
+                    let total_start = Instant::now();
+                    window.render_frame(cx);
+                    let total = total_start.elapsed();
+                    let shape_delta = probe.shape_count.get() - shape_before;
+                    let mut times = probe.frame_times.borrow_mut();
+                    let opened = times.len() - entries_before;
+                    let entry = times.last_mut().expect("one frame entry per frame");
+                    entry.total = total;
+                    ((*entry), shape_delta, opened)
+                };
+                // Run one camera state: WARMUP_FRAMES unrecorded warmup
+                // frames, then MEASURED_FRAMES recorded frames.
+                let run_state = |window: &mut Window, cx: &mut gpui_kit::App| {
+                    probe.record_frame_times.set(false);
+                    for _ in 0..WARMUP_FRAMES {
+                        window.render_frame(cx);
+                    }
+                    probe.frame_times.borrow_mut().clear();
+                    probe.record_frame_times.set(true);
+                    let mut samples = Vec::with_capacity(MEASURED_FRAMES);
+                    let mut shape_deltas = Vec::with_capacity(MEASURED_FRAMES);
+                    for _ in 0..MEASURED_FRAMES {
+                        let (sample, shape_delta, opened) = measure_frame(window, cx);
+                        assert_eq!(opened, 1, "exactly one frame entry per render_frame");
+                        samples.push(sample);
+                        shape_deltas.push(shape_delta);
+                    }
+                    probe.record_frame_times.set(false);
+                    (samples, shape_deltas)
+                };
+                // Aggregate one state's samples into report numbers.
+                let summarize = |label: String,
+                                 samples: &[FramePhaseTimes],
+                                 shape_deltas: &[usize]|
+                 -> StateSummary {
+                    let phase_us = |f: fn(&FramePhaseTimes) -> Duration| -> Vec<u128> {
+                        samples.iter().map(|s| f(s).as_micros()).collect()
+                    };
+                    let totals = phase_us(|s| s.total);
+                    // Derived "other" bucket: total minus the sum of the
+                    // instrumented phases (GPUI-internal work outside
+                    // the canvas element and the build call).
+                    let others: Vec<u128> = samples
+                        .iter()
+                        .map(|s| {
+                            let phases = s.build.as_micros()
+                                + s.request_layout.as_micros()
+                                + s.prepaint.as_micros()
+                                + s.paint.as_micros();
+                            s.total.as_micros().saturating_sub(phases)
+                        })
+                        .collect();
+                    let shape_us: Vec<u128> = shape_deltas.iter().map(|d| *d as u128).collect();
+                    StateSummary {
+                        label,
+                        build_med: median_us(&phase_us(|s| s.build)),
+                        request_layout_med: median_us(&phase_us(|s| s.request_layout)),
+                        prepaint_med: median_us(&phase_us(|s| s.prepaint)),
+                        paint_med: median_us(&phase_us(|s| s.paint)),
+                        other_med: median_us(&others),
+                        total_med: median_us(&totals),
+                        total_min: percentile_us(&totals, 0.0),
+                        total_p90: percentile_us(&totals, 0.9),
+                        total_max: percentile_us(&totals, 1.0),
+                        shape_med: median_us(&shape_us),
+                    }
+                };
+                // One paste-able house-style line per camera state.
+                let report = |s: &StateSummary| {
+                    eprintln!(
+                        "issue #78 frame-time measurement (component_catalog_proto): {}: \
+                         median total = {} ms [min {} / p90 {} / max {}], median build = {} ms, \
+                         request_layout = {} ms, prepaint = {} ms, paint = {} ms, \
+                         other (derived) = {} ms, median shape_text calls/frame = {}",
+                        s.label,
+                        ms(s.total_med),
+                        ms(s.total_min),
+                        ms(s.total_p90),
+                        ms(s.total_max),
+                        ms(s.build_med),
+                        ms(s.request_layout_med),
+                        ms(s.prepaint_med),
+                        ms(s.paint_med),
+                        ms(s.other_med),
+                        s.shape_med,
+                    );
+                };
+                // Run the full camera sweep (steady + zoom steps + pan
+                // steps) for the CURRENT view configuration, reporting
+                // one line per camera state.
+                let run_sweep = |window: &mut Window,
+                                 cx: &mut gpui_kit::App,
+                                 config_label: &str|
+                 -> Vec<StateSummary> {
+                    let mut summaries = Vec::new();
+                    let mut run_camera =
+                        |label: String, window: &mut Window, cx: &mut gpui_kit::App| {
+                            let (samples, shape_deltas) = run_state(window, cx);
+                            let summary = summarize(label, &samples, &shape_deltas);
+                            report(&summary);
+                            summaries.push(summary);
+                        };
+                    // Steady state: scale 1.0, scroll offset (0, 0).
+                    view.update(cx, |v, cx| {
+                        v.scale = 1.0;
+                        cx.notify();
+                    });
+                    scroll_handle.set_offset(point(px(0.0), px(0.0)));
+                    run_camera(format!("{config_label} steady"), window, cx);
+                    // Zoom sweep: 10 steps of +0.05 from 1.0.
+                    for step in 1..=10u32 {
+                        let zoom = 1.0 + step as f32 * 0.05;
+                        view.update(cx, |v, cx| {
+                            v.scale = zoom;
+                            cx.notify();
+                        });
+                        run_camera(format!("{config_label} zoom {zoom:.2}"), window, cx);
+                    }
+                    // Pan sweep: 10 steps of (-40, -30) px through the
+                    // tracked scroll handle (production's render_offset).
+                    view.update(cx, |v, cx| {
+                        v.scale = 1.0;
+                        cx.notify();
+                    });
+                    for step in 1..=10u32 {
+                        scroll_handle
+                            .set_offset(point(px(-40.0 * step as f32), px(-30.0 * step as f32)));
+                        run_camera(
+                            format!("{config_label} pan (-{}, -{})", 40 * step, 30 * step),
+                            window,
+                            cx,
+                        );
+                    }
+                    scroll_handle.set_offset(point(px(0.0), px(0.0)));
+                    summaries
+                };
+
+                // Phase A: culling ON, cached build — the production
+                // "after" state for #59/#74/#61.
+                view.update(cx, |v, cx| {
+                    v.node_culling = true;
+                    v.cached_build = true;
+                    cx.notify();
+                });
+                let phase_a = run_sweep(window, cx, "culling ON, cached build");
+
+                // Pin that node culling actually ENGAGED in phase A —
+                // a no-op set_node_culling must not pass the ON vs OFF
+                // assertions trivially. run_sweep leaves the camera at
+                // steady (scale 1.0, offset (0,0)); the culled_nodes
+                // counter is not gated by the record flag.
+                let culled_before = probe.culled_nodes.get();
+                window.render_frame(cx);
+                assert!(
+                    probe.culled_nodes.get() - culled_before > 0,
+                    "node culling must engage in phase A (culled_nodes delta > 0)"
+                );
+
+                // (b) cold revision-bump frame: with the plan/conversion
+                // cache warm, bumping content_revision invalidates it,
+                // so this frame re-plans and re-converts every visible
+                // placement exactly once — its build phase should
+                // approximate the uncached warm-frame build median
+                // (phase C steady).
+                view.update(cx, |v, cx| {
+                    v.content_revision += 1;
+                    cx.notify();
+                });
+                probe.frame_times.borrow_mut().clear();
+                probe.record_frame_times.set(true);
+                let (cold_sample, cold_shape_delta, cold_opened) = measure_frame(window, cx);
+                probe.record_frame_times.set(false);
+                assert_eq!(cold_opened, 1, "one frame entry for the cold frame");
+                eprintln!(
+                    "issue #78 frame-time measurement (component_catalog_proto): \
+                     cold revision-bump frame (cached build, steady camera): total = {} ms, \
+                     build = {} ms, request_layout = {} ms, prepaint = {} ms, paint = {} ms, \
+                     shape_text calls = {cold_shape_delta}",
+                    ms(cold_sample.total.as_micros()),
+                    ms(cold_sample.build.as_micros()),
+                    ms(cold_sample.request_layout.as_micros()),
+                    ms(cold_sample.prepaint.as_micros()),
+                    ms(cold_sample.paint.as_micros()),
+                );
+
+                // Phase B: culling OFF, cached build — the #59 "before".
+                view.update(cx, |v, cx| {
+                    v.node_culling = false;
+                    cx.notify();
+                });
+                let phase_b = run_sweep(window, cx, "culling OFF, cached build");
+
+                // Phase C: culling ON, uncached build — the #74
+                // "before" (every frame re-plans/re-converts), with the
+                // #61 re-shaping suppressed to visible sites only (see
+                // the [`FrameTimeHostView`] doc's two suppressing
+                // mechanisms).
+                view.update(cx, |v, cx| {
+                    v.node_culling = true;
+                    v.cached_build = false;
+                    cx.notify();
+                });
+                let phase_c = run_sweep(window, cx, "culling ON, uncached build");
+
+                // Phase D: culling OFF, uncached build — exposes the
+                // full pre-#61 re-shaping regime with no culling
+                // suppression (every prepainted text site misses the
+                // fresh per-frame shaping cache). The clean #61
+                // comparison is B vs D: same culling OFF, differing
+                // only in build mode/shaping cache.
+                view.update(cx, |v, cx| {
+                    v.node_culling = false;
+                    cx.notify();
+                });
+                let phase_d = run_sweep(window, cx, "culling OFF, uncached build");
+
+                // Contractual assertions only — never absolute ms (CI
+                // flakiness); absolute numbers are machine-dependent.
+                // Steady-state only: per-state medians on the heavy
+                // culling-OFF frames carry outlier noise (max ~45 ms
+                // observed on one pan state), which could flip close
+                // per-state comparisons; the steady margins are large.
+                let a_steady = &phase_a[0];
+                let b_steady = &phase_b[0];
+                let c_steady = &phase_c[0];
+                let d_steady = &phase_d[0];
+                // (a) #59: culling only REMOVES work — the ON medians
+                // are strictly below the OFF medians at the same camera
+                // state (strict because the culled_nodes>0 pin above
+                // guarantees culling engaged and removed real work).
+                assert!(
+                    a_steady.total_med < b_steady.total_med,
+                    "culling ON total median must be strictly below OFF: {} vs {} ms",
+                    ms(a_steady.total_med),
+                    ms(b_steady.total_med)
+                );
+                assert!(
+                    a_steady.prepaint_med < b_steady.prepaint_med,
+                    "culling ON prepaint median must be strictly below OFF: {} vs {} ms",
+                    ms(a_steady.prepaint_med),
+                    ms(b_steady.prepaint_med)
+                );
+                assert!(
+                    a_steady.paint_med < b_steady.paint_med,
+                    "culling ON paint median must be strictly below OFF: {} vs {} ms",
+                    ms(a_steady.paint_med),
+                    ms(b_steady.paint_med)
+                );
+                // (b) #74: warm cached frames skip the per-frame
+                // re-plan/re-convert the uncached build pays every frame.
+                assert!(
+                    a_steady.build_med < c_steady.build_med,
+                    "cached build median must be below uncached: {} vs {} ms",
+                    ms(a_steady.build_med),
+                    ms(c_steady.build_med)
+                );
+                // The cold revision-bump frame re-does the conversion
+                // work the warm cached frames skip.
+                assert!(
+                    cold_sample.build.as_micros() > a_steady.build_med,
+                    "cold revision-bump build must exceed the warm cached median: {} vs {} ms",
+                    ms(cold_sample.build.as_micros()),
+                    ms(a_steady.build_med)
+                );
+                // (c) #61 correlate: warm cached frames perform zero
+                // shape_text calls in BOTH culling modes (pinned by the
+                // #61 counter test); uncached frames re-shape every
+                // frame, and culling OFF exposes strictly more text
+                // sites to the fresh per-frame cache than culling ON.
+                assert_eq!(
+                    a_steady.shape_med, 0,
+                    "warm cached frames must not re-shape (culling ON)"
+                );
+                assert_eq!(
+                    b_steady.shape_med, 0,
+                    "warm cached frames must not re-shape (culling OFF)"
+                );
+                assert!(
+                    c_steady.shape_med > 0,
+                    "uncached frames must re-shape every frame (standalone per-frame cache)"
+                );
+                assert!(
+                    d_steady.shape_med > c_steady.shape_med,
+                    "culling OFF must expose more re-shaping than culling ON in uncached mode: {} vs {} calls/frame",
+                    d_steady.shape_med,
+                    c_steady.shape_med
+                );
+                // Culling OFF does strictly more prepaint/paint work in
+                // uncached mode too (same only-removes-work contract).
+                assert!(
+                    d_steady.prepaint_med > c_steady.prepaint_med,
+                    "uncached culling-OFF prepaint median must exceed culling-ON: {} vs {} ms",
+                    ms(d_steady.prepaint_med),
+                    ms(c_steady.prepaint_med)
+                );
+                assert!(
+                    d_steady.paint_med > c_steady.paint_med,
+                    "uncached culling-OFF paint median must exceed culling-ON: {} vs {} ms",
+                    ms(d_steady.paint_med),
+                    ms(c_steady.paint_med)
+                );
+            })
+            .unwrap();
         }
     }
 }
