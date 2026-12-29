@@ -279,8 +279,8 @@ use gpui_kit::{
     App, AppContext as _, Context, FocusHandle, InteractiveElement, IntoElement, KeyBinding,
     KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     ParentElement, PathPromptOptions, PinchEvent, Render, ScrollDelta, ScrollEvent, ScrollHandle,
-    StatefulInteractiveElement, Styled, Subscription, TitlebarOptions, Window, WindowOptions, div,
-    px,
+    StatefulInteractiveElement, Styled, Subscription, TitlebarOptions, WeakEntity, Window,
+    WindowOptions, div, px,
 };
 use gpui_kit::{Entity, Menu, MenuItem};
 // Element trait types for the ScrollCapture custom element (wave 7).
@@ -825,7 +825,8 @@ gpui_kit::actions!(
         ZoomReset,
         ZoomFit,
         OpenProject,
-        ExitFullscreen
+        ExitFullscreen,
+        ToggleProfiling
     ]
 );
 
@@ -1383,6 +1384,29 @@ pub struct CanvasView {
     /// `mcp`; the gate keeps the canvas compilable without it.
     #[cfg(feature = "mcp")]
     pub(crate) mcp_server: Option<crate::mcp::McpServer>,
+    /// Issue #80: whether the runtime frame-time profiling HUD is
+    /// enabled (Debug > Profiling Overlay, or Cmd/Ctrl+Shift+P). Mirrors
+    /// the live probe's enabled flag;
+    /// [`CanvasView::toggle_profiling`] is the single writer of both.
+    profiling_enabled: bool,
+    /// Issue #80: the app-wide live frame-time probe, lent into the
+    /// canvas element each render while profiling is enabled (the same
+    /// ownership pattern as `owner_counter` / the shaping cache). When
+    /// profiling is disabled no probe is attached and no clock reads
+    /// execute.
+    live_probe: std::rc::Rc<custom_canvas::LiveFrameProbe>,
+    /// Issue #80: weak handle to the Canvas panel entity, used to drive
+    /// the profiling frame loop (see [`CanvasView::render`]). The frame
+    /// callback must notify the PANEL, not this view: the dock embeds
+    /// panels as CACHED views (gpui-component `tab_panel.rs`:
+    /// `.child(panel.cached(..))`) and GPUI's `mark_view_dirty` dirties
+    /// only the notified view and its ANCESTORS — notifying CanvasView
+    /// would re-render this view but leave the cached panel subtree
+    /// (which rebuilds the board content and opens the probe's frame
+    /// entry) untouched. Notifying the panel dirties it AND its
+    /// ancestors (this view included), so both re-render each driven
+    /// frame. Weak so the panel's lifetime stays owned by the dock area.
+    profiling_panel: WeakEntity<panels::CanvasPanel>,
 }
 
 /// Map one component-tree model row to a gpui-kit tree item, applying the
@@ -1395,6 +1419,35 @@ fn tree_item(row: &TreeRow, expanded: &std::collections::HashSet<String>) -> Tre
         item = item.child(tree_item(child, expanded));
     }
     item
+}
+
+/// The app menu bar (issue #80): the wave-C' File menu plus the Debug
+/// menu whose checkable "Profiling Overlay" item toggles the runtime
+/// frame-time profiling HUD. Pure builder so the checked state is
+/// unit-testable without a window; `CanvasView::new` and
+/// [`CanvasView::toggle_profiling`] both build the bar through here.
+///
+/// `set_menus` replaces the WHOLE app-wide menu bar (on macOS it
+/// rebuilds the native NSMenu bar), so every call must re-include all
+/// menus — the File menu included. The checkmark refresh works by
+/// re-calling `set_menus` with the current state: verified against
+/// gpui_platform_macos 0.3.0 (`set_menus` -> `create_menu_bar` ->
+/// `setMainMenu:`; the checked flag is baked into each NSMenuItem at
+/// creation via `setState(NSControlStateValueOn)`), while the
+/// platform's validate-menu callback only gates enabled state, never
+/// the checkmark.
+///
+/// Multi-window caveat (review P7): the menu bar is app-wide while the
+/// toggle state is per-`CanvasView`, so with more than one canvas
+/// window the checkmark would reflect whichever view toggled last.
+/// Accepted: the app opens a single canvas window today.
+fn canvas_menus(profiling_enabled: bool) -> [Menu; 2] {
+    [
+        Menu::new("File").items([MenuItem::action("Open", OpenProject)]),
+        Menu::new("Debug").items([
+            MenuItem::action("Profiling Overlay", ToggleProfiling).checked(profiling_enabled)
+        ]),
+    ]
 }
 
 impl CanvasView {
@@ -1445,6 +1498,15 @@ impl CanvasView {
             // from the home screen and from any panel, like the menu item.
             KeyBinding::new("cmd-o", OpenProject, None),
             KeyBinding::new("ctrl-o", OpenProject, None),
+            // Issue #80: the profiling overlay toggle is global (no key
+            // context) like OpenProject, so it fires from anywhere,
+            // matching the Debug menu item's dispatch path. Decision
+            // (review P7): kept global for consistency with cmd-o —
+            // accepted tradeoff: like cmd-o, it also fires while typing
+            // in a text field (toggling the overlay mid-typing is
+            // harmless and reversible).
+            KeyBinding::new("cmd-shift-p", ToggleProfiling, None),
+            KeyBinding::new("ctrl-shift-p", ToggleProfiling, None),
         ]);
 
         let canvas_focus = cx.focus_handle().tab_stop(true);
@@ -1463,7 +1525,17 @@ impl CanvasView {
         // Wave C' (D12 revised): native File > Open menu alongside the top
         // bar's Open button. The action dispatches through the focus path
         // to the root's on_action handler; the key bindings above are global.
-        cx.set_menus([Menu::new("File").items([MenuItem::action("Open", OpenProject)])]);
+        // Issue #80: the Debug menu carries the checkable Profiling Overlay
+        // item. The checkmark is refreshed by re-calling `set_menus` on
+        // toggle — verified against gpui_platform_macos 0.3.0: `set_menus`
+        // rebuilds the whole native menu bar (`create_menu_bar` ->
+        // `setMainMenu:`) and the checked state is baked into each
+        // NSMenuItem at creation (`setState(NSControlStateValueOn)`); the
+        // platform's validate-menu callback only gates ENABLED state, never
+        // the checkmark, so re-setting the menus is the correct refresh.
+        // Note `set_menus` replaces the app-wide menu bar, so the File menu
+        // is always re-included here.
+        cx.set_menus(canvas_menus(false));
 
         // Wave C': dock area in the content region. Panels delegate to this
         // view through a weak handle created here, before Self exists.
@@ -1476,6 +1548,9 @@ impl CanvasView {
         let boards_panel = panels::BoardsPanel::new(weak_self.clone(), cx);
         let tree_panel = panels::TreePanel::new(weak_self.clone(), cx);
         let canvas_panel = panels::CanvasPanel::new(weak_self, cx);
+        // Issue #80: retained for the profiling frame-loop drive (see the
+        // `profiling_panel` field doc).
+        let profiling_panel = canvas_panel.downgrade();
         // Wave D': retained tree state, plus the subscriptions that keep
         // the per-board expansion and selection in the project state.
         let tree_state = cx.new(|cx| TreeState::new(cx));
@@ -1542,6 +1617,11 @@ impl CanvasView {
             store_path: live_bridge::default_store_path(),
             #[cfg(feature = "mcp")]
             mcp_server: None,
+            // Issue #80: profiling starts disabled — no probe attached,
+            // no clock reads, no driven frames.
+            profiling_enabled: false,
+            live_probe: std::rc::Rc::new(custom_canvas::LiveFrameProbe::new()),
+            profiling_panel,
         };
         // Dev/test entry point (Phase 3b-2): when the [`AUTO_OPEN_ENV`]
         // environment variable is set, its directory is ingested into the
@@ -1798,6 +1878,38 @@ impl CanvasView {
     /// preserving the viewport center where geometry permits.
     fn zoom_in(&mut self, _: &ZoomIn, _window: &mut Window, cx: &mut Context<Self>) {
         self.apply_zoom(|v| v.zoom_in(), cx);
+    }
+
+    /// Issue #80: toggle the runtime frame-time profiling HUD (Debug >
+    /// Profiling Overlay, or Cmd/Ctrl+Shift+P). Flips the view flag and
+    /// the live probe's enabled flag together (this method is the single
+    /// writer of both) and refreshes the menu bar so the native
+    /// checkmark follows the state. The `cx.notify()` schedules the next
+    /// frame; that frame's [`CanvasView::render`] schedules a
+    /// next-frame callback notifying the canvas panel (legal only
+    /// during the draw phases, so the loop kick cannot happen here in
+    /// the action handler) — starting the driven-frame loop that keeps
+    /// the HUD live (gated on a board being displayed, see
+    /// [`CanvasView::render`]). When disabling, no probe is attached on
+    /// subsequent renders and no clock reads execute; one
+    /// already-scheduled callback may still fire after toggle-off
+    /// (harmless — the probe is disabled, so it records nothing), but
+    /// the loop terminates because a disabled render schedules no
+    /// further callback.
+    ///
+    /// Profiling-mode overhead (documented per the issue): while enabled
+    /// and a board is displayed, every frame pays six `Instant` reads
+    /// (build, request_layout, prepaint, compute_layout, paint, frame
+    /// start), one bounded ring push per frame, and a continuously
+    /// driven frame loop (the app renders even when nothing changed).
+    /// All of it stops the moment profiling is disabled.
+    fn toggle_profiling(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.profiling_enabled = !self.profiling_enabled;
+        self.live_probe.set_enabled(self.profiling_enabled);
+        // Refresh the native checkmark: set_menus rebuilds the app-wide
+        // menu bar with the current state baked in (see `canvas_menus`).
+        cx.set_menus(canvas_menus(self.profiling_enabled));
+        cx.notify();
     }
 
     /// Zoom out one keyboard step (previous stop below the current scale),
@@ -2776,7 +2888,33 @@ fn show_open_failure(window: &mut Window, cx: &mut App, result: OpenProjectResul
 }
 
 impl Render for CanvasView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Issue #80: while the profiling overlay is enabled AND a board
+        // is actually displayed, drive the next frame so the HUD stays
+        // live. The drive notifies the CANVAS PANEL (see the
+        // `profiling_panel` field doc): the dock embeds panels as cached
+        // views and GPUI dirties only the notified view and its
+        // ancestors, so notifying this view would re-render it without
+        // rebuilding the board content — the probe would never record a
+        // frame. Notifying the panel dirties it and its ancestors (this
+        // view included), so the board content rebuilds (opening the
+        // probe's frame entry) and this drive re-registers every frame.
+        // Pinned by profiling_frame_loop_sustains_and_terminates with
+        // draw-only cycles — render_frame forces a full re-render
+        // (refreshing=true) and cannot catch a wrong notify target.
+        // The board gate (review P2c) keeps the home screen and the
+        // no-board fallbacks from burning full-app re-renders with zero
+        // probe data; the loop resumes on its own when a board is
+        // displayed again. When disabled nothing is scheduled, so the
+        // app returns to on-demand rendering. Overhead of profiling
+        // mode: a continuously driven frame loop plus the probe's
+        // guarded clock reads — see `toggle_profiling`.
+        if self.profiling_enabled && self.board_displayed() {
+            if let Some(panel) = self.profiling_panel.upgrade() {
+                let panel_id = panel.entity_id();
+                window.on_next_frame(move |_, cx| cx.notify(panel_id));
+            }
+        }
         // The app theme's semantic color tokens: every chrome color in this
         // view and in the board canvas reads from here, so the chrome follows
         // the system-following appearance. IR content colors never do.
@@ -2880,6 +3018,13 @@ impl Render for CanvasView {
             // focusable region, so the action bubbles here.
             .on_action(cx.listener(|this, _: &OpenProject, window, cx| {
                 this.open_project(window, cx);
+            }))
+            // Issue #80: the Debug menu's Profiling Overlay item and the
+            // global Cmd/Ctrl+Shift+P binding dispatch ToggleProfiling
+            // through the focus path; the root is the common ancestor of
+            // every focusable region, so the action bubbles here.
+            .on_action(cx.listener(|this, _: &ToggleProfiling, window, cx| {
+                this.toggle_profiling(window, cx);
             }))
             .child(title_bar);
 
@@ -3103,6 +3248,29 @@ impl CanvasView {
     /// placement outlines and labels) without reaching into the
     /// context itself. IR content colors resolve inside the canvas from the
     /// project's IR theme/mode only.
+    /// Issue #80 (review P2c): whether a board canvas is actually
+    /// displayed right now — mirrors the condition chain of
+    /// [`CanvasView::board_content`]'s fallbacks (no active project,
+    /// no active board, board path not found). The profiling frame
+    /// loop is gated on this so those states do not drive full-app
+    /// re-renders with zero probe data; the probe's gap handling
+    /// ([`custom_canvas::LIVE_PROBE_GAP_THRESHOLD`]) covers the
+    /// interval spanning such a span.
+    fn board_displayed(&self) -> bool {
+        let Some(state) = self.active_project_state() else {
+            return false;
+        };
+        let Some(path) = state.tabs.active_path() else {
+            return false;
+        };
+        state
+            .loaded
+            .workspace
+            .boards
+            .iter()
+            .any(|(board_path, _)| board_path == path)
+    }
+
     fn board_content(
         &self,
         window: &mut Window,
@@ -3163,6 +3331,13 @@ impl CanvasView {
         cx: &mut Context<Self>,
         colors: &ColorTokens,
     ) -> impl IntoElement {
+        // Issue #80: time the board-content build into the live probe
+        // when profiling is enabled — the production equivalent of the
+        // #78 harness host's build-phase timing (the content-construction
+        // region runs inside the view render, before the canvas element's
+        // own phases). Guarded on the view flag, so a disabled overlay
+        // executes zero clock reads here.
+        let build_start = self.profiling_enabled.then(std::time::Instant::now);
         let project = &state.loaded;
         let viewport = state.viewports.get_or_default(board_path);
         let scale = viewport.scale();
@@ -3304,7 +3479,7 @@ impl CanvasView {
             // resolved placement builds its three buttons and publishes
             // their rects at prepaint.
             let view_states = state.frame_view.borrow();
-            custom_canvas::prototype_content_with_cache(
+            let canvas = custom_canvas::prototype_content_with_cache(
                 project,
                 board,
                 board_path,
@@ -3323,9 +3498,24 @@ impl CanvasView {
                 &mut plan_cache,
                 state.content_revision,
                 &state.shaping_cache,
-            )
-            .into_any_element()
+            );
+            // Issue #80: lend the live probe into the canvas element only
+            // while profiling is enabled — when disabled no probe is
+            // attached and every guarded clock site stays inert.
+            let canvas = if self.profiling_enabled {
+                canvas.with_live_probe(self.live_probe.clone())
+            } else {
+                canvas
+            };
+            canvas.into_any_element()
         };
+        // Issue #80: open this frame's live-probe entry with the measured
+        // build phase. The canvas element's request_layout / prepaint /
+        // paint fill in the remaining phases later in this same frame
+        // (the same pairing the #78 harness relies on).
+        if let Some(start) = build_start {
+            self.live_probe.begin_frame_time(start.elapsed());
+        }
         // Editor-owned app chrome: the board canvas content background is
         // the semantic `background` token, so it follows the system
         // appearance. The IR no longer carries a board background; the
@@ -3452,8 +3642,154 @@ impl CanvasView {
             canvas_region = canvas_region.border_2().border_color(colors.ring);
         }
 
+        // Issue #80: the profiling HUD paints above the canvas as an
+        // absolutely positioned sibling AFTER the scroll capture, so it
+        // is unaffected by board scroll and zoom. Rendered only while
+        // profiling is enabled.
+        if self.profiling_enabled {
+            canvas_region = canvas_region.child(profiling_hud(&self.live_probe, colors));
+        }
+
         canvas_region
     }
+}
+
+/// Number of recent frames the profiling HUD's median covers (issue
+/// #80: "median of last 30").
+const PROFILING_HUD_MEDIAN_WINDOW: usize = 30;
+
+/// Issue #80 (review P4): a monospace family that actually RESOLVES on
+/// each platform. gpui's `font_name_with_fallbacks`
+/// (gpui-0.3.0 text_system.rs:1385-1396) maps only `.SystemUIFont`,
+/// `.ZedSans` and `.ZedMono`; any other name passes through to the
+/// platform font DB, and an unresolvable family silently falls back to
+/// the proportional fallback stack (text_system.rs:616-631) — which is
+/// what plain "monospace" did on macOS (gpui_platform_apple
+/// text_system.rs `load_family` resolves via `select_family_by_name`
+/// against real system families; "monospace" is not one), breaking the
+/// padded column alignment. Menlo ships with macOS, Consolas with
+/// Windows, and "monospace" is a fontconfig alias on Linux.
+fn hud_monospace_family() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "Menlo"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "Consolas"
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        "monospace"
+    }
+}
+
+/// Format an optional duration as milliseconds for the HUD, with a
+/// placeholder for gaps (excluded intervals, review P2b).
+fn hud_ms(value: Option<std::time::Duration>) -> String {
+    match value {
+        Some(duration) => format!("{:>7.2}", duration.as_secs_f64() * 1000.0),
+        None => "    —  ".to_string(),
+    }
+}
+
+/// Issue #80: build the runtime frame-time profiling HUD — a small
+/// absolutely positioned overlay in the canvas region's top-right
+/// corner showing the #78/#76 phase split (build / request_layout /
+/// prepaint / compute_layout / paint) plus two honestly labeled wall
+/// quantities (issue #80 review P2a), each as last-completed-frame and
+/// median-of-last-30 milliseconds:
+///
+/// - `wall interval`: the display frame period (delta between
+///   consecutive render starts, ~16.7 ms at 60 Hz plus pacing) — NOT
+///   CPU work; gaps above the probe's threshold are excluded and shown
+///   as "—".
+/// - `cpu work`: the sum of the measured phases (build +
+///   request_layout + prepaint + paint; compute_layout is a sub-split
+///   of prepaint, not added).
+///
+/// Both read only COMPLETED frames from the probe ring — the in-flight
+/// entry (opened by this very render, phases filled only after it
+/// returns) is never displayed (issue #80 review P1), so the first
+/// frame of a session shows the "waiting for frames" branch.
+///
+/// CPU-side only: these phases cover the synchronous CPU frame work;
+/// GPU rasterization, compositing and present are NOT visible here
+/// (Instruments remains needed for that half).
+///
+/// The overlay div carries `.test_support()` so driver tests can query
+/// its presence; outside `test-support` builds that call is a no-op
+/// passthrough with zero overhead.
+fn profiling_hud(probe: &custom_canvas::LiveFrameProbe, colors: &ColorTokens) -> impl IntoElement {
+    use gpui_kit::TestSupportExt as _;
+    let frames = probe.snapshot();
+    let median = probe.median_times(PROFILING_HUD_MEDIAN_WINDOW);
+    let mut hud = div()
+        .flex()
+        .flex_col()
+        .absolute()
+        .top(px(4.0))
+        .right(px(4.0))
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .border_1()
+        .border_color(colors.border)
+        .bg(colors.background.opacity(0.85))
+        .text_color(colors.foreground)
+        .font_family(hud_monospace_family())
+        .text_size(px(11.0));
+    match (frames.last(), median) {
+        (Some(last), Some(median)) => {
+            hud = hud.child(format!(
+                "ms — last / med{} (completed frames)",
+                PROFILING_HUD_MEDIAN_WINDOW
+            ));
+            // Two honestly labeled wall quantities (review P2a): the
+            // display frame interval (wall, gaps excluded) and the CPU
+            // work (sum of the measured phases).
+            hud = hud.child(format!(
+                "{:<15} {} / {}",
+                "wall interval",
+                hud_ms(last.frame_interval),
+                hud_ms(median.frame_interval),
+            ));
+            hud = hud.child(format!(
+                "{:<15} {:>7.2} / {:>7.2}",
+                "cpu work",
+                last.cpu_work().as_secs_f64() * 1000.0,
+                median.cpu_work().as_secs_f64() * 1000.0,
+            ));
+            for (name, last_phase, median_phase) in [
+                ("build", last.phases.build, median.phases.build),
+                (
+                    "request_layout",
+                    last.phases.request_layout,
+                    median.phases.request_layout,
+                ),
+                ("prepaint", last.phases.prepaint, median.phases.prepaint),
+                (
+                    "compute_layout",
+                    last.phases.compute_layout,
+                    median.phases.compute_layout,
+                ),
+                ("paint", last.phases.paint, median.phases.paint),
+            ] {
+                hud = hud.child(format!(
+                    "{name:<15} {:>7.2} / {:>7.2}",
+                    last_phase.as_secs_f64() * 1000.0,
+                    median_phase.as_secs_f64() * 1000.0,
+                ));
+            }
+        }
+        _ => {
+            // Live on the first frame of a session: the ring holds only
+            // completed frames and the first begin leaves its entry in
+            // flight (review P1).
+            hud = hud.child("profiling: waiting for frames");
+        }
+    }
+    hud.id("profiling-hud").test_support()
 }
 
 // Test-only accessors that mimic the old single-project field interface,
@@ -3557,6 +3893,26 @@ mod tests {
         let titlebar = options.titlebar.expect("titlebar options");
         assert_eq!(titlebar.title.as_ref().map(|t| t.as_str()), Some(APP_TITLE));
         assert_eq!(APP_TITLE, "Proto");
+    }
+
+    /// Issue #80: the menu bar always carries File + Debug, and the
+    /// Debug menu's "Profiling Overlay" item's checkmark reflects the
+    /// toggle state passed to `canvas_menus` (the state `set_menus`
+    /// bakes into the native menu item on refresh).
+    #[test]
+    fn debug_menu_profiling_item_checked_reflects_toggle_state() {
+        for (enabled, expected) in [(false, false), (true, true)] {
+            let menus = canvas_menus(enabled);
+            assert_eq!(menus.len(), 2, "File + Debug menus");
+            assert_eq!(menus[0].name.as_str(), "File");
+            assert_eq!(menus[1].name.as_str(), "Debug");
+            assert_eq!(menus[1].items.len(), 1, "one Debug item");
+            assert_eq!(
+                menus[1].items[0].is_checked(),
+                expected,
+                "Profiling Overlay checkmark follows the toggle state"
+            );
+        }
     }
 
     #[test]
@@ -4302,6 +4658,227 @@ mod tests {
                 .to_platform_input(),
                 cx,
             );
+        }
+
+        /// Issue #80: the profiling overlay toggle through the actual
+        /// Cmd+Shift+P key binding on the production CanvasView. While
+        /// enabled, rendered frames complete entries into the bounded
+        /// live-probe ring (one frame still in flight) and the HUD
+        /// overlay element is observed; while disabled, the ring stays
+        /// empty and no HUD element exists. The test must fail if the
+        /// key binding, the action handler, the probe attach or the HUD
+        /// render is broken. Scope note (review P5): `render_frame` is
+        /// refresh+draw and does NOT deliver next-frame callbacks, so
+        /// this test does not exercise the production RAF loop — that
+        /// is pinned by `profiling_frame_loop_sustains_and_terminates`
+        /// below via `simulate_next_frame`.
+        #[gpui_kit::test]
+        async fn cmd_shift_p_toggles_profiling_probe_and_hud(cx: &mut TestAppContext) {
+            let (window_handle, view) = open_hello_project(cx).await;
+
+            cx.update_window(window_handle, |_any_view, window, cx| {
+                window.render_frame(cx);
+
+                // Focus the production canvas so the action dispatch
+                // path is deterministic.
+                view.update(cx, |v, cx| {
+                    v.canvas_focus.focus(window, cx);
+                    cx.notify();
+                });
+                window.render_frame(cx);
+
+                // Disabled (initial state): frames render, but no probe
+                // entries are recorded and no HUD element is observed.
+                assert!(!view.read(cx).profiling_enabled);
+                assert!(view.read(cx).live_probe.snapshot().is_empty());
+                assert!(
+                    window.try_find("profiling-hud").is_none(),
+                    "no HUD overlay while profiling is disabled"
+                );
+
+                // Enable through the production key binding.
+                dispatch_key_direct(window, "cmd-shift-p", cx);
+                assert!(
+                    view.read(cx).profiling_enabled,
+                    "Cmd-Shift-P enables profiling"
+                );
+                assert!(view.read(cx).live_probe.is_enabled());
+
+                // Driven frames complete entries into the bounded ring
+                // and the HUD overlay renders. Ring semantics (review
+                // P1): each begin closes the PREVIOUS frame, so N
+                // renders yield N-1 completed entries plus one in
+                // flight.
+                for _ in 0..3 {
+                    window.render_frame(cx);
+                }
+                let frames = view.read(cx).live_probe.snapshot();
+                assert_eq!(
+                    frames.len(),
+                    2,
+                    "3 renders complete 2 entries; the newest is in flight"
+                );
+                // Every COMPLETED entry has its element phases filled
+                // (they were recorded after that frame's render
+                // returned) — the HUD never reads a zeroed partial
+                // entry.
+                for frame in &frames {
+                    assert!(
+                        frame.phases.build > std::time::Duration::ZERO,
+                        "completed entry has its build phase"
+                    );
+                    assert!(
+                        frame.phases.request_layout > std::time::Duration::ZERO
+                            || frame.phases.prepaint > std::time::Duration::ZERO
+                            || frame.phases.paint > std::time::Duration::ZERO,
+                        "completed entry has its element phases filled"
+                    );
+                }
+                assert!(
+                    window.try_find("profiling-hud").is_some(),
+                    "HUD overlay observed while profiling is enabled"
+                );
+
+                // Disable again through the same binding: the ring and
+                // the in-flight entry are cleared on the transition and
+                // the HUD disappears.
+                dispatch_key_direct(window, "cmd-shift-p", cx);
+                assert!(!view.read(cx).profiling_enabled);
+                assert!(!view.read(cx).live_probe.is_enabled());
+                window.render_frame(cx);
+                window.render_frame(cx);
+                assert!(
+                    view.read(cx).live_probe.snapshot().is_empty(),
+                    "disabling clears the probe ring"
+                );
+                assert!(
+                    window.try_find("profiling-hud").is_none(),
+                    "HUD overlay gone after profiling is disabled"
+                );
+            })
+            .unwrap();
+        }
+
+        /// Issue #80 (review P5): the production next-frame callback
+        /// loop, which `render_frame` does NOT exercise (it is
+        /// refresh+draw, and the refresh forces a full re-render of
+        /// every view; production runs next-frame callbacks at frame
+        /// start, gpui window.rs:2337-2350, and tests must deliver them
+        /// via `simulate_next_frame`, window.rs:3404-3412). This test
+        /// therefore uses bare `draw` cycles — a bare draw re-renders
+        /// ONLY views notified since the last draw, the production
+        /// semantics the RAF loop relies on — and pins both loop
+        /// sustainability (each delivered callback re-drives the board
+        /// render, growing the completed-entry ring) and termination on
+        /// toggle-off (no callback re-registers afterwards).
+        ///
+        /// Note on strays: other gpui-base components (scrollbars,
+        /// motion, ...) can register one-shot next-frame callbacks of
+        /// their own, so window-wide callback counts are noisy; the
+        /// termination phase drains one-shot strays before asserting
+        /// zero, and the sustainability phase asserts on the ring
+        /// growth our callback causes, not on raw counts.
+        #[gpui_kit::test]
+        async fn profiling_frame_loop_sustains_and_terminates(cx: &mut TestAppContext) {
+            let (window_handle, view) = open_hello_project(cx).await;
+
+            cx.update_window(window_handle, |_any_view, window, cx| {
+                window.render_frame(cx);
+                view.update(cx, |v, cx| {
+                    v.canvas_focus.focus(window, cx);
+                    cx.notify();
+                });
+                window.render_frame(cx);
+
+                // Baseline: drain any one-shot strays, then confirm a
+                // disabled draw-only cycle delivers no callback.
+                window.simulate_next_frame(cx);
+                window.draw(cx).clear(cx);
+                assert_eq!(
+                    window.simulate_next_frame(cx),
+                    0,
+                    "disabled baseline: no next-frame callback pending"
+                );
+
+                // Enable through the production key binding (the
+                // toggle's cx.notify() marks this view dirty).
+                dispatch_key_direct(window, "cmd-shift-p", cx);
+                assert!(view.read(cx).profiling_enabled);
+
+                // Prime cycle 1: this view re-renders (dirty from the
+                // toggle) and schedules the panel-notifying callback;
+                // the cached panel subtree is not dirty yet, so no
+                // frame entry opens.
+                window.draw(cx).clear(cx);
+                assert!(
+                    window.simulate_next_frame(cx) >= 1,
+                    "enabled: the render scheduled the frame callback"
+                );
+                // Prime cycle 2: the delivered callback notified the
+                // panel, so the panel re-renders and opens the first
+                // frame entry (still in flight); this view re-renders
+                // as an ancestor and re-schedules the callback.
+                window.draw(cx).clear(cx);
+                assert!(
+                    window.simulate_next_frame(cx) >= 1,
+                    "enabled: the drive re-schedules every frame"
+                );
+                assert!(
+                    view.read(cx).live_probe.snapshot().is_empty(),
+                    "the first frame is still in flight"
+                );
+
+                // Sustainability: each cycle is draw (re-renders only
+                // the notified views — the panel rebuilds the board
+                // content and closes the previous frame entry into the
+                // ring; this view re-renders as an ancestor and
+                // re-schedules the callback) then deliver (the callback
+                // notifies the panel again). The ring must complete
+                // exactly one more entry per cycle: proof the delivered
+                // callback re-drove the board render, since a bare draw
+                // re-renders ONLY notified views.
+                let mut completed = view.read(cx).live_probe.snapshot().len();
+                for _ in 0..3 {
+                    window.draw(cx).clear(cx);
+                    let fired = window.simulate_next_frame(cx);
+                    assert!(
+                        fired >= 1,
+                        "enabled: each render re-schedules the frame callback"
+                    );
+                    let now = view.read(cx).live_probe.snapshot().len();
+                    assert_eq!(
+                        now,
+                        completed + 1,
+                        "the delivered callback re-drove exactly one board render"
+                    );
+                    completed = now;
+                }
+
+                // Termination: toggle off (its notify dirties the view
+                // one last time), draw once to consume it — the
+                // disabled render registers no RAF callback — then
+                // drain one-shot strays from other components.
+                dispatch_key_direct(window, "cmd-shift-p", cx);
+                assert!(!view.read(cx).profiling_enabled);
+                window.draw(cx).clear(cx);
+                window.simulate_next_frame(cx);
+                // After that, full draw+deliver cycles must deliver
+                // ZERO callbacks: if our loop were still alive, each
+                // cycle would fire at least our callback.
+                for _ in 0..2 {
+                    window.draw(cx).clear(cx);
+                    assert_eq!(
+                        window.simulate_next_frame(cx),
+                        0,
+                        "terminated: no next-frame callback re-registers"
+                    );
+                }
+                assert!(
+                    view.read(cx).live_probe.snapshot().is_empty(),
+                    "no frame entries while disabled"
+                );
+            })
+            .unwrap();
         }
 
         /// Test 1: Fit through the actual Cmd+Shift+0 key binding on the

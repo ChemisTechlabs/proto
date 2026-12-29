@@ -2823,6 +2823,11 @@ pub struct PaintedImage {
 /// their exit, with `total` written by the test around
 /// `window.render_frame`.
 ///
+/// The issue #80 live probe reuses this struct for the phase fields
+/// only (composed into [`LiveFrameTimes`]); it never reads or writes
+/// `total` — production has no `render_frame` wrapper, so the live
+/// probe records the wall frame interval separately instead.
+///
 /// Fidelity: `total` covers the synchronous CPU-side frame
 /// (`TestWindowExt::render_frame` = `refresh` + `draw` + arena clear:
 /// view render, layout request, `compute_layout`, prepaint, paint
@@ -2837,9 +2842,9 @@ pub struct PaintedImage {
 /// prepaint phase — prepaint = compute_layout + the `prepaint_tree`
 /// walk. It is a SUB-SPLIT of `prepaint`, not an additional phase, so
 /// the derived "other" bucket math above is unchanged.
-// Fields are read only by the driver-gated window tests; allow dead_code
-// everywhere else (non-test builds and plain-`gui` test builds), the
-// same pattern as `PaintedImage`.
+// The phase fields are also read in every gui build by the issue #80
+// live probe (composed into LiveFrameTimes), but `total` remains
+// harness-only — keep the dead_code allowance for non-driver builds.
 #[cfg_attr(not(all(test, feature = "driver")), allow(dead_code))]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FramePhaseTimes {
@@ -2867,6 +2872,7 @@ pub struct FramePhaseTimes {
     /// [`CustomCanvas::paint`]: the `paint_tree` walk (scene emission).
     pub paint: Duration,
     /// Whole frame around `window.render_frame`, measured by the test.
+    /// Not used by the issue #80 live probe (see the struct doc).
     pub total: Duration,
 }
 
@@ -3054,6 +3060,298 @@ impl Probe {
 }
 
 // ------------------------------------------------------------------
+// The live frame-time probe (issue #80 production profiling HUD)
+// ------------------------------------------------------------------
+
+/// Maximum number of COMPLETED frame records the live probe retains.
+///
+/// Bounded so the profiling HUD can never grow memory without limit:
+/// at 120 entries x ~56 bytes per [`LiveFrameTimes`] the ring stays
+/// under 7 KB for the whole profiling session.
+const LIVE_PROBE_CAPACITY: usize = 120;
+
+/// Wall-clock gap threshold (issue #80 review P2b). A frame interval
+/// above this is treated as a GAP — spans where the board render does
+/// not run (home screen, no-board fallbacks, window occlusion, window
+/// drags) — and excluded from the interval statistic. The phases of
+/// the surrounding frames remain valid CPU measurements and stay in
+/// the ring; only the misleading wall interval is dropped.
+pub(crate) const LIVE_PROBE_GAP_THRESHOLD: Duration = Duration::from_millis(250);
+
+/// One COMPLETED frame record in the live probe ring (issue #80): the
+/// #78/#76 phase split plus the wall frame interval.
+///
+/// `phases.total` is NOT used by the live probe — production has no
+/// `render_frame` wrapper to time around (that is the #78 harness's
+/// mechanism). The wall quantity is [`LiveFrameTimes::frame_interval`]
+/// instead, and the CPU quantity is the derived
+/// [`LiveFrameTimes::cpu_work`]. The two are displayed under honest,
+/// separate labels in the HUD (issue #80 review P2a): the interval is
+/// the display frame period (~16.7 ms at 60 Hz plus pacing), NOT CPU
+/// work.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct LiveFrameTimes {
+    /// Phase times of this frame. `compute_layout` is the #76
+    /// sub-split of `prepaint` (not additive); `total` is unused here.
+    pub phases: FramePhaseTimes,
+    /// Wall delta between this frame's render start and the NEXT
+    /// frame's render start — the display frame interval, not CPU
+    /// work. `None` when the delta exceeded
+    /// [`LIVE_PROBE_GAP_THRESHOLD`] (a gap; see there).
+    pub frame_interval: Option<Duration>,
+}
+
+impl LiveFrameTimes {
+    /// CPU work of the frame: the sum of the measured phases (build +
+    /// request_layout + prepaint + paint). `compute_layout` is a
+    /// sub-split of `prepaint` and is NOT added. Derived on read.
+    pub(crate) fn cpu_work(&self) -> Duration {
+        self.phases.build + self.phases.request_layout + self.phases.prepaint + self.phases.paint
+    }
+}
+
+/// The in-flight (not yet completed) frame record. Kept SEPARATE from
+/// the ring (issue #80 review P1): the board render opens it, the
+/// element phases fill it only AFTER that render returns (GPUI runs
+/// the canvas element's request_layout/prepaint/paint later in the
+/// same frame), so reading it from the HUD mid-render would show
+/// zeroed phases. Only completed entries ever enter the ring.
+#[derive(Debug)]
+struct InFlightFrame {
+    times: LiveFrameTimes,
+    /// Instant of this frame's `begin_frame_time` call; the frame
+    /// interval is measured when the NEXT begin closes this entry.
+    started: Instant,
+}
+
+/// Lightweight production frame-time probe for the issue #80 runtime
+/// profiling HUD. Deliberately SEPARATE from the test [`Probe`]: the
+/// full Probe's observation vectors (hitboxes, screen_rects,
+/// paint_order, painted_glyphs, ...) fill on probe PRESENCE, not on the
+/// record flag, so attaching it in production would bloat memory. This
+/// probe holds only a bounded ring of completed [`LiveFrameTimes`]
+/// records plus one in-flight entry.
+///
+/// Same deliberate no-cfg-gate decision as [`Probe`]: the struct is
+/// compiled into all gui builds so the instrumented code paths stay
+/// identical between test and production. Every clock read is guarded
+/// on [`LiveFrameProbe::is_enabled`] AND the probe's presence on the
+/// canvas element, so a disabled or unattached probe executes ZERO
+/// clock reads. The view owns the `Rc` and lends it into the canvas
+/// element each render through [`CustomCanvas::with_live_probe`] — the
+/// same pattern as the shaping cache.
+///
+/// CPU-side only: the phases cover the synchronous CPU frame work
+/// (build, request_layout, prepaint incl. compute_layout, paint
+/// emission). GPU rasterization, compositing and present are NOT
+/// visible here — Instruments remains needed for that half.
+#[derive(Debug, Default)]
+pub struct LiveFrameProbe {
+    /// Bounded ring of COMPLETED frames only, oldest first. The
+    /// in-flight frame is never in here (see [`InFlightFrame`]).
+    frames: RefCell<std::collections::VecDeque<LiveFrameTimes>>,
+    /// The frame currently being recorded: opened by
+    /// [`LiveFrameProbe::begin_frame_time`] during the board render,
+    /// filled by the element phases later in the same frame, closed
+    /// (pushed into the ring) by the NEXT `begin_frame_time` call.
+    in_flight: RefCell<Option<InFlightFrame>>,
+    /// Recording switch. When false — the default, and always when the
+    /// canvas holds no live probe — every recording site is inert and
+    /// executes zero clock reads.
+    enabled: Cell<bool>,
+}
+
+impl LiveFrameProbe {
+    /// Create a disabled, empty live probe.
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Whether recording is enabled. Every clock-read site guards on
+    /// this flag plus the probe's presence on the element.
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.enabled.get()
+    }
+
+    /// Enable or disable recording. On any transition the ring and the
+    /// in-flight entry are cleared, so a re-enabled session starts
+    /// fresh: no stale entries in the HUD statistics. Gap handling
+    /// ([`LIVE_PROBE_GAP_THRESHOLD`]) additionally covers spans where
+    /// the board render does not run while enabled (home screen,
+    /// occlusion), so no outlier interval pollutes the statistics
+    /// through any path.
+    pub(crate) fn set_enabled(&self, enabled: bool) {
+        if self.enabled.replace(enabled) != enabled {
+            self.frames.borrow_mut().clear();
+            *self.in_flight.borrow_mut() = None;
+        }
+    }
+
+    /// Record one frame boundary with the measured build-phase
+    /// duration (issue #80). Called once per frame from the production
+    /// board render while profiling is enabled.
+    ///
+    /// Entry ownership (issue #80 review P1 — documented because it is
+    /// easy to get wrong): this call CLOSES the previous frame's entry
+    /// and OPENS this frame's. The closed entry owns the PREVIOUS
+    /// frame's build (captured at that frame's begin) and phases
+    /// (filled during that frame, after its render returned); the
+    /// interval measured now (this begin minus the previous begin) is
+    /// that previous frame's wall period. The newly opened in-flight
+    /// entry owns THIS frame's build and will be filled by this
+    /// frame's element phases and closed by the next begin. Each ring
+    /// entry therefore describes exactly one complete frame.
+    ///
+    /// Inert unless enabled. The borrows are dropped within this call —
+    /// never held across frames.
+    pub(crate) fn begin_frame_time(&self, build: Duration) {
+        if !self.enabled.get() {
+            return;
+        }
+        let now = Instant::now();
+        // Close the previous frame (if any): it is complete now — its
+        // element phases were filled after its own render returned.
+        if let Some(previous) = self.in_flight.borrow_mut().take() {
+            let interval = now.saturating_duration_since(previous.started);
+            let mut times = previous.times;
+            // Gap rule (review P2b): intervals above the threshold are
+            // excluded from the interval statistic.
+            times.frame_interval = (interval <= LIVE_PROBE_GAP_THRESHOLD).then_some(interval);
+            let mut frames = self.frames.borrow_mut();
+            if frames.len() >= LIVE_PROBE_CAPACITY {
+                frames.pop_front();
+            }
+            frames.push_back(times);
+        }
+        // Open this frame's in-flight entry with its build phase; the
+        // element methods fill the remaining phases after this render
+        // returns, later in the same frame.
+        *self.in_flight.borrow_mut() = Some(InFlightFrame {
+            times: LiveFrameTimes {
+                phases: FramePhaseTimes {
+                    build,
+                    ..FramePhaseTimes::default()
+                },
+                frame_interval: None,
+            },
+            started: now,
+        });
+    }
+
+    /// Fill the request_layout phase of the in-flight entry.
+    /// Inert unless enabled. See [`LiveFrameProbe::begin_frame_time`]
+    /// for the entry-ownership invariant; a phase recorded with no
+    /// in-flight entry is dropped (cannot happen by construction: the
+    /// board render that builds the canvas always opens the entry
+    /// first in the same frame).
+    fn record_request_layout_time(&self, elapsed: Duration) {
+        if !self.enabled.get() {
+            return;
+        }
+        if let Some(in_flight) = self.in_flight.borrow_mut().as_mut() {
+            in_flight.times.phases.request_layout = elapsed;
+        }
+    }
+
+    /// Fill the prepaint phase of the in-flight entry.
+    /// Inert unless enabled. See [`LiveFrameProbe::record_request_layout_time`].
+    fn record_prepaint_time(&self, elapsed: Duration) {
+        if !self.enabled.get() {
+            return;
+        }
+        if let Some(in_flight) = self.in_flight.borrow_mut().as_mut() {
+            in_flight.times.phases.prepaint = elapsed;
+        }
+    }
+
+    /// Fill the compute_layout sub-split of the prepaint phase of the
+    /// in-flight entry (issue #76 split, surfaced by the #80 HUD).
+    /// Inert unless enabled. See [`LiveFrameProbe::record_request_layout_time`].
+    fn record_compute_layout_time(&self, elapsed: Duration) {
+        if !self.enabled.get() {
+            return;
+        }
+        if let Some(in_flight) = self.in_flight.borrow_mut().as_mut() {
+            in_flight.times.phases.compute_layout = elapsed;
+        }
+    }
+
+    /// Fill the paint phase of the in-flight entry.
+    /// Inert unless enabled. See [`LiveFrameProbe::record_request_layout_time`].
+    fn record_paint_time(&self, elapsed: Duration) {
+        if !self.enabled.get() {
+            return;
+        }
+        if let Some(in_flight) = self.in_flight.borrow_mut().as_mut() {
+            in_flight.times.phases.paint = elapsed;
+        }
+    }
+
+    /// Copy the COMPLETED entries out (oldest first). The in-flight
+    /// entry is never included (review P1). The borrow is dropped
+    /// within this call — never held across frames.
+    pub(crate) fn snapshot(&self) -> Vec<LiveFrameTimes> {
+        self.frames.borrow().iter().copied().collect()
+    }
+
+    /// Per-phase median over the most recent `window` COMPLETED
+    /// entries (the HUD's "median of last 30"; review P1: the
+    /// in-flight entry is excluded, so a zeroed partial entry never
+    /// pollutes the median). The returned `frame_interval` is the
+    /// median over the non-gap intervals in the window (`None` when
+    /// all are gaps). Returns `None` when the ring is empty or
+    /// `window` is zero (review P3 — never panics). Even counts take
+    /// the upper of the two middle values (index `len / 2` after
+    /// sorting) — documented so the HUD numbers are reproducible.
+    pub(crate) fn median_times(&self, window: usize) -> Option<LiveFrameTimes> {
+        let frames = self.frames.borrow();
+        let skip = frames.len().saturating_sub(window);
+        let recent: Vec<LiveFrameTimes> = frames.iter().skip(skip).copied().collect();
+        if recent.is_empty() {
+            return None;
+        }
+        let phase = |select: fn(&FramePhaseTimes) -> Duration| {
+            median_duration(
+                &recent
+                    .iter()
+                    .map(|frame| select(&frame.phases))
+                    .collect::<Vec<_>>(),
+            )
+            .expect("recent is non-empty")
+        };
+        Some(LiveFrameTimes {
+            phases: FramePhaseTimes {
+                build: phase(|phases| phases.build),
+                request_layout: phase(|phases| phases.request_layout),
+                prepaint: phase(|phases| phases.prepaint),
+                compute_layout: phase(|phases| phases.compute_layout),
+                paint: phase(|phases| phases.paint),
+                // Unused by the live probe (see LiveFrameTimes).
+                total: Duration::ZERO,
+            },
+            frame_interval: median_duration(
+                &recent
+                    .iter()
+                    .filter_map(|frame| frame.frame_interval)
+                    .collect::<Vec<_>>(),
+            ),
+        })
+    }
+}
+
+/// Median of a duration sample: the value at index `len / 2` after
+/// sorting (upper median for even counts). `None` on an empty sample
+/// (issue #80 review P3 — callers must not panic on empty input).
+fn median_duration(sample: &[Duration]) -> Option<Duration> {
+    if sample.is_empty() {
+        return None;
+    }
+    let mut sorted = sample.to_vec();
+    sorted.sort_unstable();
+    Some(sorted[sorted.len() / 2])
+}
+
+// ------------------------------------------------------------------
 // The custom canvas element
 // ------------------------------------------------------------------
 
@@ -3070,6 +3368,13 @@ pub struct CustomCanvas {
     root: ProtoNode,
     /// Optional test observation probe.
     probe: Option<Rc<Probe>>,
+    /// Optional issue #80 live frame-time probe (production profiling
+    /// HUD). Deliberately separate from the test [`Probe`]: the full
+    /// Probe's observation vectors fill on presence alone, so attaching
+    /// it in production would bloat memory; this probe holds only a
+    /// bounded ring of frame-time records. `None` in every build unless
+    /// the profiling overlay is enabled.
+    live_probe: Option<Rc<LiveFrameProbe>>,
     /// Shared prepaint sequence counter for owner hitboxes (item 5).
     /// The production hook passes the view's counter
     /// (`with_owner_counter`) so custom scrollers allocate sequences in
@@ -3103,6 +3408,7 @@ impl CustomCanvas {
             logical_size,
             root,
             probe: None,
+            live_probe: None,
             owner_counter: Rc::new(Cell::new(0)),
             shaping_cache: Rc::new(RefCell::new(ShapingCache::new())),
             node_culling: true,
@@ -3124,6 +3430,16 @@ impl CustomCanvas {
     /// here — the same pattern as [`CustomCanvas::with_owner_counter`].
     pub(crate) fn with_shaping_cache(mut self, cache: Rc<RefCell<ShapingCache>>) -> Self {
         self.shaping_cache = cache;
+        self
+    }
+
+    /// Attach the issue #80 live frame-time probe (production hook,
+    /// NOT driver-gated — the profiling HUD attaches it in production
+    /// builds, unlike [`CustomCanvas::with_probe`]). The view owns the
+    /// `Rc` and lends it here each render while profiling is enabled —
+    /// the same pattern as [`CustomCanvas::with_shaping_cache`].
+    pub(crate) fn with_live_probe(mut self, probe: Rc<LiveFrameProbe>) -> Self {
+        self.live_probe = Some(probe);
         self
     }
 
@@ -3601,6 +3917,18 @@ impl Element for CustomCanvas {
             .as_ref()
             .filter(|probe| probe.record_frame_times.get())
             .map(|_| Instant::now());
+        // Issue #80 live probe: parallel guard for the production
+        // profiling HUD — same zero-clock-read guarantee (probe
+        // presence AND enabled flag). By CONVENTION the two probes are
+        // not attached together (tests attach the full Probe,
+        // production the live probe); nothing enforces it — if both
+        // were attached, both guard chains would read the clock,
+        // which is harmless but doubles the reads.
+        let live_frame_time_start = self
+            .live_probe
+            .as_ref()
+            .filter(|probe| probe.is_enabled())
+            .map(|_| Instant::now());
         // The element's own layout node carries the SCALED size so the
         // surrounding scroll container sizes and clamps correctly. Its
         // style changes with zoom; the logical tree below does not.
@@ -3626,6 +3954,9 @@ impl Element for CustomCanvas {
         if let (Some(probe), Some(start)) = (&self.probe, frame_time_start) {
             probe.record_request_layout_time(start.elapsed());
         }
+        if let (Some(probe), Some(start)) = (&self.live_probe, live_frame_time_start) {
+            probe.record_request_layout_time(start.elapsed());
+        }
         (own, RequestState { logical_root, tree })
     }
 
@@ -3645,6 +3976,12 @@ impl Element for CustomCanvas {
             .as_ref()
             .filter(|probe| probe.record_frame_times.get())
             .map(|_| Instant::now());
+        // Issue #80 live probe (parallel guard, see `request_layout`).
+        let live_frame_time_start = self
+            .live_probe
+            .as_ref()
+            .filter(|probe| probe.is_enabled())
+            .map(|_| Instant::now());
         if let Some(probe) = &self.probe {
             probe.text_metrics.borrow_mut().clear();
             probe.text_cull_extents.borrow_mut().clear();
@@ -3661,6 +3998,12 @@ impl Element for CustomCanvas {
             .as_ref()
             .filter(|probe| probe.record_frame_times.get())
             .map(|_| Instant::now());
+        // Issue #80 live probe (parallel guard, see `request_layout`).
+        let live_compute_layout_start = self
+            .live_probe
+            .as_ref()
+            .filter(|probe| probe.is_enabled())
+            .map(|_| Instant::now());
         window.compute_layout(
             request_layout.logical_root,
             size(
@@ -3670,6 +4013,9 @@ impl Element for CustomCanvas {
             cx,
         );
         if let (Some(probe), Some(start)) = (&self.probe, compute_layout_start) {
+            probe.record_compute_layout_time(start.elapsed());
+        }
+        if let (Some(probe), Some(start)) = (&self.live_probe, live_compute_layout_start) {
             probe.record_compute_layout_time(start.elapsed());
         }
         let root_origin = window.layout_bounds(request_layout.logical_root).origin;
@@ -3733,6 +4079,9 @@ impl Element for CustomCanvas {
         if let (Some(probe), Some(start)) = (&self.probe, frame_time_start) {
             probe.record_prepaint_time(start.elapsed());
         }
+        if let (Some(probe), Some(start)) = (&self.live_probe, live_frame_time_start) {
+            probe.record_prepaint_time(start.elapsed());
+        }
 
         PrepaintState {
             tree,
@@ -3758,6 +4107,12 @@ impl Element for CustomCanvas {
             .as_ref()
             .filter(|probe| probe.record_frame_times.get())
             .map(|_| Instant::now());
+        // Issue #80 live probe (parallel guard, see `request_layout`).
+        let live_frame_time_start = self
+            .live_probe
+            .as_ref()
+            .filter(|probe| probe.is_enabled())
+            .map(|_| Instant::now());
         let scale = self.scale;
         let probe = self.probe.clone();
         // Per-frame probe reset: paint vectors describe THIS frame only.
@@ -3778,6 +4133,9 @@ impl Element for CustomCanvas {
             paint_tree(window, cx, &mut prepaint.tree, scale, &probe);
         });
         if let (Some(probe), Some(start)) = (&probe, frame_time_start) {
+            probe.record_paint_time(start.elapsed());
+        }
+        if let (Some(probe), Some(start)) = (&self.live_probe, live_frame_time_start) {
             probe.record_paint_time(start.elapsed());
         }
     }
@@ -6790,6 +7148,180 @@ mod tests {
         assert_eq!(ms(0), "0.00");
         assert_eq!(ms(1234), "1.23");
         assert_eq!(ms(1_000_000), "1000.00");
+    }
+
+    // -- Issue #80 live frame-time probe (pure data structure) --
+    //
+    // Placed in the OUTER test module so plain `cargo test` covers the
+    // probe without a window; the driver-gated production tests in
+    // `super::super` (mod.rs) cover the window wiring.
+
+    /// Drive one full frame with known phase durations: opens the
+    /// in-flight entry (build) and fills its element phases. The entry
+    /// is COMPLETED (pushed into the ring) only by the NEXT
+    /// `begin_frame_time` call.
+    fn record_frame(probe: &LiveFrameProbe, build_us: u64, phase_us: u64) {
+        probe.begin_frame_time(Duration::from_micros(build_us));
+        probe.record_request_layout_time(Duration::from_micros(phase_us));
+        probe.record_prepaint_time(Duration::from_micros(phase_us));
+        probe.record_compute_layout_time(Duration::from_micros(phase_us));
+        probe.record_paint_time(Duration::from_micros(phase_us));
+    }
+
+    #[test]
+    fn live_probe_is_inert_while_disabled() {
+        let probe = LiveFrameProbe::new();
+        assert!(!probe.is_enabled());
+        // Every recording site is a no-op while disabled: no entries,
+        // no median.
+        record_frame(&probe, 100, 50);
+        assert!(probe.snapshot().is_empty());
+        assert!(probe.median_times(30).is_none());
+    }
+
+    #[test]
+    fn live_probe_ring_holds_completed_frames_only() {
+        let probe = LiveFrameProbe::new();
+        probe.set_enabled(true);
+        // One frame recorded: the entry is still IN FLIGHT (its phases
+        // are filled after the render returns), so the ring is empty —
+        // the HUD's "waiting for frames" branch is live on frame one.
+        record_frame(&probe, 100, 50);
+        assert!(probe.snapshot().is_empty());
+        assert!(probe.median_times(30).is_none());
+        // The second begin closes the first frame into the ring.
+        record_frame(&probe, 200, 60);
+        let frames = probe.snapshot();
+        assert_eq!(frames.len(), 1);
+        // Entry ownership: the closed entry owns the PREVIOUS frame's
+        // build and phases.
+        assert_eq!(frames[0].phases.build, Duration::from_micros(100));
+        assert_eq!(frames[0].phases.request_layout, Duration::from_micros(50));
+        // cpu_work = build + request_layout + prepaint + paint
+        // (compute_layout is a sub-split of prepaint, not added).
+        assert_eq!(frames[0].cpu_work(), Duration::from_micros(100 + 3 * 50));
+        // The in-flight second frame (build 200) is NOT in the ring.
+        record_frame(&probe, 300, 70);
+        let frames = probe.snapshot();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[1].phases.build, Duration::from_micros(200));
+    }
+
+    #[test]
+    fn live_probe_buffer_is_bounded_at_capacity() {
+        let probe = LiveFrameProbe::new();
+        probe.set_enabled(true);
+        for index in 0..(LIVE_PROBE_CAPACITY * 2) {
+            record_frame(&probe, index as u64, 0);
+        }
+        let frames = probe.snapshot();
+        // 2*CAPACITY begins close 2*CAPACITY-1 entries; the ring keeps
+        // the most recent CAPACITY of them.
+        assert_eq!(frames.len(), LIVE_PROBE_CAPACITY);
+        assert_eq!(
+            frames.first().unwrap().phases.build,
+            Duration::from_micros((LIVE_PROBE_CAPACITY - 1) as u64)
+        );
+        assert_eq!(
+            frames.last().unwrap().phases.build,
+            Duration::from_micros((LIVE_PROBE_CAPACITY * 2 - 2) as u64)
+        );
+        // The newest begin (build 2*CAPACITY-1) is still in flight and
+        // never appears in the ring.
+        assert!(frames.iter().all(|frame| frame.phases.build
+            < Duration::from_micros((LIVE_PROBE_CAPACITY * 2 - 1) as u64)));
+    }
+
+    #[test]
+    fn live_probe_median_excludes_the_in_flight_entry() {
+        let probe = LiveFrameProbe::new();
+        probe.set_enabled(true);
+        // Builds 10, 20, 30 complete into the ring; the fourth begin
+        // (build 1000) stays in flight. If the in-flight entry leaked
+        // into the median, the upper median of [10, 20, 30, 1000]
+        // would be 30; the correct ring-only median of [10, 20, 30]
+        // is 20.
+        for build_us in [10, 20, 30, 1000] {
+            record_frame(&probe, build_us, 5);
+        }
+        let median = probe.median_times(30).expect("median of 3 frames");
+        assert_eq!(median.phases.build, Duration::from_micros(20));
+        assert_eq!(median.phases.request_layout, Duration::from_micros(5));
+        assert_eq!(median.phases.prepaint, Duration::from_micros(5));
+        assert_eq!(median.phases.compute_layout, Duration::from_micros(5));
+        assert_eq!(median.phases.paint, Duration::from_micros(5));
+        // Even count takes the upper middle value: window 2 over the
+        // ring [10, 20, 30] selects [20, 30] -> 30.
+        let recent = probe.median_times(2).expect("median of last 2");
+        assert_eq!(recent.phases.build, Duration::from_micros(30));
+    }
+
+    #[test]
+    fn live_probe_median_times_handles_empty_and_zero_window() {
+        let probe = LiveFrameProbe::new();
+        probe.set_enabled(true);
+        // Empty ring: None, no panic (review P3).
+        assert!(probe.median_times(30).is_none());
+        assert!(probe.median_times(0).is_none());
+        record_frame(&probe, 100, 50);
+        record_frame(&probe, 100, 50);
+        // Zero window selects no entries: None, no panic (review P3).
+        assert!(probe.median_times(0).is_none());
+        assert!(probe.median_times(30).is_some());
+    }
+
+    #[test]
+    fn live_probe_frame_interval_measured_on_close_and_gaps_excluded() {
+        let probe = LiveFrameProbe::new();
+        probe.set_enabled(true);
+        record_frame(&probe, 100, 50);
+        record_frame(&probe, 100, 50);
+        let frames = probe.snapshot();
+        assert_eq!(frames.len(), 1);
+        // The closed entry's interval is the wall delta between the
+        // two begins — small here, so it is recorded.
+        let interval = frames[0]
+            .frame_interval
+            .expect("no gap between quick begins");
+        assert!(interval < Duration::from_secs(5));
+        // A span above the gap threshold (home screen, occlusion —
+        // simulated with a sleep) is excluded from the interval
+        // statistic (review P2b) while the phases stay valid.
+        std::thread::sleep(Duration::from_millis(300));
+        record_frame(&probe, 100, 50);
+        let frames = probe.snapshot();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[1].frame_interval, None, "gap interval excluded");
+        assert_eq!(frames[1].phases.build, Duration::from_micros(100));
+        // The median interval ignores the gap entry.
+        let median = probe.median_times(30).expect("median");
+        assert!(median.frame_interval.is_some());
+    }
+
+    #[test]
+    fn live_probe_enable_transition_clears_ring_and_in_flight() {
+        let probe = LiveFrameProbe::new();
+        probe.set_enabled(true);
+        record_frame(&probe, 100, 50);
+        record_frame(&probe, 100, 50);
+        assert_eq!(probe.snapshot().len(), 1);
+        // Disabling clears ring AND in-flight; re-enabling starts a
+        // fresh session whose first closed entry measures a real
+        // interval (no gap pollution across the toggle).
+        probe.set_enabled(false);
+        assert!(probe.snapshot().is_empty());
+        probe.set_enabled(true);
+        assert!(probe.snapshot().is_empty());
+        record_frame(&probe, 100, 50);
+        assert!(probe.snapshot().is_empty(), "first frame still in flight");
+        record_frame(&probe, 100, 50);
+        let frames = probe.snapshot();
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].frame_interval.is_some());
+        // Re-setting the same value is not a transition: the ring
+        // survives.
+        probe.set_enabled(true);
+        assert_eq!(probe.snapshot().len(), 1);
     }
 
     /// Parent context for converter tests that do not exercise
