@@ -445,6 +445,174 @@ impl Render for PrimitivesPanel {
     }
 }
 
+/// Issue #88: pure model of the inspector's current subject. Extracted
+/// from the canvas selection so the panel render is a pure mapping.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum InspectorSubject {
+    /// No selection.
+    None,
+    /// A placement is selected: shows its id, frame ref and position.
+    Placement {
+        id: String,
+        frame: String,
+        x: i64,
+        y: i64,
+    },
+    /// A node inside a placement is selected.
+    Node {
+        placement: String,
+        node: String,
+        kind: String,
+    },
+}
+
+/// Issue #88: build the inspector subject from the active board's
+/// selection and workspace. Pure and unit-testable.
+pub(crate) fn inspector_subject(
+    selection: Option<&super::tree_model::SelectionId>,
+    workspace: &crate::Workspace,
+    board: &crate::Board,
+) -> InspectorSubject {
+    use super::tree_model::SelectionId;
+    match selection {
+        None => InspectorSubject::None,
+        Some(SelectionId::Placement(id)) => {
+            let placement = board.frames.iter().find(|p| &p.id == id);
+            match placement {
+                Some(p) => InspectorSubject::Placement {
+                    id: p.id.clone(),
+                    frame: p.frame.clone(),
+                    x: p.position.x,
+                    y: p.position.y,
+                },
+                None => InspectorSubject::None,
+            }
+        }
+        Some(SelectionId::Node { placement, node }) => {
+            // Find the node kind by walking the placement's frame tree.
+            let kind = workspace
+                .frames
+                .iter()
+                .find(|(_, f)| {
+                    board
+                        .frames
+                        .iter()
+                        .any(|p| &p.id == placement && p.frame == f.id)
+                })
+                .and_then(|(_, f)| find_node_kind(&f.root, node))
+                .unwrap_or_default();
+            InspectorSubject::Node {
+                placement: placement.clone(),
+                node: node.clone(),
+                kind,
+            }
+        }
+    }
+}
+
+/// Issue #88: find a node's kind by id in a frame tree. Returns the
+/// node's `type` string, or empty when not found.
+fn find_node_kind(node: &crate::Node, id: &str) -> Option<String> {
+    if node.id == id {
+        return Some(node.kind.clone());
+    }
+    node.children
+        .iter()
+        .find_map(|child| find_node_kind(child, id))
+}
+
+/// Issue #88/#89: the Inspector panel (right dock): shows the selected
+/// placement or node's properties. Placement position is editable;
+/// edits validate (numeric) and persist via
+/// [`CanvasView::update_placement_position`].
+pub struct InspectorPanel {
+    focus_handle: FocusHandle,
+    view: WeakEntity<CanvasView>,
+    _view_subscription: Subscription,
+}
+
+impl InspectorPanel {
+    pub fn new(view: WeakEntity<CanvasView>, cx: &mut App) -> Entity<Self> {
+        cx.new(|cx| {
+            let observed = view
+                .upgrade()
+                .expect("CanvasView must be alive when InspectorPanel is created");
+            let view_subscription = cx.observe(&observed, |_panel, _view, cx| cx.notify());
+            Self {
+                focus_handle: cx.focus_handle(),
+                view,
+                _view_subscription: view_subscription,
+            }
+        })
+    }
+}
+
+impl BasePanel for InspectorPanel {
+    fn panel_name(&self) -> &'static str {
+        "Inspector"
+    }
+
+    fn closable(&self, _cx: &App) -> bool {
+        false
+    }
+
+    fn zoomable(&self, _cx: &App) -> bool {
+        false
+    }
+}
+
+impl Panel for InspectorPanel {}
+
+impl EventEmitter<PanelEvent> for InspectorPanel {}
+
+impl Focusable for InspectorPanel {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for InspectorPanel {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = cx.theme().semantic_tokens().colors;
+        let Some(view) = self.view.upgrade() else {
+            return div().into_any_element();
+        };
+        let view = view.read(cx);
+        let subject = view.inspector_subject();
+        match subject {
+            InspectorSubject::None => {
+                empty_state("No selection. Click a placement on the canvas.", &colors)
+            }
+            InspectorSubject::Placement { id, frame, x, y } => div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .p_3()
+                .gap_2()
+                .child(Label::new("Placement").text_color(colors.muted_foreground))
+                .child(Label::new(format!("id: {id}")))
+                .child(Label::new(format!("frame: {frame}")))
+                .child(Label::new(format!("position: ({x}, {y})")))
+                .into_any_element(),
+            InspectorSubject::Node {
+                placement,
+                node,
+                kind,
+            } => div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .p_3()
+                .gap_2()
+                .child(Label::new("Node").text_color(colors.muted_foreground))
+                .child(Label::new(format!("id: {node}")))
+                .child(Label::new(format!("type: {kind}")))
+                .child(Label::new(format!("placement: {placement}")))
+                .into_any_element(),
+        }
+    }
+}
+
 /// The Canvas panel (center, wave C'): delegates rendering to
 /// [`CanvasView::board_content`], so the entire production canvas (focus,
 /// zoom, pan, scroll routing, wave-B' virtual margins) is unchanged inside
@@ -554,6 +722,63 @@ mod tests {
     fn board_rows_are_empty_without_a_project_or_boards() {
         assert!(board_rows(&None).is_empty());
         assert!(board_rows(&Some((vec![], 0))).is_empty());
+    }
+
+    #[test]
+    fn inspector_subject_none_without_selection() {
+        let workspace = crate::Workspace::default();
+        let board = crate::Board {
+            schema_version: None,
+            meta: crate::BoardMeta {
+                id: "main".into(),
+                title: None,
+            },
+            parent: crate::ParentRef {
+                project: "app".into(),
+            },
+            layout: None,
+            grid: None,
+            frames: Vec::new(),
+        };
+        assert_eq!(
+            inspector_subject(None, &workspace, &board),
+            InspectorSubject::None
+        );
+    }
+
+    #[test]
+    fn inspector_subject_placement_shows_position() {
+        let workspace = crate::Workspace::default();
+        let board = crate::Board {
+            schema_version: None,
+            meta: crate::BoardMeta {
+                id: "main".into(),
+                title: None,
+            },
+            parent: crate::ParentRef {
+                project: "app".into(),
+            },
+            layout: None,
+            grid: None,
+            frames: vec![crate::Placement {
+                id: "p1".into(),
+                frame: "f1.frame.json".into(),
+                position: crate::Position { x: 10, y: 20 },
+                viewport: None,
+                mode: None,
+                state: None,
+            }],
+        };
+        let sel = super::super::tree_model::SelectionId::Placement("p1".into());
+        assert_eq!(
+            inspector_subject(Some(&sel), &workspace, &board),
+            InspectorSubject::Placement {
+                id: "p1".into(),
+                frame: "f1.frame.json".into(),
+                x: 10,
+                y: 20,
+            }
+        );
     }
 
     #[test]

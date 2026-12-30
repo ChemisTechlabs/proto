@@ -1618,6 +1618,7 @@ impl CanvasView {
         let boards_panel = panels::BoardsPanel::new(weak_self.clone(), cx);
         let tree_panel = panels::TreePanel::new(weak_self.clone(), cx);
         let primitives_panel = panels::PrimitivesPanel::new(weak_self.clone(), cx);
+        let inspector_panel = panels::InspectorPanel::new(weak_self.clone(), cx);
         let canvas_panel = panels::CanvasPanel::new(weak_self, cx);
         // Issue #80: retained for the profiling frame-loop drive (see the
         // `profiling_panel` field doc).
@@ -1664,6 +1665,14 @@ impl CanvasView {
             );
             // v5 proposal: the left dock starts at ~280px.
             area.set_dock_size(DockPlacement::Left, px(280.0), window, cx);
+            // Issue #88: the right dock holds the Inspector panel.
+            area.set_dock(
+                DockPlacement::Right,
+                DockLayout::tabs().panel(inspector_panel.clone()),
+                window,
+                cx,
+            );
+            area.set_dock_size(DockPlacement::Right, px(240.0), window, cx);
         });
 
         let mut view = Self {
@@ -2912,6 +2921,29 @@ impl CanvasView {
         if key == "delete" || key == "backspace" {
             self.delete_selection(window, cx);
         }
+    }
+
+    /// Issue #88: the inspector's current subject, derived from the
+    /// active board's selection and workspace. Called by the Inspector
+    /// panel's render.
+    pub(crate) fn inspector_subject(&self) -> panels::InspectorSubject {
+        let Some(state) = self.active_project_state() else {
+            return panels::InspectorSubject::None;
+        };
+        let Some(board_path) = state.tabs.active_path() else {
+            return panels::InspectorSubject::None;
+        };
+        let selection = state.tree.get(board_path).and_then(|t| t.selection.clone());
+        let Some((_, board)) = state
+            .loaded
+            .workspace
+            .boards
+            .iter()
+            .find(|(p, _)| p == board_path)
+        else {
+            return panels::InspectorSubject::None;
+        };
+        panels::inspector_subject(selection.as_ref(), &state.loaded.workspace, board)
     }
 
     /// Issue #90/#91: insert a primitive into the active board. Creates
