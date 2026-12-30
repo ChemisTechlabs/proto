@@ -6513,6 +6513,38 @@ mod tests {
                 .bounds()
         }
 
+        /// Board-background point: inside the board viewport but outside
+        /// every placement screen rect, computed from the live geometry
+        /// (the placement rects the canvas engine publishes at prepaint)
+        /// so dock and layout changes cannot invalidate it. Panics when no
+        /// such point exists.
+        fn board_background_point(
+            view: &gpui_kit::Entity<CanvasView>,
+            cx: &gpui_kit::App,
+            board_path: &str,
+        ) -> gpui_kit::Point<gpui_kit::Pixels> {
+            let bounds = scroll_bounds(view, cx, board_path);
+            let hits: Vec<Bounds<gpui_kit::Pixels>> = view
+                .read(cx)
+                .active_project_state()
+                .map(|s| s.selection_hits.borrow().iter().map(|(_, r)| *r).collect())
+                .unwrap_or_default();
+            let w = bounds.size.width.as_f32();
+            let h = bounds.size.height.as_f32();
+            for y_frac in [0.5f32, 0.25, 0.75, 0.1, 0.9] {
+                for inset in [24f32, 64.0, 128.0] {
+                    let at = point(
+                        px(bounds.origin.x.as_f32() + w - inset),
+                        px(bounds.origin.y.as_f32() + h * y_frac),
+                    );
+                    if bounds.contains(&at) && hits.iter().all(|r| !r.contains(&at)) {
+                        return at;
+                    }
+                }
+            }
+            panic!("precondition: no board-background point inside the viewport");
+        }
+
         /// Render until the board's scroll bounds resolve and the wave-B'
         /// initial offset (placements bbox top-left) has been applied,
         /// then return that starting offset. Tests that assert board
@@ -8993,11 +9025,7 @@ mod tests {
 
                 // Move the pointer away to the board background: the
                 // chrome stays (always visible), republished every frame.
-                let board_bounds = scroll_bounds(&view, cx, "router.board.json");
-                let away = point(
-                    px(board_bounds.origin.x.as_f32() + 1000.0),
-                    px(board_bounds.origin.y.as_f32() + 100.0),
-                );
+                let away = board_background_point(&view, cx, "router.board.json");
                 dispatch_mouse_move(window, away, None, gpui_kit::Modifiers::none(), cx);
                 window.render_frame(cx);
                 assert_eq!(hits(cx).len(), 3, "pointer left: the chrome stays visible");
@@ -9778,18 +9806,9 @@ mod tests {
 
             cx.update_window(window_handle, |_any_view, window, cx| {
                 let board_start = settle_board(window, cx, &view, "router.board.json");
-                let board_bounds = scroll_bounds(&view, cx, "router.board.json");
-                // The frame placement is 600 wide; the board viewport is the
-                // full canvas width (~1400). A point right of the frame is
-                // board background inside the board viewport.
-                let at = point(
-                    px(board_bounds.origin.x.as_f32() + 1000.0),
-                    px(board_bounds.origin.y.as_f32() + 100.0),
-                );
-                assert!(
-                    board_bounds.contains(&at),
-                    "precondition: point is inside the board viewport"
-                );
+                // A point over board background: inside the board viewport
+                // but outside the frame placement, from the live geometry.
+                let at = board_background_point(&view, cx, "router.board.json");
 
                 dispatch_scroll(
                     window,
@@ -9884,16 +9903,8 @@ mod tests {
                 window.render_frame(cx);
 
                 // --- Transversal board pan over board background (inside
-                // the board viewport, right of the 600-wide frame). ---
-                let board_bounds = scroll_bounds(&view, cx, "router.board.json");
-                let at = point(
-                    px(board_bounds.origin.x.as_f32() + 1000.0),
-                    px(board_bounds.origin.y.as_f32() + 100.0),
-                );
-                assert!(
-                    board_bounds.contains(&at),
-                    "precondition: point is inside the board viewport"
-                );
+                // the board viewport, outside the frame placement). ---
+                let mut at = board_background_point(&view, cx, "router.board.json");
                 let max = board.max_offset();
                 let (dx, dy) = (-40.0f32, -30.0f32);
                 // Precondition: two full diagonal steps fit before either
@@ -9949,6 +9960,9 @@ mod tests {
                     cx.notify();
                 });
                 window.render_frame(cx);
+                // The offset jump moved the placements on screen: recompute
+                // a board-background point from the republished geometry.
+                at = board_background_point(&view, cx, "router.board.json");
                 dispatch_scroll(
                     window,
                     at,
