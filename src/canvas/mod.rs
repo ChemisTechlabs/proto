@@ -6839,7 +6839,7 @@ mod tests {
                         bounds.size.height.as_f32(),
                     )
                 });
-                let expected = view
+                let (expected, rects) = view
                     .read(cx)
                     .active_project_state()
                     .map(|state| {
@@ -6852,17 +6852,27 @@ mod tests {
                             .map(|(_, b)| b)
                             .expect("hello board");
                         let rects = board_canvas::placement_rects(&state.loaded.workspace, board);
-                        let vb = board_canvas::virtual_content_bounds(&rects, vw, vh, 1.0);
-                        board_canvas::home_offset(&rects, &vb, 1.0)
+                        (board_canvas::home_view(&rects, vw, vh), rects)
                     })
                     .expect("active project");
                 assert!(
-                    (offset.x.as_f32() - expected.0).abs() < 1.0,
+                    (offset.x.as_f32() - expected.1).abs() < 1.0,
                     "reset restores the home x: {offset:?} expected {expected:?}"
                 );
                 assert!(
-                    (offset.y.as_f32() - expected.1).abs() < 1.0,
+                    (offset.y.as_f32() - expected.2).abs() < 1.0,
                     "reset restores the home y: {offset:?} expected {expected:?}"
+                );
+                // Hello (846x844) fits at 100% with vertical space in the
+                // ~866px viewport: the home view centers it vertically.
+                let vb = board_canvas::virtual_content_bounds(&rects, vw, vh, 1.0);
+                let sy = |y: f32| (y - vb.origin_y) + offset.y.as_f32();
+                let (min_y, max_y) = (0.0f32, 844.0f32);
+                let center = (sy(min_y) + sy(max_y)) / 2.0;
+                assert!(
+                    (center - vh / 2.0).abs() < 1.0,
+                    "home view centers the bbox vertically: {center} vs {}",
+                    vh / 2.0
                 );
             })
             .unwrap();
@@ -6943,9 +6953,10 @@ mod tests {
         /// Home view on first display, fit case: a board whose content
         /// overflows the viewport at 100% (router fixture, 600x2000)
         /// opens fitted — the scale is the fit (capped at 100%) and every
-        /// placement is visible with the bbox top-left at the viewport
-        /// top-left. The reset button returns to the same home view after
-        /// the user zooms and pans away.
+        /// placement is visible. The router bbox is height-limited, so the
+        /// vertical centering degenerates to top-aligned; the horizontal
+        /// stays left-aligned. The reset button returns to the same home
+        /// view after the user zooms and pans away.
         #[gpui_kit::test]
         async fn initial_home_view_fits_and_reset_returns_production(cx: &mut TestAppContext) {
             let dir = super::temp_dir("home-view-fit");
@@ -6991,7 +7002,8 @@ mod tests {
                     "home scale {scale} expected fit {expected_fit}"
                 );
                 // Every placement visible: the bbox maps inside the
-                // viewport with its top-left at the viewport top-left.
+                // viewport, left-aligned and (height-limited here)
+                // top-aligned.
                 let vb = board_canvas::virtual_content_bounds(&rects, vw, vh, scale);
                 let sx = |x: f32| (x - vb.origin_x) * scale + offset.x.as_f32();
                 let sy = |y: f32| (y - vb.origin_y) * scale + offset.y.as_f32();

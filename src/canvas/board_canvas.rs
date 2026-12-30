@@ -365,8 +365,9 @@ pub(crate) fn home_offset_for_bbox(
 
 /// Screen-px padding between the placements bbox's left edge and the
 /// viewport's left edge in the home-view fallback (content too large to
-/// fit even at [`super::viewport::MIN_SCALE`]).
-pub const HOME_PADDING: f32 = 24.0;
+/// fit even at [`super::viewport::MIN_SCALE`]). Real application-window
+/// pixels, independent of the zoom scale.
+pub const HOME_PADDING: f32 = 48.0;
 
 /// Home view for a board: `(scale, offset_x, offset_y)` — the initial
 /// view on first display and the floating reset-view button target.
@@ -374,12 +375,13 @@ pub const HOME_PADDING: f32 = 24.0;
 /// The initial zoom always tries to show every placement: the fit scale
 /// (bbox into the viewport) is used when achievable within the zoom
 /// limits, capped at [`super::viewport::DEFAULT_SCALE`] (home never zooms
-/// in past 100%), positioned with the bbox's top-left at the viewport's
-/// top-left ([`home_offset`]). When the content is too large to fit even
-/// at [`super::viewport::MIN_SCALE`], the scale clamps to MIN_SCALE and
-/// the bbox sits at the left edge with [`HOME_PADDING`], vertically
-/// centered, so the user lands on readable content instead of empty
-/// canvas.
+/// in past 100%). The bbox stays left-aligned and is vertically centered
+/// whenever there is space (the centering degenerates to top-aligned when
+/// the content fills the viewport height). When the content is too large
+/// to fit even at [`super::viewport::MIN_SCALE`], the scale clamps to
+/// MIN_SCALE and the bbox sits at the left edge with [`HOME_PADDING`],
+/// vertically centered, so the user lands on readable content instead of
+/// empty canvas.
 pub fn home_view(rects: &[PlacementRect], viewport_w: f32, viewport_h: f32) -> (f32, f32, f32) {
     home_view_for_bbox(placements_bbox(rects), viewport_w, viewport_h)
 }
@@ -401,7 +403,12 @@ pub(crate) fn home_view_for_bbox(
     if fit >= super::viewport::MIN_SCALE {
         let scale = fit.min(super::viewport::DEFAULT_SCALE);
         let bounds = virtual_content_bounds_for_bbox(bbox, vw, vh, scale);
-        let (ox, oy) = home_offset_for_bbox(bbox, &bounds, scale);
+        // Horizontal stays legacy left-aligned; vertical centers the bbox
+        // whenever there is space — the centering formula degenerates to
+        // top-aligned exactly when the content fills the viewport height
+        // (scale <= fit guarantees the content never overflows).
+        let ox = -((min_x - bounds.origin_x) * scale);
+        let oy = vh / 2.0 - ((min_y + max_y) / 2.0 - bounds.origin_y) * scale;
         (scale, ox, oy)
     } else {
         let scale = super::viewport::MIN_SCALE;
@@ -1078,6 +1085,23 @@ mod tests {
         // Viewport 2000x2000: fit > 1, capped at 100%.
         let (scale2, _, _) = home_view(&rects, 2000.0, 2000.0);
         assert_eq!(scale2, crate::canvas::viewport::DEFAULT_SCALE);
+
+        // Viewport 500x2000: width-limited fit leaves vertical space, so
+        // the bbox is vertically centered (not top-aligned).
+        let (vw3, vh3) = (500.0f32, 2000.0f32);
+        let (scale3, ox3, oy3) = home_view(&rects, vw3, vh3);
+        let expected3 = (vw3 / 846.0f32).min(vh3 / 844.0f32).min(1.0);
+        assert!((scale3 - expected3).abs() < 0.001, "scale {scale3}");
+        let vb3 = virtual_content_bounds(&rects, vw3, vh3, scale3);
+        let sy3 = |y: f32| (y - vb3.origin_y) * scale3 + oy3;
+        let center3 = (sy3(min_y) + sy3(max_y)) / 2.0;
+        assert!(
+            (center3 - vh3 / 2.0).abs() < 0.01,
+            "bbox vertically centered when there is space: {center3}"
+        );
+        // Horizontal stays left-aligned at the viewport left.
+        let sx3 = |x: f32| (x - vb3.origin_x) * scale3 + ox3;
+        assert!(sx3(min_x).abs() < 0.01, "bbox left at viewport left");
     }
 
     #[test]
