@@ -726,6 +726,82 @@ pub(crate) struct DragState {
     pub moved: bool,
 }
 
+/// Issue #86: which resize handle is grabbed on the selection overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResizeHandle {
+    TopLeft,
+    Top,
+    TopRight,
+    Right,
+    BottomRight,
+    Bottom,
+    BottomLeft,
+    Left,
+}
+
+/// Issue #86: size of a resize handle square in screen px.
+pub(crate) const RESIZE_HANDLE_SIZE: f32 = 8.0;
+
+/// Issue #86: hit-test a screen position against the 8 resize handles
+/// of a selection overlay rect. Returns the handle whose square
+/// contains the position, if any. Pure and unit-testable.
+pub(crate) fn hit_test_resize_handle(
+    rect: gpui_kit::Bounds<gpui_kit::Pixels>,
+    position: gpui_kit::Point<gpui_kit::Pixels>,
+) -> Option<ResizeHandle> {
+    let half = RESIZE_HANDLE_SIZE / 2.0;
+    let left = rect.origin.x.as_f32();
+    let top = rect.origin.y.as_f32();
+    let right = left + rect.size.width.as_f32();
+    let bottom = top + rect.size.height.as_f32();
+    let mid_x = (left + right) / 2.0;
+    let mid_y = (top + bottom) / 2.0;
+    let px = position.x.as_f32();
+    let py = position.y.as_f32();
+    let near = |v: f32, target: f32| (v - target).abs() <= half;
+    // Corners first (they take priority over edges on overlap).
+    if near(px, left) && near(py, top) {
+        return Some(ResizeHandle::TopLeft);
+    }
+    if near(px, right) && near(py, top) {
+        return Some(ResizeHandle::TopRight);
+    }
+    if near(px, right) && near(py, bottom) {
+        return Some(ResizeHandle::BottomRight);
+    }
+    if near(px, left) && near(py, bottom) {
+        return Some(ResizeHandle::BottomLeft);
+    }
+    // Edges.
+    if near(px, mid_x) && near(py, top) {
+        return Some(ResizeHandle::Top);
+    }
+    if near(px, right) && near(py, mid_y) {
+        return Some(ResizeHandle::Right);
+    }
+    if near(px, mid_x) && near(py, bottom) {
+        return Some(ResizeHandle::Bottom);
+    }
+    if near(px, left) && near(py, mid_y) {
+        return Some(ResizeHandle::Left);
+    }
+    None
+}
+
+/// Issue #86: state of an in-progress placement resize.
+#[derive(Debug, Clone)]
+pub(crate) struct ResizeState {
+    pub placement_id: String,
+    pub board_path: String,
+    pub handle: ResizeHandle,
+    pub start_mouse: gpui_kit::Point<gpui_kit::Pixels>,
+    /// The placement's board-logical rect at resize start.
+    pub start_rect: (f32, f32, f32, f32),
+    /// Current size delta in board-logical coordinates.
+    pub delta: (f32, f32),
+    pub moved: bool,
+}
+
 /// Issue #83: pure hit-test of a screen position against the placement
 /// screen rects the canvas engine published at prepaint. The sink is in
 /// board order (later = topmost = latest painted), so the search
@@ -1389,6 +1465,9 @@ pub struct CanvasView {
     /// Issue #85: placement drag state for drag-to-move. `None` when no
     /// placement drag is in progress.
     drag_state: Option<DragState>,
+    /// Issue #86: placement resize state. `None` when no resize is in
+    /// progress.
+    resize_state: Option<ResizeState>,
     /// Scroll gesture owner latch: the owner selected at the start of the
     /// current scroll gesture, kept fixed for the whole gesture so that
     /// content moving under the pointer (board pan, inner scroll) cannot
@@ -1689,6 +1768,7 @@ impl CanvasView {
             last_pinch_instant: None,
             pan_board_path: None,
             drag_state: None,
+            resize_state: None,
             scroll_gesture_owner: None,
             scroll_gesture_last_instant: None,
             _appearance_subscription: appearance_subscription,
@@ -2630,6 +2710,69 @@ impl CanvasView {
             cx.notify();
             return;
         }
+        // Issue #86: left-button down on a resize handle starts a resize.
+        if event.button == MouseButton::Left && !self.space_held {
+            if let Some(state) = self.active_project_state() {
+                let selected_id = state
+                    .tree
+                    .get(&path)
+                    .and_then(|t| t.selection.as_ref())
+                    .and_then(|sel| match sel {
+                        tree_model::SelectionId::Placement(id) => Some(id.clone()),
+                        tree_model::SelectionId::Node { placement, .. } => Some(placement.clone()),
+                    });
+                if let Some(id) = selected_id {
+                    let hit_rect = state
+                        .selection_hits
+                        .borrow()
+                        .iter()
+                        .find(|(pid, _)| pid == &id)
+                        .map(|(_, bounds)| *bounds);
+                    if let Some(rect) = hit_rect {
+                        if let Some(handle) = hit_test_resize_handle(rect, event.position) {
+                            // Find the placement's current board-logical rect.
+                            if let Some(board) = state
+                                .loaded
+                                .workspace
+                                .boards
+                                .iter()
+                                .find(|(p, _)| p == &path)
+                                .map(|(_, b)| b)
+                            {
+                                if let Some(placement) = board.frames.iter().find(|p| p.id == id) {
+                                    let (w, h) = state
+                                        .loaded
+                                        .workspace
+                                        .frames
+                                        .iter()
+                                        .find(|(_, f)| f.id == placement.frame)
+                                        .map(|(_, f)| f.viewport.size())
+                                        .unwrap_or((800, 600));
+                                    self.resize_state = Some(ResizeState {
+                                        placement_id: id,
+                                        board_path: path.clone(),
+                                        handle,
+                                        start_mouse: event.position,
+                                        start_rect: (
+                                            placement.position.x as f32,
+                                            placement.position.y as f32,
+                                            w as f32,
+                                            h as f32,
+                                        ),
+                                        delta: (0.0, 0.0),
+                                        moved: false,
+                                    });
+                                    self.canvas_focus.focus(window, cx);
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // Issue #85: left-button down on a placement starts a drag-to-move.
         // Does NOT stop propagation: the subsequent ClickEvent must still
         // fire so handle_canvas_click performs the selection. Drag commit
@@ -2717,6 +2860,29 @@ impl CanvasView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Issue #86: track resize delta.
+        if let Some(resize) = self.resize_state.clone() {
+            if event.pressed_button != Some(MouseButton::Left) {
+                self.resize_state = None;
+                cx.notify();
+                return;
+            }
+            let scale = self
+                .active_project_state()
+                .map(|s| s.viewports.get_or_default(&resize.board_path).scale())
+                .unwrap_or(1.0);
+            let dx = (event.position.x.as_f32() - resize.start_mouse.x.as_f32()) / scale;
+            let dy = (event.position.y.as_f32() - resize.start_mouse.y.as_f32()) / scale;
+            let moved = dx.abs() > 2.0 || dy.abs() > 2.0;
+            if let Some(r) = self.resize_state.as_mut() {
+                r.delta = (dx, dy);
+                r.moved = moved;
+            }
+            if moved {
+                cx.notify();
+            }
+            return;
+        }
         // Issue #85: track placement drag delta for visual feedback.
         if let Some(drag) = self.drag_state.clone() {
             if event.pressed_button != Some(MouseButton::Left) {
@@ -2822,6 +2988,14 @@ impl CanvasView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Issue #86: commit placement resize on mouse up.
+        if let Some(resize) = self.resize_state.take() {
+            if resize.moved && event.button == MouseButton::Left {
+                self.commit_placement_resize(resize, window, cx);
+            }
+            cx.notify();
+            return;
+        }
         // Issue #85: commit placement drag on mouse up.
         if let Some(drag) = self.drag_state.take() {
             if let Some(state) = self.active_project_state() {
@@ -3089,6 +3263,98 @@ impl CanvasView {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Issue #86: persist a placement resize to the IR via the Store.
+    /// Computes the new viewport size from the handle and drag delta,
+    /// sets the placement's viewport override, and saves the board.
+    fn commit_placement_resize(
+        &mut self,
+        resize: ResizeState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        let Some(state) = self.active_project_state() else {
+            return;
+        };
+        if state.db.is_none() {
+            return;
+        }
+        let Some((_, board)) = state
+            .loaded
+            .workspace
+            .boards
+            .iter()
+            .find(|(p, _)| p == &resize.board_path)
+        else {
+            return;
+        };
+        let (start_x, start_y, start_w, start_h) = resize.start_rect;
+        let (dx, dy) = resize.delta;
+        // Compute new rect based on which handle was dragged.
+        let (mut new_x, mut new_y, mut new_w, mut new_h) = (start_x, start_y, start_w, start_h);
+        match resize.handle {
+            ResizeHandle::Right => new_w = start_w + dx,
+            ResizeHandle::Bottom => new_h = start_h + dy,
+            ResizeHandle::BottomRight => {
+                new_w = start_w + dx;
+                new_h = start_h + dy;
+            }
+            ResizeHandle::Left => {
+                new_x = start_x + dx;
+                new_w = start_w - dx;
+            }
+            ResizeHandle::Top => {
+                new_y = start_y + dy;
+                new_h = start_h - dy;
+            }
+            ResizeHandle::TopLeft => {
+                new_x = start_x + dx;
+                new_y = start_y + dy;
+                new_w = start_w - dx;
+                new_h = start_h - dy;
+            }
+            ResizeHandle::TopRight => {
+                new_y = start_y + dy;
+                new_w = start_w + dx;
+                new_h = start_h - dy;
+            }
+            ResizeHandle::BottomLeft => {
+                new_x = start_x + dx;
+                new_w = start_w - dx;
+                new_h = start_h + dy;
+            }
+        }
+        // Clamp to minimum size.
+        new_w = new_w.max(40.0);
+        new_h = new_h.max(40.0);
+        let mut updated_board = board.clone();
+        for placement in updated_board.frames.iter_mut() {
+            if placement.id == resize.placement_id {
+                placement.position.x = new_x as i64;
+                placement.position.y = new_y as i64;
+                placement.viewport = Some(crate::Viewport::Size {
+                    width: new_w as u32,
+                    height: new_h as u32,
+                });
+            }
+        }
+        cx.spawn_in(window, async move |_this, cx| {
+            let store2 = store.clone();
+            let task = store
+                .runtime()
+                .spawn(async move { store2.save_board(&updated_board).await });
+            let result = task.await;
+            let _ = cx.update(|_window, _app| {
+                if let Err(e) = result {
+                    eprintln!("proto: failed to save board after resize: {e}");
+                }
+            });
+        })
+        .detach();
     }
 
     /// Issue #82: save the active DB-backed project back to its source
@@ -4258,17 +4524,54 @@ impl CanvasView {
                 if let (Some(owner), Some(hit)) = (owner_bounds, hit_rect) {
                     let left = hit.origin.x - owner.origin.x;
                     let top = hit.origin.y - owner.origin.y;
-                    canvas_region = canvas_region.child(
-                        div()
-                            .absolute()
-                            .left(left)
-                            .top(top)
-                            .w(hit.size.width)
-                            .h(hit.size.height)
-                            .border_2()
-                            .border_color(colors.ring)
-                            .rounded_md(),
-                    );
+                    let w = hit.size.width;
+                    let h = hit.size.height;
+                    let hs = px(RESIZE_HANDLE_SIZE);
+                    let half = px(RESIZE_HANDLE_SIZE / 2.0);
+                    let handle_style = |d: gpui_kit::Div| {
+                        d.absolute()
+                            .w(hs)
+                            .h(hs)
+                            .bg(colors.ring)
+                            .border_1()
+                            .border_color(colors.background)
+                            .rounded_sm()
+                    };
+                    let overlay = div()
+                        .absolute()
+                        .left(left)
+                        .top(top)
+                        .w(w)
+                        .h(h)
+                        .border_2()
+                        .border_color(colors.ring)
+                        .rounded_md()
+                        // Issue #86: 8 resize handles at corners + edges.
+                        .child(handle_style(div()).left(-half).top(-half))
+                        .child(
+                            handle_style(div())
+                                .left(px(w.as_f32() / 2.0) - half)
+                                .top(-half),
+                        )
+                        .child(handle_style(div()).right(-half).top(-half))
+                        .child(
+                            handle_style(div())
+                                .right(-half)
+                                .top(px(h.as_f32() / 2.0) - half),
+                        )
+                        .child(handle_style(div()).right(-half).bottom(-half))
+                        .child(
+                            handle_style(div())
+                                .left(px(w.as_f32() / 2.0) - half)
+                                .bottom(-half),
+                        )
+                        .child(handle_style(div()).left(-half).bottom(-half))
+                        .child(
+                            handle_style(div())
+                                .left(-half)
+                                .top(px(h.as_f32() / 2.0) - half),
+                        );
+                    canvas_region = canvas_region.child(overlay);
                 }
             }
         }
@@ -4544,6 +4847,64 @@ mod tests {
                 "Profiling Overlay checkmark follows the toggle state"
             );
         }
+    }
+
+    /// Issue #86: resize handle hit-test finds each corner and edge.
+    #[test]
+    fn hit_test_resize_handle_covers_all_eight_handles() {
+        let rect = gpui_kit::Bounds::new(
+            gpui_kit::point(gpui_kit::px(100.0), gpui_kit::px(100.0)),
+            gpui_kit::size(gpui_kit::px(200.0), gpui_kit::px(150.0)),
+        );
+        let at = |x: f32, y: f32| gpui_kit::point(gpui_kit::px(x), gpui_kit::px(y));
+        assert_eq!(
+            hit_test_resize_handle(rect, at(100.0, 100.0)),
+            Some(ResizeHandle::TopLeft)
+        );
+        assert_eq!(
+            hit_test_resize_handle(rect, at(200.0, 100.0)),
+            Some(ResizeHandle::Top)
+        );
+        assert_eq!(
+            hit_test_resize_handle(rect, at(300.0, 100.0)),
+            Some(ResizeHandle::TopRight)
+        );
+        assert_eq!(
+            hit_test_resize_handle(rect, at(300.0, 175.0)),
+            Some(ResizeHandle::Right)
+        );
+        assert_eq!(
+            hit_test_resize_handle(rect, at(300.0, 250.0)),
+            Some(ResizeHandle::BottomRight)
+        );
+        assert_eq!(
+            hit_test_resize_handle(rect, at(200.0, 250.0)),
+            Some(ResizeHandle::Bottom)
+        );
+        assert_eq!(
+            hit_test_resize_handle(rect, at(100.0, 250.0)),
+            Some(ResizeHandle::BottomLeft)
+        );
+        assert_eq!(
+            hit_test_resize_handle(rect, at(100.0, 175.0)),
+            Some(ResizeHandle::Left)
+        );
+    }
+
+    /// Issue #86: positions away from handles return None.
+    #[test]
+    fn hit_test_resize_handle_miss_returns_none() {
+        let rect = gpui_kit::Bounds::new(
+            gpui_kit::point(gpui_kit::px(100.0), gpui_kit::px(100.0)),
+            gpui_kit::size(gpui_kit::px(200.0), gpui_kit::px(150.0)),
+        );
+        let center = gpui_kit::point(gpui_kit::px(200.0), gpui_kit::px(175.0));
+        // Center is on the mid axes but far from edges — no handle.
+        // (mid_x=200 is the Top/Bottom handle x, but y=175 is mid_y,
+        // not near top=100 or bottom=250.)
+        assert_eq!(hit_test_resize_handle(rect, center), None);
+        let outside = gpui_kit::point(gpui_kit::px(500.0), gpui_kit::px(500.0));
+        assert_eq!(hit_test_resize_handle(rect, outside), None);
     }
 
     /// Issue #83: hit-test returns the placement whose screen rect
