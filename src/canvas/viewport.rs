@@ -261,20 +261,6 @@ impl Viewport {
         (old_offset_x + dx, old_offset_y + dy)
     }
 
-    /// Correction added to an anchor-preserving zoom offset when the
-    /// wave-B' dynamic canvas margin (one viewport per side) is
-    /// recalculated on zoom. The virtual content origin shifts by
-    /// `viewport_axis * (1/old_scale - 1/new_scale)` in board pixels, so
-    /// the offset that keeps the anchor fixed gains
-    /// `viewport_axis * (new_scale / old_scale - 1)` on that axis.
-    /// A non-positive `old_scale` yields 0.
-    pub fn margin_zoom_correction(viewport_axis: f32, old_scale: f32, new_scale: f32) -> f32 {
-        if old_scale <= 0.0 {
-            return 0.0;
-        }
-        viewport_axis * (new_scale / old_scale - 1.0)
-    }
-
     /// Convert a content coordinate to a screen coordinate:
     /// `screen = content * scale + offset`.
     pub fn content_to_screen(
@@ -523,18 +509,6 @@ mod tests {
             Viewport::fit_scale(-1.0, 100.0, 100.0, 100.0),
             DEFAULT_SCALE
         );
-    }
-
-    #[test]
-    fn margin_zoom_correction_scales_with_the_viewport_axis() {
-        // Zooming in from 1x to 2x adds one viewport axis; zooming out
-        // from 2x to 1x subtracts half of it; no scale change adds nothing.
-        assert_eq!(Viewport::margin_zoom_correction(800.0, 1.0, 2.0), 800.0);
-        assert_eq!(Viewport::margin_zoom_correction(800.0, 2.0, 1.0), -400.0);
-        assert_eq!(Viewport::margin_zoom_correction(1000.0, 2.0, 1.0), -500.0);
-        assert_eq!(Viewport::margin_zoom_correction(600.0, 1.0, 1.0), 0.0);
-        assert_eq!(Viewport::margin_zoom_correction(800.0, 0.0, 2.0), 0.0);
-        assert_eq!(Viewport::margin_zoom_correction(800.0, -1.0, 2.0), 0.0);
     }
 
     #[test]

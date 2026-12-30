@@ -10995,11 +10995,21 @@ mod tests {
         let buttons = player_buttons_of(&canvas);
         assert_eq!(buttons.len(), 6, "three buttons per resolved placement");
 
-        // Both hello placements are resolved and own their strip.
-        for (placement_id, anchor, size) in [
-            ("hello-mobile", (800.0, 600.0), (390.0, 844.0)),
-            ("hello-watch", (1250.0, 600.0), (396.0, 484.0)),
+        // Both hello placements are resolved and own their strip. The
+        // expected anchors derive from the virtual bounds (stable
+        // origin): shifted = board position − origin.
+        let board = board_of(&project, "hello.board.json");
+        let rects = super::super::board_canvas::placement_rects(&project.workspace, board);
+        let vb = super::super::board_canvas::virtual_content_bounds(&rects, 800.0, 600.0, 1.0);
+        for (placement_id, size) in [
+            ("hello-mobile", (390.0, 844.0)),
+            ("hello-watch", (396.0, 484.0)),
         ] {
+            let rect = rects
+                .iter()
+                .find(|r| r.id == placement_id)
+                .expect("placement rect");
+            let anchor = (rect.x - vb.origin_x, rect.y - vb.origin_y);
             let prefix = placement_id_prefix(7, "hello.board.json", placement_id);
             let owned: Vec<&&ProtoChrome> = buttons
                 .iter()
@@ -11023,10 +11033,8 @@ mod tests {
                 assert_eq!(plan.board_path, "hello.board.json");
                 // The strip anchors at the placement's logical rect,
                 // shifted into the virtual content bounds like production
-                // (issue #45): the hello placements span (0,0)-(846,844),
-                // so one 800x600 viewport of margin per side puts the
-                // mobile placement's top-left at (800, 600) and the watch
-                // placement's at (1250, 600).
+                // (issue #45) — derived from the stable-origin bounds
+                // above, not hardcoded.
                 assert_eq!(plan.anchor_logical, anchor);
                 assert_eq!(plan.frame_logical_size, size);
             }
@@ -17572,7 +17580,17 @@ mod tests {
                 )
             })
             .with_probe(probe.clone());
-            let (handle, _view) = open_host_canvas(cx, canvas).await;
+            // Host the canvas in the native scroll host and apply an
+            // offset near home (bbox top-left at the viewport
+            // top-left), panned up slightly so the title overlays
+            // above the bbox top edge are on screen too — the same
+            // offset class the production OwnerHitbox init applies.
+            let (handle, _view, scroll_handle) = open_offset_scroll_host(cx, canvas).await;
+            let (home_x, home_y) = super::super::super::board_canvas::home_offset(&rects, &vb, 1.0);
+            scroll_handle.set_offset(gpui_kit::point(
+                gpui_kit::px(home_x),
+                gpui_kit::px(home_y + 40.0),
+            ));
             let _ = std::fs::remove_dir_all(&tmp);
             let mut viz = gpui_kit::VisualTestContext::from_window(handle, cx);
             viz.simulate_accessibility_activation();

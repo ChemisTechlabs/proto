@@ -286,8 +286,27 @@ pub struct VirtualBounds {
     pub height: f32,
 }
 
+/// Board-space coordinate of the virtual content's top-left corner in
+/// the normal case. CONSTANT on purpose: the origin must not derive
+/// from the placements bbox, or moving the extremal placement shifts
+/// the whole world on screen (the dragged frame stays pinned while the
+/// board slides — the reported drag-to-move defect). The magnitude
+/// bounds the pannable empty space to ~100k board px per side —
+/// effectively infinite for editing — while keeping f32 screen
+/// coordinates exact (sub-pixel precision at 200k).
+pub const VIRTUAL_ORIGIN: f32 = -100_000.0;
+
 /// Compute the [`VirtualBounds`] for `rects` given the visible viewport
 /// size and the zoom `scale`.
+///
+/// Stable-origin infinite canvas: the origin is the constant
+/// [`VIRTUAL_ORIGIN`] unless a placement lies beyond it (then it grows
+/// left/up just enough to keep one viewport of margin around the bbox),
+/// and the extent always covers the bbox plus one viewport of margin —
+/// at least the fixed 2·|VIRTUAL_ORIGIN| square. In the normal case
+/// (placements within ±100k board px) both are constant, so placement
+/// moves and drag/resize previews never shift the world on screen and
+/// the pan range never shrinks (no clamp-induced jumps).
 pub fn virtual_content_bounds(
     rects: &[PlacementRect],
     viewport_w: f32,
@@ -298,12 +317,29 @@ pub fn virtual_content_bounds(
     let (min_x, min_y, max_x, max_y) = placements_bbox(rects);
     let margin_x = viewport_w.max(0.0) / scale;
     let margin_y = viewport_h.max(0.0) / scale;
+    let origin_x = VIRTUAL_ORIGIN.min(min_x - margin_x);
+    let origin_y = VIRTUAL_ORIGIN.min(min_y - margin_y);
+    let min_extent = 2.0 * VIRTUAL_ORIGIN.abs();
     VirtualBounds {
-        origin_x: min_x - margin_x,
-        origin_y: min_y - margin_y,
-        width: ((max_x - min_x) + 2.0 * margin_x).max(1.0),
-        height: ((max_y - min_y) + 2.0 * margin_y).max(1.0),
+        origin_x,
+        origin_y,
+        width: (max_x + margin_x - origin_x).max(min_extent).max(1.0),
+        height: (max_y + margin_y - origin_y).max(min_extent).max(1.0),
     }
+}
+
+/// Scroll offset that puts the placements bbox top-left at the viewport
+/// top-left under the stable-origin scheme — the "home" view: the
+/// initial offset on board open, the ZoomFit offset, and the floating
+/// reset-view button target. `bounds` must be the virtual bounds the
+/// render computes for the same rects and scale.
+pub fn home_offset(rects: &[PlacementRect], bounds: &VirtualBounds, scale: f32) -> (f32, f32) {
+    let scale = if scale > 0.0 { scale } else { 1.0 };
+    let (min_x, min_y, _, _) = placements_bbox(rects);
+    (
+        -((min_x - bounds.origin_x) * scale),
+        -((min_y - bounds.origin_y) * scale),
+    )
 }
 
 /// Visible board region used for placement culling.
@@ -816,23 +852,116 @@ mod tests {
             label: String::new(),
             resolved: true,
         }];
-        // Scale 1: the margin is one viewport per side in board px.
+        // Stable-origin infinite canvas: the origin is the constant
+        // VIRTUAL_ORIGIN and the extent is the fixed 2*|origin| square
+        // (the bbox sits deep inside it), independent of scale.
         let vb = virtual_content_bounds(&rects, 800.0, 600.0, 1.0);
-        assert_eq!(vb.origin_x, 450.0 - 800.0);
-        assert_eq!(vb.origin_y, 0.0 - 600.0);
-        assert_eq!(vb.width, 396.0 + 2.0 * 800.0);
-        assert_eq!(vb.height, 484.0 + 2.0 * 600.0);
-        // Scale 2: the margin halves in board px (constant on screen).
+        assert_eq!(vb.origin_x, VIRTUAL_ORIGIN);
+        assert_eq!(vb.origin_y, VIRTUAL_ORIGIN);
+        assert_eq!(vb.width, 2.0 * VIRTUAL_ORIGIN.abs());
+        assert_eq!(vb.height, 2.0 * VIRTUAL_ORIGIN.abs());
         let vb2 = virtual_content_bounds(&rects, 800.0, 600.0, 2.0);
-        assert_eq!(vb2.width, 396.0 + 2.0 * 400.0);
-        assert_eq!(vb2.height, 484.0 + 2.0 * 300.0);
-        assert_eq!(vb2.origin_x, 450.0 - 400.0);
-        // Empty board: still a scrollable surplus of two viewports.
+        assert_eq!(vb2.origin_x, VIRTUAL_ORIGIN);
+        assert_eq!(vb2.width, 2.0 * VIRTUAL_ORIGIN.abs());
+        assert_eq!(vb2.height, 2.0 * VIRTUAL_ORIGIN.abs());
+        // The bbox keeps one viewport of margin inside the extent on
+        // every side (the pan range never clips the placements).
+        assert!(vb.origin_x <= 450.0 - 800.0);
+        assert!(vb.origin_y <= 0.0 - 600.0);
+        assert!(vb.origin_x + vb.width >= 450.0 + 396.0 + 800.0);
+        assert!(vb.origin_y + vb.height >= 0.0 + 484.0 + 600.0);
+        // Empty board: the same fixed infinite square.
         let empty = virtual_content_bounds(&[], 800.0, 600.0, 1.0);
-        assert_eq!(empty.width, 1600.0);
-        assert_eq!(empty.height, 1200.0);
-        assert_eq!(empty.origin_x, -800.0);
-        assert_eq!(empty.origin_y, -600.0);
+        assert_eq!(empty.width, 2.0 * VIRTUAL_ORIGIN.abs());
+        assert_eq!(empty.height, 2.0 * VIRTUAL_ORIGIN.abs());
+        assert_eq!(empty.origin_x, VIRTUAL_ORIGIN);
+        assert_eq!(empty.origin_y, VIRTUAL_ORIGIN);
+        // A placement beyond the constant origin grows the origin
+        // left/up just enough to keep one viewport of margin.
+        let far = vec![PlacementRect {
+            id: "far".into(),
+            x: VIRTUAL_ORIGIN - 5000.0,
+            y: 0.0,
+            w: 100.0,
+            h: 100.0,
+            label: String::new(),
+            resolved: true,
+        }];
+        let vb_far = virtual_content_bounds(&far, 800.0, 600.0, 1.0);
+        assert_eq!(vb_far.origin_x, VIRTUAL_ORIGIN - 5000.0 - 800.0);
+        assert_eq!(vb_far.origin_y, VIRTUAL_ORIGIN);
+    }
+
+    #[test]
+    fn virtual_content_origin_is_stable_under_placement_moves() {
+        // The drag-to-move defect: an origin derived from the bbox min
+        // tracks the extremal placement, pinning the dragged frame on
+        // screen while the board slides. The stable origin must not
+        // move when placements move within the infinite square.
+        let moved = |x: f32| {
+            vec![PlacementRect {
+                id: "a".into(),
+                x,
+                y: 0.0,
+                w: 396.0,
+                h: 484.0,
+                label: String::new(),
+                resolved: true,
+            }]
+        };
+        let before = virtual_content_bounds(&moved(450.0), 800.0, 600.0, 1.0);
+        let after = virtual_content_bounds(&moved(-5000.0), 800.0, 600.0, 1.0);
+        assert_eq!(
+            before.origin_x, after.origin_x,
+            "origin must not track the bbox"
+        );
+        assert_eq!(before.origin_y, after.origin_y);
+        assert_eq!(before.width, after.width, "extent must not shrink");
+        assert_eq!(before.height, after.height);
+    }
+
+    #[test]
+    fn home_offset_puts_the_bbox_top_left_at_the_viewport_top_left() {
+        let rects = vec![
+            PlacementRect {
+                id: "a".into(),
+                x: 450.0,
+                y: 120.0,
+                w: 396.0,
+                h: 484.0,
+                label: String::new(),
+                resolved: true,
+            },
+            PlacementRect {
+                id: "b".into(),
+                x: 0.0,
+                y: 0.0,
+                w: 390.0,
+                h: 844.0,
+                label: String::new(),
+                resolved: true,
+            },
+        ];
+        let (vw, vh, scale) = (800.0, 600.0, 2.0);
+        let vb = virtual_content_bounds(&rects, vw, vh, scale);
+        let (ox, oy) = home_offset(&rects, &vb, scale);
+        // Screen position of the bbox top-left under the home offset:
+        // content * scale + offset == 0 on both axes.
+        let (min_x, min_y, _, _) = placements_bbox(&rects);
+        let content_x = (min_x - vb.origin_x) * scale;
+        let content_y = (min_y - vb.origin_y) * scale;
+        assert!(
+            (content_x + ox).abs() < 0.01,
+            "bbox left at screen 0: {content_x} + {ox}"
+        );
+        assert!(
+            (content_y + oy).abs() < 0.01,
+            "bbox top at screen 0: {content_y} + {oy}"
+        );
+        // The home offset stays inside GPUI's clamp range [-max, 0].
+        assert!(ox <= 0.0 && oy <= 0.0);
+        assert!(ox >= -(vb.width * scale - vw));
+        assert!(oy >= -(vb.height * scale - vh));
     }
 
     #[test]

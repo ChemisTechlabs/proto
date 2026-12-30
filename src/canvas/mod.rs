@@ -705,6 +705,10 @@ pub(crate) struct BoardOffsetInit {
     // healing frame when layout or scrolling changed either input mid-frame.
     render_size: (f32, f32),
     render_offset: gpui_kit::Point<gpui_kit::Pixels>,
+    /// The home offset (bbox top-left at the viewport top-left under the
+    /// stable-origin scheme) captured by render; applied once at the first
+    /// prepaint with resolved bounds.
+    home_offset: (f32, f32),
     board_path: String,
     initialized: std::rc::Rc<std::cell::RefCell<std::collections::HashSet<String>>>,
 }
@@ -1013,14 +1017,19 @@ impl Element for OwnerHitbox {
         // these bounds are always current; render-time bounds can lag one
         // frame (e.g. right after the project opens), which left the
         // offset at (0, 0) with the placements outside the viewport.
+        // The offset itself is the render-captured home offset (bbox
+        // top-left at the viewport top-left under the stable-origin
+        // scheme) — it does not depend on the resolved bounds.
         if let Some(init) = &self.init {
             let w = bounds.size.width.as_f32();
             let h = bounds.size.height.as_f32();
             if w > 0.0 && h > 0.0 && !init.initialized.borrow().contains(&init.board_path) {
                 let offset = init.handle.offset();
                 if offset.x.as_f32() == 0.0 && offset.y.as_f32() == 0.0 {
-                    init.handle
-                        .set_offset(gpui_kit::point(gpui_kit::px(-w), gpui_kit::px(-h)));
+                    init.handle.set_offset(gpui_kit::point(
+                        gpui_kit::px(init.home_offset.0),
+                        gpui_kit::px(init.home_offset.1),
+                    ));
                 }
                 init.initialized
                     .borrow_mut()
@@ -2318,11 +2327,11 @@ impl CanvasView {
                 offset.x.as_f32(),
                 offset.y.as_f32(),
             );
-            // Wave B': the dynamic margin (one viewport per side) is
-            // recalculated on zoom, which shifts the virtual content
-            // origin; add the pure correction so the anchor holds.
-            let nx = nx + Viewport::margin_zoom_correction(vw, old_scale, new_scale);
-            let ny = ny + Viewport::margin_zoom_correction(vh, old_scale, new_scale);
+            // The virtual content origin is the stable constant
+            // (board_canvas::VIRTUAL_ORIGIN), so zoom no longer shifts
+            // it and the anchor-preserving offset needs no margin
+            // correction (the wave-B' dynamic-margin correction was
+            // removed with the stable-origin infinite canvas).
             scroll_handle.set_offset(gpui_kit::point(gpui_kit::px(nx), gpui_kit::px(ny)));
         }
         cx.notify();
@@ -2345,27 +2354,78 @@ impl CanvasView {
             return;
         };
         let rects = board_canvas::placement_rects(&state.loaded.workspace, board);
-        // Wave B': fit the placements bounding box, not the virtual
-        // content (which includes the dynamic margin).
+        // Fit the placements bounding box, not the virtual content
+        // (which includes the infinite-canvas margin).
         let (min_x, min_y, max_x, max_y) = board_canvas::placements_bbox(&rects);
         let bbox_w = (max_x - min_x).max(1.0);
         let bbox_h = (max_y - min_y).max(1.0);
         let viewport = state.viewports.get_or_create(path);
         viewport.fit(bbox_w, bbox_h, viewport_w, viewport_h);
         // Show the fitted bbox from the top-left of the viewport: the
-        // virtual content starts one viewport margin before the bbox, so
-        // the offset that puts the bbox's top-left at the viewport's
-        // top-left is exactly one viewport per axis. GPUI clamps the
+        // home offset under the stable-origin scheme puts the bbox's
+        // top-left exactly at the viewport's top-left. GPUI clamps the
         // offset to [-max_offset, 0]; the fitted bbox always fits.
+        let fitted_scale = viewport.scale();
+        let virtual_bounds =
+            board_canvas::virtual_content_bounds(&rects, viewport_w, viewport_h, fitted_scale);
+        let (home_x, home_y) = board_canvas::home_offset(&rects, &virtual_bounds, fitted_scale);
         let scroll_handle = state
             .scroll_handles
             .entry(path.to_string())
             .or_insert_with(ScrollHandle::new)
             .clone();
-        scroll_handle.set_offset(gpui_kit::point(
-            gpui_kit::px(-viewport_w),
-            gpui_kit::px(-viewport_h),
-        ));
+        scroll_handle.set_offset(gpui_kit::point(gpui_kit::px(home_x), gpui_kit::px(home_y)));
+        cx.notify();
+    }
+
+    /// Reset the active board's view to home: 100% zoom and the scroll
+    /// offset that puts the placements bbox top-left at the viewport
+    /// top-left (the initial view). Bound to the floating reset-view
+    /// button so the user cannot get lost on the infinite canvas.
+    fn reset_view(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.active_board_path().map(str::to_string) else {
+            return;
+        };
+        {
+            let Some(state) = self.active_project_state_mut() else {
+                return;
+            };
+            let Some((_, board)) = state
+                .loaded
+                .workspace
+                .boards
+                .iter()
+                .find(|(p, _)| p == &path)
+            else {
+                return;
+            };
+            let rects = board_canvas::placement_rects(&state.loaded.workspace, board);
+            let scale = 1.0;
+            state.viewports.get_or_create(&path).set_scale(scale);
+            let scroll_handle = state
+                .scroll_handles
+                .entry(path.clone())
+                .or_insert_with(ScrollHandle::new)
+                .clone();
+            // Viewport size for the margin: resolved bounds, else the
+            // size cached by earlier renders, else the fallback (the
+            // same chain render_board_canvas uses).
+            let bounds = scroll_handle.bounds();
+            let (vw, vh) = if bounds.size.width.as_f32() > 0.0 && bounds.size.height.as_f32() > 0.0
+            {
+                (bounds.size.width.as_f32(), bounds.size.height.as_f32())
+            } else {
+                state
+                    .viewport_sizes
+                    .borrow()
+                    .get(&path)
+                    .copied()
+                    .unwrap_or(FALLBACK_VIEWPORT_SIZE)
+            };
+            let virtual_bounds = board_canvas::virtual_content_bounds(&rects, vw, vh, scale);
+            let (home_x, home_y) = board_canvas::home_offset(&rects, &virtual_bounds, scale);
+            scroll_handle.set_offset(gpui_kit::point(gpui_kit::px(home_x), gpui_kit::px(home_y)));
+        }
         cx.notify();
     }
 
@@ -2427,9 +2487,6 @@ impl CanvasView {
             .entry(board_path.to_string())
             .or_insert_with(ScrollHandle::new)
             .clone();
-        let bounds = scroll_handle.bounds();
-        let vw = bounds.size.width.as_f32();
-        let vh = bounds.size.height.as_f32();
         let offset = scroll_handle.offset();
         let (nx, ny) = Viewport::anchor_preserving_offset_at(
             old_scale,
@@ -2439,18 +2496,10 @@ impl CanvasView {
             offset.x.as_f32(),
             offset.y.as_f32(),
         );
-        // Wave B': the dynamic margin is recalculated on zoom and shifts
-        // the virtual content origin; apply the pure correction when the
-        // viewport size is resolved (before the first layout it is zero
-        // and the next zoom corrects itself, as in apply_zoom).
-        let (nx, ny) = if vw > 0.0 && vh > 0.0 {
-            (
-                nx + Viewport::margin_zoom_correction(vw, old_scale, new_scale),
-                ny + Viewport::margin_zoom_correction(vh, old_scale, new_scale),
-            )
-        } else {
-            (nx, ny)
-        };
+        // The virtual content origin is the stable constant
+        // (board_canvas::VIRTUAL_ORIGIN), so zoom no longer shifts it
+        // and no margin correction applies (removed with the
+        // stable-origin infinite canvas).
         scroll_handle.set_offset(gpui_kit::point(gpui_kit::px(nx), gpui_kit::px(ny)));
         cx.notify();
     }
@@ -4746,6 +4795,7 @@ impl CanvasView {
                 handle: scroll_handle.clone(),
                 render_size: (viewport_w, viewport_h),
                 render_offset,
+                home_offset: board_canvas::home_offset(&rects, &virtual_bounds, scale),
                 board_path: board_path.to_string(),
                 initialized: state.offset_initialized.clone(),
             }),
@@ -4848,6 +4898,28 @@ impl CanvasView {
         if self.profiling_enabled {
             canvas_region = canvas_region.child(profiling_hud(&self.live_probe, colors));
         }
+
+        // Floating reset-view button (bottom-right of the canvas):
+        // returns the view to the home offset and 100% zoom so the user
+        // cannot get lost on the infinite canvas. Same overlay pattern
+        // as the profiling HUD — an absolutely positioned sibling after
+        // the scroll capture, unaffected by board scroll and zoom. The
+        // click stops propagation so it neither selects nor clears a
+        // placement through the canvas region's own click handler.
+        let reset_view_button = div().absolute().bottom(px(16.0)).right(px(16.0)).child(
+            Button::new("reset-view-button")
+                .icon(IconName::Frame)
+                .tooltip("Reset view")
+                .xsmall()
+                .ghost()
+                .on_click(
+                    cx.listener(|this, _event: &gpui_kit::ClickEvent, _window, cx| {
+                        cx.stop_propagation();
+                        this.reset_view(cx);
+                    }),
+                ),
+        );
+        canvas_region = canvas_region.child(reset_view_button);
 
         canvas_region
     }
@@ -6382,6 +6454,239 @@ mod tests {
             .unwrap();
         }
 
+        /// Infinite canvas: the board pans ~50k px beyond home in every
+        /// direction without the prepaint clamp pulling the offset back
+        /// (the old one-viewport margin clamped at ~1k px).
+        #[gpui_kit::test]
+        async fn board_pans_far_beyond_the_old_margin_production(cx: &mut TestAppContext) {
+            let (window_handle, view) = open_hello_project(cx).await;
+            cx.update_window(window_handle, |_, window, cx| {
+                settle_board(window, cx, &view, "hello.board.json");
+                let handle = view
+                    .read(cx)
+                    .scroll_handle_read("hello.board.json")
+                    .expect("handle");
+                let home = handle.offset();
+                let max = handle.max_offset();
+                assert!(
+                    max.x.as_f32() > 100_000.0 && max.y.as_f32() > 100_000.0,
+                    "pan range must be effectively infinite: {max:?}"
+                );
+                // Pan 50k px right/down from home.
+                let far = point(
+                    px(home.x.as_f32() - 50_000.0),
+                    px(home.y.as_f32() - 50_000.0),
+                );
+                view.update(cx, |v, cx| {
+                    v.scroll_handle_for("hello.board.json").set_offset(far);
+                    cx.notify();
+                });
+                window.render_frame(cx);
+                window.render_frame(cx);
+                let after = view
+                    .read(cx)
+                    .scroll_handle_read("hello.board.json")
+                    .expect("handle")
+                    .offset();
+                assert_eq!(
+                    after, far,
+                    "the prepaint clamp must not pull the far offset back"
+                );
+                // And 50k px left/up from home (toward offset 0).
+                let far_up = point(
+                    px(home.x.as_f32() + 50_000.0),
+                    px(home.y.as_f32() + 50_000.0),
+                );
+                view.update(cx, |v, cx| {
+                    v.scroll_handle_for("hello.board.json").set_offset(far_up);
+                    cx.notify();
+                });
+                window.render_frame(cx);
+                window.render_frame(cx);
+                let after_up = view
+                    .read(cx)
+                    .scroll_handle_read("hello.board.json")
+                    .expect("handle")
+                    .offset();
+                assert_eq!(
+                    after_up, far_up,
+                    "the up/left pan must also survive the clamp"
+                );
+            })
+            .unwrap();
+        }
+
+        /// Regression test for the reported drag defect: dragging a
+        /// placement must move the placement with the pointer while the
+        /// board (scroll offset and pan range) stays put. The old
+        /// bbox-tracking origin pinned the dragged frame on screen and
+        /// slid the board instead.
+        #[gpui_kit::test]
+        async fn drag_move_moves_frame_without_moving_board_production(cx: &mut TestAppContext) {
+            let (window_handle, view) = open_hello_project(cx).await;
+            cx.update_window(window_handle, |_, window, cx| {
+                settle_board(window, cx, &view, "hello.board.json");
+                window.render_frame(cx);
+
+                let hits = view
+                    .read(cx)
+                    .active_project_state()
+                    .expect("project")
+                    .selection_hits
+                    .borrow()
+                    .clone();
+                // hello-mobile is the extremal top-left placement — the
+                // case that triggered the old origin-tracking defect.
+                let (_, rect) = hits
+                    .iter()
+                    .find(|(id, _)| id == "hello-mobile")
+                    .expect("hello-mobile hit");
+                let start = point(
+                    px(rect.origin.x.as_f32() + rect.size.width.as_f32() / 2.0),
+                    px(rect.origin.y.as_f32() + rect.size.height.as_f32() / 2.0),
+                );
+                let handle = view
+                    .read(cx)
+                    .scroll_handle_read("hello.board.json")
+                    .expect("handle");
+                let board_before = handle.offset();
+                let max_before = handle.max_offset();
+
+                dispatch_mouse_down(
+                    window,
+                    gpui_kit::MouseButton::Left,
+                    start,
+                    gpui_kit::Modifiers::none(),
+                    cx,
+                );
+                let target = point(px(start.x.as_f32() + 120.0), px(start.y.as_f32() + 80.0));
+                dispatch_mouse_move(
+                    window,
+                    target,
+                    Some(gpui_kit::MouseButton::Left),
+                    gpui_kit::Modifiers::none(),
+                    cx,
+                );
+                window.render_frame(cx);
+
+                let handle = view
+                    .read(cx)
+                    .scroll_handle_read("hello.board.json")
+                    .expect("handle");
+                assert_eq!(
+                    handle.offset(),
+                    board_before,
+                    "board must not pan during a placement drag"
+                );
+                assert_eq!(
+                    handle.max_offset(),
+                    max_before,
+                    "pan range must not change during the drag"
+                );
+
+                let hits2 = view
+                    .read(cx)
+                    .active_project_state()
+                    .expect("project")
+                    .selection_hits
+                    .borrow()
+                    .clone();
+                let (_, rect2) = hits2
+                    .iter()
+                    .find(|(id, _)| id == "hello-mobile")
+                    .expect("hello-mobile hit");
+                assert!(
+                    (rect2.origin.x.as_f32() - rect.origin.x.as_f32() - 120.0).abs() < 1.0,
+                    "dragged frame must follow the pointer on x: {rect2:?} vs {rect:?}"
+                );
+                assert!(
+                    (rect2.origin.y.as_f32() - rect.origin.y.as_f32() - 80.0).abs() < 1.0,
+                    "dragged frame must follow the pointer on y: {rect2:?} vs {rect:?}"
+                );
+
+                dispatch_mouse_up(
+                    window,
+                    gpui_kit::MouseButton::Left,
+                    target,
+                    gpui_kit::Modifiers::none(),
+                    cx,
+                );
+                window.render_frame(cx);
+            })
+            .unwrap();
+        }
+
+        /// The floating reset-view button handler returns the view to
+        /// home: 100% zoom and the offset that puts the placements bbox
+        /// top-left at the viewport top-left.
+        #[gpui_kit::test]
+        async fn reset_view_returns_to_home_production(cx: &mut TestAppContext) {
+            let (window_handle, view) = open_hello_project(cx).await;
+            cx.update_window(window_handle, |_, window, cx| {
+                settle_board(window, cx, &view, "hello.board.json");
+                // Pan and zoom far away from home.
+                view.update(cx, |v, vcx| {
+                    if let Some(state) = v.active_project_state_mut() {
+                        state
+                            .viewports
+                            .get_or_create("hello.board.json")
+                            .set_scale(2.5);
+                    }
+                    v.scroll_handle_for("hello.board.json")
+                        .set_offset(point(px(-123_000.0), px(-45_000.0)));
+                    vcx.notify();
+                });
+                window.render_frame(cx);
+
+                // Invoke the same handler the floating button calls.
+                view.update(cx, |v, vcx| v.reset_view(vcx));
+                window.render_frame(cx);
+
+                let scale = view
+                    .read(cx)
+                    .test_viewports()
+                    .get_or_default("hello.board.json")
+                    .scale();
+                assert_eq!(scale, 1.0, "reset restores 100% zoom");
+
+                let (offset, vw, vh) = view.update(cx, |v, _cx| {
+                    let handle = v.scroll_handle_read("hello.board.json").expect("handle");
+                    let bounds = handle.bounds();
+                    (
+                        handle.offset(),
+                        bounds.size.width.as_f32(),
+                        bounds.size.height.as_f32(),
+                    )
+                });
+                let expected = view
+                    .read(cx)
+                    .active_project_state()
+                    .map(|state| {
+                        let board = state
+                            .loaded
+                            .workspace
+                            .boards
+                            .iter()
+                            .find(|(p, _)| p == "hello.board.json")
+                            .map(|(_, b)| b)
+                            .expect("hello board");
+                        let rects = board_canvas::placement_rects(&state.loaded.workspace, board);
+                        let vb = board_canvas::virtual_content_bounds(&rects, vw, vh, 1.0);
+                        board_canvas::home_offset(&rects, &vb, 1.0)
+                    })
+                    .expect("active project");
+                assert!(
+                    (offset.x.as_f32() - expected.0).abs() < 1.0,
+                    "reset restores the home x: {offset:?} expected {expected:?}"
+                );
+                assert!(
+                    (offset.y.as_f32() - expected.1).abs() < 1.0,
+                    "reset restores the home y: {offset:?} expected {expected:?}"
+                );
+            })
+            .unwrap();
+        }
+
         /// Dispatch a key down + key up through a direct KeyDownEvent with
         /// `prefer_character_input: false`, avoiding `with_simulated_ime()`.
         /// This is the enter/tab branch of gpui-kit's `press_key`
@@ -6711,9 +7016,10 @@ mod tests {
                 );
 
                 // Assert the active board offset shows the fitted bbox
-                // from the viewport's top-left (wave B'): the virtual
-                // content starts one viewport margin before the bbox, so
-                // the offset is exactly one viewport per axis.
+                // from the viewport's top-left: the home offset under
+                // the stable-origin scheme (bbox top-left at the
+                // viewport top-left), computed independently here from
+                // the same pure helpers the production path uses.
                 let (offset, vw, vh) = view.update(cx, |v, _cx| {
                     let handle = v
                         .scroll_handle_read("hello.board.json")
@@ -6725,16 +7031,29 @@ mod tests {
                         bounds.size.height.as_f32(),
                     )
                 });
-                assert_eq!(
-                    offset.x.as_f32(),
-                    -vw,
-                    "fit aligns the bbox top-left: offset.x = -viewport_w"
-                );
-                assert_eq!(
-                    offset.y.as_f32(),
-                    -vh,
-                    "fit aligns the bbox top-left: offset.y = -viewport_h"
-                );
+                let expected_home = view.read(cx).active_project_state().map(|state| {
+                    let board = state
+                        .loaded
+                        .workspace
+                        .boards
+                        .iter()
+                        .find(|(p, _)| p == "hello.board.json")
+                        .map(|(_, b)| b)
+                        .expect("hello board");
+                    let rects = board_canvas::placement_rects(&state.loaded.workspace, board);
+                    let vb = board_canvas::virtual_content_bounds(&rects, vw, vh, scale_after);
+                    board_canvas::home_offset(&rects, &vb, scale_after)
+                });
+                if let Some((hx, hy)) = expected_home {
+                    assert!(
+                        (offset.x.as_f32() - hx).abs() < 1.0,
+                        "fit aligns the bbox top-left: offset.x {offset:?} expected home {hx}"
+                    );
+                    assert!(
+                        (offset.y.as_f32() - hy).abs() < 1.0,
+                        "fit aligns the bbox top-left: offset.y {offset:?} expected home {hy}"
+                    );
+                }
             })
             .unwrap();
         }
@@ -7193,19 +7512,15 @@ mod tests {
                 // Anchor content at old scale 2.0, offset (-100, -100):
                 //   anchor_content = (anchor_local - offset) / old_scale
                 //                  = (anchor_local + 100) / 2.0
-                // New offset at scale 2.2 (wave B'): the standard anchor
-                // term plus the dynamic-margin correction
-                //   viewport_axis * (new_scale / old_scale - 1),
-                // because the one-viewport margin is recalculated on zoom
-                // and shifts the virtual content origin.
+                // New offset at scale 2.2: the standard anchor term.
+                // The virtual content origin is the stable constant, so
+                // zoom no longer shifts it and no margin correction
+                // applies (removed with the stable-origin infinite
+                // canvas).
                 let anchor_content_x = (anchor_local_x - (-100.0)) / 2.0;
                 let anchor_content_y = (anchor_local_y - (-100.0)) / 2.0;
-                let correction_x =
-                    Viewport::margin_zoom_correction(bounds.size.width.as_f32(), 2.0, 2.2);
-                let correction_y =
-                    Viewport::margin_zoom_correction(bounds.size.height.as_f32(), 2.0, 2.2);
-                let expected_ox = anchor_local_x - anchor_content_x * 2.2 + correction_x;
-                let expected_oy = anchor_local_y - anchor_content_y * 2.2 + correction_y;
+                let expected_ox = anchor_local_x - anchor_content_x * 2.2;
+                let expected_oy = anchor_local_y - anchor_content_y * 2.2;
                 let offset = view.update(cx, |v, _cx| {
                     v.scroll_handle_read("hello.board.json")
                         .expect("handle")
@@ -11684,13 +11999,35 @@ mod tests {
                     "initial frame demand must settle"
                 );
 
+                // Controlled offset: the same screen position as the
+                // original (-400, -800) under the old bbox-tracking
+                // origin, expressed in the stable-origin space —
+                // home + (w0 - 400, h0 - 800).
+                let (home_x, home_y) = view
+                    .read(cx)
+                    .active_project_state()
+                    .map(|state| {
+                        let board = state
+                            .loaded
+                            .workspace
+                            .boards
+                            .iter()
+                            .find(|(p, _)| p == "cull.board.json")
+                            .map(|(_, b)| b)
+                            .expect("cull board");
+                        let rects = board_canvas::placement_rects(&state.loaded.workspace, board);
+                        let vb = board_canvas::virtual_content_bounds(&rects, w0, h0, 1.0);
+                        board_canvas::home_offset(&rects, &vb, 1.0)
+                    })
+                    .expect("active project");
+                let (ox, oy) = (home_x + w0 - 400.0, home_y + h0 - 800.0);
                 view.update(cx, |v, cx| {
                     v.scroll_handle_for("cull.board.json")
-                        .set_offset(point(px(-400.0), px(-800.0)));
+                        .set_offset(point(px(ox), px(oy)));
                     cx.notify();
                 });
                 window.render_frame(cx);
-                assert_eq!(board.offset(), point(px(-400.0), px(-800.0)));
+                assert_eq!(board.offset(), point(px(ox), px(oy)));
                 {
                     let registry = view.read(cx).test_frame_scroll_handles().borrow();
                     assert!(
@@ -11747,16 +12084,14 @@ mod tests {
                     ..rects[1].clone()
                 };
                 assert!(
-                    !board_canvas::PlacementViewport::from_scroll_offset(
-                        -400.0, -800.0, w0, h0, 1.0
-                    )
-                    .intersects_with_hairline(&old_far_shifted, 1.0),
+                    !board_canvas::PlacementViewport::from_scroll_offset(ox, oy, w0, h0, 1.0)
+                        .intersects_with_hairline(&old_far_shifted, 1.0),
                     "old viewport culls the old shifted far rect"
                 );
                 assert!(
                     board_canvas::PlacementViewport::from_scroll_offset(
-                        -400.0,
-                        -800.0,
+                        ox,
+                        oy,
                         w0,
                         h0 + 600.0,
                         1.0
@@ -11778,7 +12113,7 @@ mod tests {
                 let resized = board.bounds();
                 assert!((resized.size.width.as_f32() - w0).abs() < 0.01);
                 assert!((resized.size.height.as_f32() - (h0 + 600.0)).abs() < 0.01);
-                assert_eq!(board.offset(), point(px(-400.0), px(-800.0)));
+                assert_eq!(board.offset(), point(px(ox), px(oy)));
                 {
                     let registry = view.read(cx).test_frame_scroll_handles().borrow();
                     assert!(
@@ -11805,8 +12140,8 @@ mod tests {
                 let healed_virtual =
                     board_canvas::virtual_content_bounds(&rects, w0, h0 + 600.0, 1.0);
                 let healed_viewport = board_canvas::PlacementViewport::from_scroll_offset(
-                    -400.0,
-                    -800.0,
+                    ox,
+                    oy,
                     w0,
                     h0 + 600.0,
                     1.0,
