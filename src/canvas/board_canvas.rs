@@ -373,15 +373,15 @@ pub const HOME_PADDING: f32 = 48.0;
 /// view on first display and the floating reset-view button target.
 ///
 /// The initial zoom always tries to show every placement: the fit scale
-/// (bbox into the viewport) is used when achievable within the zoom
-/// limits, capped at [`super::viewport::DEFAULT_SCALE`] (home never zooms
-/// in past 100%). The bbox stays left-aligned and is vertically centered
-/// whenever there is space (the centering degenerates to top-aligned when
-/// the content fills the viewport height). When the content is too large
-/// to fit even at [`super::viewport::MIN_SCALE`], the scale clamps to
-/// MIN_SCALE and the bbox sits at the left edge with [`HOME_PADDING`],
-/// vertically centered, so the user lands on readable content instead of
-/// empty canvas.
+/// discounts [`HOME_PADDING`] on every side (the padding is achieved via
+/// zoom, so the content never touches the canvas edges while zoom-out
+/// range remains) and is used when achievable within the zoom limits,
+/// capped at [`super::viewport::DEFAULT_SCALE`] (home never zooms in past
+/// 100%). The bbox sits with its left edge at the padding and is
+/// vertically centered whenever there is space. When the content is too
+/// large to fit even at [`super::viewport::MIN_SCALE`], the scale clamps
+/// to MIN_SCALE with the same left-padding and vertical centering, so the
+/// user lands on readable content instead of empty canvas.
 pub fn home_view(rects: &[PlacementRect], viewport_w: f32, viewport_h: f32) -> (f32, f32, f32) {
     home_view_for_bbox(placements_bbox(rects), viewport_w, viewport_h)
 }
@@ -399,24 +399,25 @@ pub(crate) fn home_view_for_bbox(
     let bbox_h = (max_y - min_y).max(1.0);
     let vw = viewport_w.max(1.0);
     let vh = viewport_h.max(1.0);
-    let fit = (vw / bbox_w).min(vh / bbox_h);
-    if fit >= super::viewport::MIN_SCALE {
-        let scale = fit.min(super::viewport::DEFAULT_SCALE);
-        let bounds = virtual_content_bounds_for_bbox(bbox, vw, vh, scale);
-        // Horizontal stays legacy left-aligned; vertical centers the bbox
-        // whenever there is space — the centering formula degenerates to
-        // top-aligned exactly when the content fills the viewport height
-        // (scale <= fit guarantees the content never overflows).
-        let ox = -((min_x - bounds.origin_x) * scale);
-        let oy = vh / 2.0 - ((min_y + max_y) / 2.0 - bounds.origin_y) * scale;
-        (scale, ox, oy)
+    // The padding is achieved via zoom: the fit discounts the padding on
+    // every side, so the content never touches the canvas edges while
+    // zoom-out range remains.
+    let avail_w = (vw - 2.0 * HOME_PADDING).max(1.0);
+    let avail_h = (vh - 2.0 * HOME_PADDING).max(1.0);
+    let fit = (avail_w / bbox_w).min(avail_h / bbox_h);
+    let scale = if fit >= super::viewport::MIN_SCALE {
+        fit.min(super::viewport::DEFAULT_SCALE)
     } else {
-        let scale = super::viewport::MIN_SCALE;
-        let bounds = virtual_content_bounds_for_bbox(bbox, vw, vh, scale);
-        let ox = HOME_PADDING - (min_x - bounds.origin_x) * scale;
-        let oy = vh / 2.0 - ((min_y + max_y) / 2.0 - bounds.origin_y) * scale;
-        (scale, ox, oy)
-    }
+        super::viewport::MIN_SCALE
+    };
+    let bounds = virtual_content_bounds_for_bbox(bbox, vw, vh, scale);
+    // Left edge at the padding; vertically centered whenever there is
+    // space — the centering degenerates to padded-top exactly when the
+    // content fills the available height (scale <= fit guarantees the
+    // content never overflows the available area in the fit case).
+    let ox = HOME_PADDING - (min_x - bounds.origin_x) * scale;
+    let oy = vh / 2.0 - ((min_y + max_y) / 2.0 - bounds.origin_y) * scale;
+    (scale, ox, oy)
 }
 
 /// Visible board region used for placement culling.
@@ -1067,21 +1068,34 @@ mod tests {
     #[test]
     fn home_view_fits_oversized_content_and_caps_at_100_percent() {
         let rects = home_test_rects();
-        // bbox 846x844. Viewport 500x400: fit = min(500/846, 400/844)
-        // = 0.474 — achievable, so the home scale is the fit (below the
-        // 100% cap) and every placement is inside the viewport.
+        // bbox 846x844. Viewport 500x400: the fit discounts the padding
+        // on every side — fit = min((500-96)/846, (400-96)/844) = 0.360 —
+        // achievable, so the home scale is the fit (below the 100% cap)
+        // and every placement sits inside the padded area.
         let (vw, vh) = (500.0f32, 400.0f32);
         let (scale, ox, oy) = home_view(&rects, vw, vh);
-        let expected_fit = (vw / 846.0f32).min(vh / 844.0f32);
+        let expected_fit =
+            ((vw - 2.0 * HOME_PADDING) / 846.0f32).min((vh - 2.0 * HOME_PADDING) / 844.0f32);
         assert!((scale - expected_fit).abs() < 0.001, "scale {scale}");
         let (min_x, min_y, max_x, max_y) = placements_bbox(&rects);
         let vb = virtual_content_bounds(&rects, vw, vh, scale);
-        // Top-left positioning: bbox min lands at screen (0, 0) and the
-        // bbox max lands inside the viewport on both axes.
+        // Left edge at the padding, vertically centered (height-limited
+        // here, so the centering degenerates to padded-top), and the bbox
+        // max lands inside the padded area on both axes.
         let sx = |x: f32| (x - vb.origin_x) * scale + ox;
         let sy = |y: f32| (y - vb.origin_y) * scale + oy;
-        assert!(sx(min_x).abs() < 0.01 && sy(min_y).abs() < 0.01);
-        assert!(sx(max_x) <= vw + 0.01 && sy(max_y) <= vh + 0.01);
+        assert!(
+            (sx(min_x) - HOME_PADDING).abs() < 0.01,
+            "bbox left at padding: {}",
+            sx(min_x)
+        );
+        let center = (sy(min_y) + sy(max_y)) / 2.0;
+        assert!(
+            (center - vh / 2.0).abs() < 0.01,
+            "bbox vertically centered: {center}"
+        );
+        assert!(sx(max_x) <= vw - HOME_PADDING + 0.01);
+        assert!(sy(max_y) <= vh - HOME_PADDING + 0.01);
         // Viewport 2000x2000: fit > 1, capped at 100%.
         let (scale2, _, _) = home_view(&rects, 2000.0, 2000.0);
         assert_eq!(scale2, crate::canvas::viewport::DEFAULT_SCALE);
@@ -1090,7 +1104,9 @@ mod tests {
         // the bbox is vertically centered (not top-aligned).
         let (vw3, vh3) = (500.0f32, 2000.0f32);
         let (scale3, ox3, oy3) = home_view(&rects, vw3, vh3);
-        let expected3 = (vw3 / 846.0f32).min(vh3 / 844.0f32).min(1.0);
+        let expected3 = ((vw3 - 2.0 * HOME_PADDING) / 846.0f32)
+            .min((vh3 - 2.0 * HOME_PADDING) / 844.0f32)
+            .min(1.0);
         assert!((scale3 - expected3).abs() < 0.001, "scale {scale3}");
         let vb3 = virtual_content_bounds(&rects, vw3, vh3, scale3);
         let sy3 = |y: f32| (y - vb3.origin_y) * scale3 + oy3;
@@ -1099,18 +1115,23 @@ mod tests {
             (center3 - vh3 / 2.0).abs() < 0.01,
             "bbox vertically centered when there is space: {center3}"
         );
-        // Horizontal stays left-aligned at the viewport left.
+        // Horizontal: left edge at the padding.
         let sx3 = |x: f32| (x - vb3.origin_x) * scale3 + ox3;
-        assert!(sx3(min_x).abs() < 0.01, "bbox left at viewport left");
+        assert!(
+            (sx3(min_x) - HOME_PADDING).abs() < 0.01,
+            "bbox left at padding: {}",
+            sx3(min_x)
+        );
     }
 
     #[test]
     fn home_view_falls_back_to_min_scale_left_padded_and_vertically_centered() {
         let rects = home_test_rects();
-        // bbox 846x844 in a 60x40 viewport: fit = 0.047 < MIN_SCALE
-        // (0.1) — showing everything is impossible, so the scale clamps
-        // to MIN_SCALE, the bbox's left edge sits at HOME_PADDING from
-        // the viewport's left, and the bbox is vertically centered.
+        // bbox 846x844 in a 60x40 viewport: the padded fit is far below
+        // MIN_SCALE (0.1) — showing everything is impossible, so the
+        // scale clamps to MIN_SCALE, the bbox's left edge sits at
+        // HOME_PADDING from the viewport's left, and the bbox is
+        // vertically centered.
         let (vw, vh) = (60.0f32, 40.0f32);
         let (scale, ox, oy) = home_view(&rects, vw, vh);
         assert_eq!(scale, crate::canvas::viewport::MIN_SCALE);

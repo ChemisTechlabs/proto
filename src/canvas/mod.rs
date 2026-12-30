@@ -1037,12 +1037,23 @@ impl Element for OwnerHitbox {
                 if offset.x.as_f32() == 0.0 && offset.y.as_f32() == 0.0 {
                     init.weak_view
                         .update(cx, |view, _vcx| {
+                            #[cfg(test)]
+                            let force_legacy = view.test_legacy_home_init;
+                            #[cfg(not(test))]
+                            let force_legacy = false;
                             let Some(state) = view.active_project_state_mut() else {
                                 return;
                             };
-                            let (scale, ox, oy) = if state.viewports.contains(&init.board_path) {
-                                // Explicit scale: legacy top-left home
-                                // offset at that scale.
+                            // Fresh board (no explicit scale, not forced
+                            // legacy): the fit-all home view, with the
+                            // padding achieved via zoom. Otherwise the
+                            // legacy top-left home offset at the current
+                            // scale, creating no viewport entries.
+                            let fresh =
+                                !force_legacy && !state.viewports.contains(&init.board_path);
+                            let (scale, ox, oy) = if fresh {
+                                board_canvas::home_view_for_bbox(init.bbox, w, h)
+                            } else {
                                 let s = state.viewports.get_or_default(&init.board_path).scale();
                                 let vb = board_canvas::virtual_content_bounds_for_bbox(
                                     init.bbox, w, h, s,
@@ -1050,14 +1061,13 @@ impl Element for OwnerHitbox {
                                 let (ox, oy) =
                                     board_canvas::home_offset_for_bbox(init.bbox, &vb, s);
                                 (s, ox, oy)
-                            } else {
-                                // Fresh board: the fit-all home view.
-                                board_canvas::home_view_for_bbox(init.bbox, w, h)
                             };
-                            state
-                                .viewports
-                                .get_or_create(&init.board_path)
-                                .set_scale(scale);
+                            if fresh {
+                                state
+                                    .viewports
+                                    .get_or_create(&init.board_path)
+                                    .set_scale(scale);
+                            }
                             init.handle
                                 .set_offset(gpui_kit::point(gpui_kit::px(ox), gpui_kit::px(oy)));
                         })
@@ -1710,6 +1720,12 @@ pub struct CanvasView {
     /// highlight) through the real view → panel → paint path.
     #[cfg(all(test, feature = "driver"))]
     pub(crate) test_probe: Option<std::rc::Rc<custom_canvas::Probe>>,
+    /// Test-only: force the legacy top-left home init (scale untouched)
+    /// instead of the fit-all home view, for fixture tests that assert
+    /// screen coordinates derived from scale 1.0. Reads as false in
+    /// non-test builds.
+    #[cfg(test)]
+    pub(crate) test_legacy_home_init: bool,
     /// Issue #80: the app-wide live frame-time probe, lent into the
     /// canvas element each render while profiling is enabled (the same
     /// ownership pattern as `owner_counter` / the shaping cache). When
@@ -1969,6 +1985,8 @@ impl CanvasView {
             profiling_enabled: false,
             #[cfg(all(test, feature = "driver"))]
             test_probe: None,
+            #[cfg(test)]
+            test_legacy_home_init: false,
             live_probe: std::rc::Rc::new(custom_canvas::LiveFrameProbe::new()),
             profiling_panel,
         };
@@ -5997,30 +6015,15 @@ mod tests {
         /// Helper: open a headless window with the real CanvasView, load
         /// the project directory through the production open-result path,
         /// and return the window handle and view entity.
-        /// Pin the legacy 100% initial scale for every board of the open
-        /// project by creating explicit viewport entries. Fixture projects
-        /// whose content overflows the test viewport at 100% (router,
-        /// culling) are used by routing/culling tests that assert screen
-        /// coordinates derived from scale 1.0 — they are not about the
-        /// initial fit. With an explicit entry the prepaint home-view init
-        /// takes its legacy branch (top-left home offset at the existing
-        /// scale), so the offset timeline and the offset_initialized
-        /// culling guard keep their exact legacy lifecycle.
-        fn pin_legacy_scale(view: &gpui_kit::Entity<CanvasView>, cx: &mut gpui_kit::App) {
+        /// Force the legacy top-left home init (scale untouched) for the
+        /// open project's view — for fixture tests that assert screen
+        /// coordinates derived from scale 1.0 and are not about the
+        /// initial fit. Sets the test-only flag before the first frame
+        /// renders, so the prepaint home-view init takes its legacy
+        /// branch for every board.
+        fn pin_legacy_home_init(view: &gpui_kit::Entity<CanvasView>, cx: &mut gpui_kit::App) {
             view.update(cx, |v, _vcx| {
-                let Some(state) = v.active_project_state_mut() else {
-                    return;
-                };
-                let board_paths: Vec<String> = state
-                    .loaded
-                    .workspace
-                    .boards
-                    .iter()
-                    .map(|(p, _)| p.clone())
-                    .collect();
-                for path in board_paths {
-                    state.viewports.get_or_create(&path).set_scale(1.0);
-                }
+                v.test_legacy_home_init = true;
             });
         }
 
@@ -6069,7 +6072,7 @@ mod tests {
                                 v.apply_open_result(&dir, window, cx, result);
                             });
                             if legacy_scale {
-                                pin_legacy_scale(&view, cx);
+                                pin_legacy_home_init(&view, cx);
                             }
                             view
                         },
@@ -6089,7 +6092,9 @@ mod tests {
             let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("examples/hello_tabs_proto")
                 .to_path_buf();
-            open_project_dir(cx, dir).await
+            // Legacy init: hello fixture tests assert screen coordinates
+            // derived from scale 1.0 and are not about the initial fit.
+            open_project_dir_legacy_scale(cx, dir).await
         }
 
         /// Wave C': the Boards panel model tracks the active project and
@@ -6828,7 +6833,6 @@ mod tests {
                     .test_viewports()
                     .get_or_default("hello.board.json")
                     .scale();
-                assert_eq!(scale, 1.0, "reset restores 100% zoom");
 
                 let (offset, vw, vh) = view.update(cx, |v, _cx| {
                     let handle = v.scroll_handle_read("hello.board.json").expect("handle");
@@ -6855,6 +6859,13 @@ mod tests {
                         (board_canvas::home_view(&rects, vw, vh), rects)
                     })
                     .expect("active project");
+                // Reset restores the home view scale (the padded fit,
+                // capped at 100%) — not necessarily 100%.
+                assert!(
+                    (scale - expected.0).abs() < 0.001,
+                    "reset restores the home scale: {scale} expected {}",
+                    expected.0
+                );
                 assert!(
                     (offset.x.as_f32() - expected.1).abs() < 1.0,
                     "reset restores the home x: {offset:?} expected {expected:?}"
@@ -6863,10 +6874,10 @@ mod tests {
                     (offset.y.as_f32() - expected.2).abs() < 1.0,
                     "reset restores the home y: {offset:?} expected {expected:?}"
                 );
-                // Hello (846x844) fits at 100% with vertical space in the
-                // ~866px viewport: the home view centers it vertically.
-                let vb = board_canvas::virtual_content_bounds(&rects, vw, vh, 1.0);
-                let sy = |y: f32| (y - vb.origin_y) + offset.y.as_f32();
+                // Hello (846x844) with the padded fit leaves vertical
+                // space in the viewport: the home view centers it.
+                let vb = board_canvas::virtual_content_bounds(&rects, vw, vh, expected.0);
+                let sy = |y: f32| (y - vb.origin_y) * expected.0 + offset.y.as_f32();
                 let (min_y, max_y) = (0.0f32, 844.0f32);
                 let center = (sy(min_y) + sy(max_y)) / 2.0;
                 assert!(
@@ -6995,28 +7006,42 @@ mod tests {
                     })
                     .expect("active project");
 
-                // Router board: one 600x2000 placement at (0, 0).
-                let expected_fit = (vw / 600.0f32).min(vh / 2000.0f32).min(1.0);
+                // Router board: one 600x2000 placement at (0, 0). The
+                // fit discounts the padding on every side (padding via
+                // zoom), so margins appear on all sides.
+                let pad = board_canvas::HOME_PADDING;
+                let expected_fit = ((vw - 2.0 * pad) / 600.0f32)
+                    .min((vh - 2.0 * pad) / 2000.0f32)
+                    .min(1.0);
                 assert!(
                     (scale - expected_fit).abs() < 0.001,
                     "home scale {scale} expected fit {expected_fit}"
                 );
-                // Every placement visible: the bbox maps inside the
-                // viewport, left-aligned and (height-limited here)
-                // top-aligned.
+                // Margins on every side: left edge at the padding,
+                // vertically centered (height-limited here, so the
+                // centering degenerates to padded-top), and the bbox max
+                // inside the padded area.
                 let vb = board_canvas::virtual_content_bounds(&rects, vw, vh, scale);
                 let sx = |x: f32| (x - vb.origin_x) * scale + offset.x.as_f32();
                 let sy = |y: f32| (y - vb.origin_y) * scale + offset.y.as_f32();
                 assert!(
-                    sx(0.0).abs() < 1.0,
-                    "bbox left at viewport left: {}",
+                    (sx(0.0) - pad).abs() < 1.0,
+                    "bbox left at padding: {}",
                     sx(0.0)
                 );
-                assert!(sy(0.0).abs() < 1.0, "bbox top at viewport top: {}", sy(0.0));
-                assert!(sx(600.0) <= vw + 1.0, "bbox right visible: {}", sx(600.0));
+                let center = (sy(0.0) + sy(2000.0)) / 2.0;
                 assert!(
-                    sy(2000.0) <= vh + 1.0,
-                    "bbox bottom visible: {}",
+                    (center - vh / 2.0).abs() < 1.0,
+                    "bbox vertically centered: {center}"
+                );
+                assert!(
+                    sx(600.0) <= vw - pad + 1.0,
+                    "bbox right inside padding: {}",
+                    sx(600.0)
+                );
+                assert!(
+                    sy(2000.0) <= vh - pad + 1.0,
+                    "bbox bottom inside padding: {}",
                     sy(2000.0)
                 );
 
@@ -7171,6 +7196,9 @@ mod tests {
                             view.update(cx, |v, _| {
                                 v.store = Some(store.clone());
                                 v.live_hub = Some(hub.clone());
+                                // Legacy init: fixture tests assert screen
+                                // coordinates derived from scale 1.0.
+                                v.test_legacy_home_init = true;
                             });
                             view
                         },

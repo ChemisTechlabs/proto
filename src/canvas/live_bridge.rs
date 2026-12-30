@@ -959,6 +959,9 @@ mod tests {
                             view.update(cx, |v, _| {
                                 v.store = Some(store.clone());
                                 v.live_hub = Some(hub.clone());
+                                // Legacy init: fixture tests assert screen
+                                // coordinates derived from scale 1.0.
+                                v.test_legacy_home_init = true;
                             });
                             view
                         },
@@ -1155,6 +1158,9 @@ mod tests {
                             view.update(cx, |v, _| {
                                 v.store = Some(store.clone());
                                 v.live_hub = Some(hub.clone());
+                                // Legacy init: fixture tests assert screen
+                                // coordinates derived from scale 1.0.
+                                v.test_legacy_home_init = true;
                             });
                             view
                         },
@@ -1262,6 +1268,9 @@ mod tests {
                             view.update(cx, |v, _| {
                                 v.store = Some(store.clone());
                                 v.live_hub = Some(hub.clone());
+                                // Legacy init: fixture tests assert screen
+                                // coordinates derived from scale 1.0.
+                                v.test_legacy_home_init = true;
                             });
                             view
                         },
@@ -1362,6 +1371,9 @@ mod tests {
                             view.update(cx, |v, _| {
                                 v.store = Some(store.clone());
                                 v.live_hub = Some(hub.clone());
+                                // Legacy init: fixture tests assert screen
+                                // coordinates derived from scale 1.0.
+                                v.test_legacy_home_init = true;
                             });
                             view
                         },
