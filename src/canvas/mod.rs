@@ -601,6 +601,10 @@ pub(crate) struct OwnerHitState {
     hitbox: Option<gpui_kit::Hitbox>,
     /// Prepaint sequence: higher = painted later = topmost.
     sequence: u64,
+    /// Issue #84: the owner element's bounds in window coordinates,
+    /// captured at prepaint. Read by the selection overlay to convert
+    /// screen coordinates to canvas-region-relative coordinates.
+    pub(crate) bounds: Option<Bounds<Pixels>>,
 }
 
 /// Custom-path scroll metrics published by the canvas engine at
@@ -664,6 +668,7 @@ impl OwnerHitState {
         *state.borrow_mut() = OwnerHitState {
             hitbox: Some(hitbox),
             sequence,
+            bounds: Some(bounds),
         };
     }
 
@@ -685,6 +690,7 @@ impl OwnerHitState {
     /// the retained handle.
     pub(crate) fn invalidate(&mut self) {
         self.hitbox = None;
+        self.bounds = None;
     }
 }
 
@@ -701,6 +707,23 @@ pub(crate) struct BoardOffsetInit {
     render_offset: gpui_kit::Point<gpui_kit::Pixels>,
     board_path: String,
     initialized: std::rc::Rc<std::cell::RefCell<std::collections::HashSet<String>>>,
+}
+
+/// Issue #85: state of an in-progress placement drag (drag-to-move).
+#[derive(Debug, Clone)]
+pub(crate) struct DragState {
+    /// The placement being dragged.
+    pub placement_id: String,
+    /// The board path captured at drag start.
+    pub board_path: String,
+    /// Mouse position (window coords) at drag start.
+    pub start_mouse: gpui_kit::Point<gpui_kit::Pixels>,
+    /// The placement's board-logical position at drag start.
+    pub start_placement_pos: (f32, f32),
+    /// Current drag delta in board-logical coordinates.
+    pub delta: (f32, f32),
+    /// Whether the drag has moved beyond the click threshold.
+    pub moved: bool,
 }
 
 /// Issue #83: pure hit-test of a screen position against the placement
@@ -1356,6 +1379,9 @@ pub struct CanvasView {
     /// applies to this board for its entire duration, even if the active
     /// tab changes mid-drag. Prevents pan migration to another board.
     pan_board_path: Option<String>,
+    /// Issue #85: placement drag state for drag-to-move. `None` when no
+    /// placement drag is in progress.
+    drag_state: Option<DragState>,
     /// Scroll gesture owner latch: the owner selected at the start of the
     /// current scroll gesture, kept fixed for the whole gesture so that
     /// content moving under the pointer (board pan, inner scroll) cannot
@@ -1631,6 +1657,7 @@ impl CanvasView {
             pan_last_position: None,
             last_pinch_instant: None,
             pan_board_path: None,
+            drag_state: None,
             scroll_gesture_owner: None,
             scroll_gesture_last_instant: None,
             _appearance_subscription: appearance_subscription,
@@ -2539,11 +2566,11 @@ impl CanvasView {
         cx.stop_propagation();
     }
 
-    /// Handle mouse down on the canvas region (wave 7).
+    /// Handle mouse down on the canvas region (wave 7, issue #85).
     ///
     /// Middle-button drag starts a pan. Left-button drag starts a pan only
-    /// when Space is held and the canvas owns focus. Ordinary left-drag
-    /// without Space does not pan.
+    /// when Space is held and the canvas owns focus. Ordinary left-button
+    /// down on a placement starts a placement drag (drag-to-move).
     fn handle_mouse_down(
         &mut self,
         event: &MouseDownEvent,
@@ -2558,20 +2585,66 @@ impl CanvasView {
             MouseButton::Left => self.space_held && self.canvas_focus.is_focused(window),
             _ => false,
         };
-        if !wants_pan {
+        if wants_pan {
+            self.pan_active = true;
+            self.pan_button = Some(event.button);
+            self.pan_last_position = Some(event.position);
+            // Capture the board path at pan start so a tab switch mid-drag
+            // cannot migrate the pan to another board.
+            self.pan_board_path = Some(path);
+            // Focus the canvas so subsequent key events (e.g. Space release)
+            // are delivered to this region.
+            self.canvas_focus.focus(window, cx);
+            cx.stop_propagation();
+            cx.notify();
             return;
         }
-        self.pan_active = true;
-        self.pan_button = Some(event.button);
-        self.pan_last_position = Some(event.position);
-        // Capture the board path at pan start so a tab switch mid-drag
-        // cannot migrate the pan to another board.
-        self.pan_board_path = Some(path);
-        // Focus the canvas so subsequent key events (e.g. Space release)
-        // are delivered to this region.
-        self.canvas_focus.focus(window, cx);
-        cx.stop_propagation();
-        cx.notify();
+        // Issue #85: left-button down on a placement starts a drag-to-move.
+        if event.button == MouseButton::Left && !self.space_held {
+            // Phase 1: read-only — hit-test and find the placement position.
+            let drag_info = self.active_project_state().and_then(|state| {
+                let hit = hit_test_placements(&state.selection_hits.borrow(), event.position)?;
+                let board = state
+                    .loaded
+                    .workspace
+                    .boards
+                    .iter()
+                    .find(|(p, _)| p == &path)
+                    .map(|(_, b)| b)?;
+                let placement = board.frames.iter().find(|p| p.id == hit)?;
+                let current_selection = state.tree.get(&path).and_then(|t| t.selection.clone());
+                Some((
+                    hit,
+                    (placement.position.x as f32, placement.position.y as f32),
+                    current_selection,
+                ))
+            });
+            if let Some((placement_id, start_pos, current_selection)) = drag_info {
+                self.drag_state = Some(DragState {
+                    placement_id: placement_id.clone(),
+                    board_path: path.clone(),
+                    start_mouse: event.position,
+                    start_placement_pos: start_pos,
+                    delta: (0.0, 0.0),
+                    moved: false,
+                });
+                // Select the placement being dragged.
+                let selection = tree_model::SelectionId::Placement(placement_id);
+                if current_selection.as_ref() != Some(&selection) {
+                    if let Some(state_mut) = self.active_project_state_mut() {
+                        state_mut.tree.entry(path.clone()).or_default().selection =
+                            Some(selection.clone());
+                    }
+                    let probe = TreeItem::new(selection.item_id(), "");
+                    self.tree_state.update(cx, |ts, cx| {
+                        ts.set_selected_item(Some(&probe), cx);
+                    });
+                }
+                self.canvas_focus.focus(window, cx);
+                cx.stop_propagation();
+                cx.notify();
+            }
+        }
     }
 
     /// Issue #83: handle a click on the canvas region for
@@ -3400,7 +3473,7 @@ impl CanvasView {
         state: &ProjectState,
         board: &crate::Board,
         board_path: &str,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
         colors: &ColorTokens,
     ) -> impl IntoElement {
@@ -3620,47 +3693,13 @@ impl CanvasView {
         // the same semantic token the deleted content div used; the
         // custom canvas root must keep painting no background of its own
         // so this token shows through.
-        // Issue #84: selection overlay — draw a highlight border around
-        // the selected placement. Positioned inside the scroll area at
-        // the placement's shifted rect (scaled by zoom), so it scrolls
-        // and zooms with the content. Absolute positioning keeps it out
-        // of the layout flow.
-        let selection_overlay = {
-            let selected_id = state
-                .tree
-                .get(board_path)
-                .and_then(|t| t.selection.as_ref())
-                .and_then(|sel| match sel {
-                    tree_model::SelectionId::Placement(id) => Some(id.clone()),
-                    tree_model::SelectionId::Node { placement, .. } => Some(placement.clone()),
-                });
-            selected_id.and_then(|id| {
-                shifted_rects.iter().find(|r| r.id == id).map(|rect| {
-                    div()
-                        .absolute()
-                        .left(px(rect.x * scale))
-                        .top(px(rect.y * scale))
-                        .w(px(rect.w * scale))
-                        .h(px(rect.h * scale))
-                        .border_2()
-                        .border_color(colors.ring)
-                        .rounded_md()
-                })
-            })
-        };
-
-        let mut scroll_area = div()
+        let scroll_area = div()
             .id(scroll_element_id)
             .flex_1()
             .overflow_scroll()
             .track_scroll(&scroll_handle)
             .bg(colors.background)
             .child(content);
-        if let Some(overlay) = selection_overlay {
-            scroll_area = scroll_area.child(overlay);
-        }
-
-        let is_focused = self.canvas_focus.is_focused(window);
 
         // Wave 7/A2: ScrollCapture wraps the scroll area; its capture-phase
         // listener routes every scroll event to a single owner (Wave A2)
@@ -3765,8 +3804,53 @@ impl CanvasView {
             )
             .child(scroll_capture);
 
-        if is_focused {
-            canvas_region = canvas_region.border_2().border_color(colors.ring);
+        // Issue #34: no focus border on pointer interaction with the
+        // board canvas. The previous `is_focused` border drew an
+        // input-style ring around the entire canvas region on every
+        // click, which read as an unwanted frame around the board and
+        // confused selection feedback. Keyboard focus indication is
+        // handled by the key-context/action system, not a visual ring.
+
+        // Issue #84: selection overlay — draw a highlight border around
+        // the selected placement. Uses the placement screen rects
+        // published by the canvas engine at prepaint (window
+        // coordinates) and the board owner's bounds (also window
+        // coordinates) to compute the canvas-region-relative position.
+        // Added as an absolutely positioned child of canvas_region,
+        // painted above the scroll content.
+        {
+            let selected_id = state
+                .tree
+                .get(board_path)
+                .and_then(|t| t.selection.as_ref())
+                .and_then(|sel| match sel {
+                    tree_model::SelectionId::Placement(id) => Some(id.clone()),
+                    tree_model::SelectionId::Node { placement, .. } => Some(placement.clone()),
+                });
+            if let Some(id) = selected_id {
+                let owner_bounds = state.board_owner.borrow().bounds;
+                let hit_rect = state
+                    .selection_hits
+                    .borrow()
+                    .iter()
+                    .find(|(pid, _)| pid == &id)
+                    .map(|(_, bounds)| *bounds);
+                if let (Some(owner), Some(hit)) = (owner_bounds, hit_rect) {
+                    let left = hit.origin.x - owner.origin.x;
+                    let top = hit.origin.y - owner.origin.y;
+                    canvas_region = canvas_region.child(
+                        div()
+                            .absolute()
+                            .left(left)
+                            .top(top)
+                            .w(hit.size.width)
+                            .h(hit.size.height)
+                            .border_2()
+                            .border_color(colors.ring)
+                            .rounded_md(),
+                    );
+                }
+            }
         }
 
         // Issue #80: the profiling HUD paints above the canvas as an
