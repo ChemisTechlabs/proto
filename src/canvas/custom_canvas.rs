@@ -3391,6 +3391,17 @@ pub struct CustomCanvas {
     /// (`set_node_culling`). When `false` the cull decision is skipped
     /// entirely and every node prepaints/paints as before issue #59.
     node_culling: bool,
+    /// Issue #83: shared sink for placement screen rects published at
+    /// prepaint. Each entry is `(placement_id, screen_bounds)` in window
+    /// coordinates, in paint order (later = topmost). The view clears
+    /// the sink at render time and hit-tests clicks against it — the
+    /// same pattern as the player-button hit sink. `None` in tests that
+    /// do not need click-to-select.
+    selection_hits: Option<Rc<RefCell<Vec<(String, Bounds<Pixels>)>>>>,
+    /// Issue #83: the `(placement_id, placement_box_path)` pairs to
+    /// look up in the prepaint screen rects. Computed at render time
+    /// from the generation, board path and placement ids.
+    selection_paths: Vec<(String, String)>,
 }
 
 impl CustomCanvas {
@@ -3412,6 +3423,8 @@ impl CustomCanvas {
             owner_counter: Rc::new(Cell::new(0)),
             shaping_cache: Rc::new(RefCell::new(ShapingCache::new())),
             node_culling: true,
+            selection_hits: None,
+            selection_paths: Vec::new(),
         }
     }
 
@@ -3440,6 +3453,23 @@ impl CustomCanvas {
     /// the same pattern as [`CustomCanvas::with_shaping_cache`].
     pub(crate) fn with_live_probe(mut self, probe: Rc<LiveFrameProbe>) -> Self {
         self.live_probe = Some(probe);
+        self
+    }
+
+    /// Share the view-owned selection hit sink (issue #83, production
+    /// hook): the view owns the `Rc` and lends it here each render so
+    /// the click handler can hit-test screen coordinates against
+    /// placement screen rects — the same pattern as
+    /// [`CustomCanvas::with_shaping_cache`]. `paths` maps each placement
+    /// id to its placement-box node path (the `{id_prefix}/placement`
+    /// key the prepaint screen rects are collected under).
+    pub(crate) fn with_selection_hits(
+        mut self,
+        sink: Rc<RefCell<Vec<(String, Bounds<Pixels>)>>>,
+        paths: Vec<(String, String)>,
+    ) -> Self {
+        self.selection_hits = Some(sink);
+        self.selection_paths = paths;
         self
     }
 
@@ -4069,6 +4099,19 @@ impl Element for CustomCanvas {
                 node_culling,
             )
         });
+
+        // Issue #83: publish placement screen rects for click-to-select.
+        // Look up each placement box path in the collected screen rects
+        // and push `(placement_id, screen_bounds)` to the view-owned
+        // sink, in board order (later = topmost for hit-testing).
+        if let Some(sink) = &self.selection_hits {
+            let mut hits = sink.borrow_mut();
+            for (placement_id, path) in &self.selection_paths {
+                if let Some((_, screen)) = screen_rects.iter().find(|(p, _)| p == path) {
+                    hits.push((placement_id.clone(), *screen));
+                }
+            }
+        }
 
         if let Some(probe) = &self.probe {
             *probe.hitboxes.borrow_mut() = hitboxes;

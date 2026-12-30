@@ -703,6 +703,22 @@ pub(crate) struct BoardOffsetInit {
     initialized: std::rc::Rc<std::cell::RefCell<std::collections::HashSet<String>>>,
 }
 
+/// Issue #83: pure hit-test of a screen position against the placement
+/// screen rects the canvas engine published at prepaint. The sink is in
+/// board order (later = topmost = latest painted), so the search
+/// iterates in reverse and the first containing rect wins. Returns the
+/// placement id of the topmost hit, or `None` when the position misses
+/// every placement.
+pub(crate) fn hit_test_placements(
+    hits: &[(String, gpui_kit::Bounds<gpui_kit::Pixels>)],
+    position: gpui_kit::Point<gpui_kit::Pixels>,
+) -> Option<String> {
+    hits.iter()
+        .rev()
+        .find(|(_, bounds)| bounds.contains(&position))
+        .map(|(placement_id, _)| placement_id.clone())
+}
+
 /// Wraps a scrollable container and registers a router hitbox for its
 /// visible region at prepaint. Layout, prepaint and paint are forwarded
 /// to the child, so the element tree and rendering are unchanged.
@@ -955,6 +971,14 @@ pub struct ProjectState {
     /// keyed by stable board path. Preserved across board switches; the
     /// wave-E' inspector reads the selection.
     pub(crate) tree: std::collections::HashMap<String, BoardTreeState>,
+    /// Issue #83: the placement screen rects the canvas engine
+    /// publishes at prepaint (cleared by the view at render time,
+    /// republished every frame), read by the click handler at event
+    /// time. Each entry is `(placement_id, screen_bounds)` in board
+    /// order (later = topmost). Shared through `Rc` so the canvas
+    /// element and the click handler reach the same sink.
+    pub(crate) selection_hits:
+        std::rc::Rc<std::cell::RefCell<Vec<(String, gpui_kit::Bounds<gpui_kit::Pixels>)>>>,
 }
 
 /// Phase 3b-2: the store identity and live-update state of an open project
@@ -1005,6 +1029,7 @@ impl ProjectState {
             player_button_hits: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
             board_owner: std::rc::Rc::new(std::cell::RefCell::new(OwnerHitState::default())),
             tree: std::collections::HashMap::new(),
+            selection_hits: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
         }
     }
 
@@ -2549,6 +2574,45 @@ impl CanvasView {
         cx.notify();
     }
 
+    /// Issue #83: handle a click on the canvas region for
+    /// click-to-select. Hit-tests the click position against the
+    /// placement screen rects the canvas engine published at prepaint
+    /// (topmost = last published = latest painted). On a hit, updates
+    /// the active board's `BoardTreeState.selection` and syncs the Tree
+    /// panel selection. Clicks that miss every placement clear the
+    /// selection.
+    fn handle_canvas_click(
+        &mut self,
+        event: &gpui_kit::ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = self.active_project_state_mut() else {
+            return;
+        };
+        let Some(board_path) = state.tabs.active_path().map(str::to_string) else {
+            return;
+        };
+        let hit = hit_test_placements(&state.selection_hits.borrow(), event.position());
+        let selection = hit.map(tree_model::SelectionId::Placement);
+        let tree = state.tree.entry(board_path.clone()).or_default();
+        if tree.selection == selection {
+            return;
+        }
+        tree.selection = selection.clone();
+        // Sync the gpui-kit tree panel selection to match.
+        if let Some(sel) = &selection {
+            let probe = TreeItem::new(sel.item_id(), "");
+            self.tree_state.update(cx, |ts, cx| {
+                ts.set_selected_item(Some(&probe), cx);
+            });
+        } else {
+            self.tree_state.update(cx, |ts, cx| {
+                ts.set_selected_item(None, cx);
+            });
+        }
+    }
+
     /// Handle mouse move on the root view (wave 7).
     ///
     /// Registered on the root div (which is always hovered) so pan tracking
@@ -3476,6 +3540,9 @@ impl CanvasView {
         // this frame, so the click router always reads the latest
         // frame's rects.
         state.player_button_hits.borrow_mut().clear();
+        // Issue #83: same for the selection hit sink — cleared at
+        // render time, republished by the canvas engine at prepaint.
+        state.selection_hits.borrow_mut().clear();
         let content: gpui_kit::AnyElement = {
             let mut entries = state.frame_scroll_handles.borrow_mut();
             let mut plan_cache = state.plan_cache.borrow_mut();
@@ -3516,6 +3583,22 @@ impl CanvasView {
             } else {
                 canvas
             };
+            // Issue #83: lend the selection hit sink and the placement
+            // box paths so the canvas engine publishes placement screen
+            // rects at prepaint for click-to-select hit-testing.
+            let selection_paths: Vec<(String, String)> = board
+                .frames
+                .iter()
+                .map(|placement| {
+                    let id_prefix = frame_plan::placement_id_prefix(
+                        state.generation,
+                        board_path,
+                        &placement.id,
+                    );
+                    (placement.id.clone(), format!("{id_prefix}/placement"))
+                })
+                .collect();
+            let canvas = canvas.with_selection_hits(state.selection_hits.clone(), selection_paths);
             canvas.into_any_element()
         };
         // Issue #80: open this frame's live-probe entry with the measured
@@ -3641,10 +3724,13 @@ impl CanvasView {
             .on_key_up(cx.listener(|this, event, window, cx| {
                 this.handle_key_up(event, window, cx);
             }))
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.canvas_focus.focus(window, cx);
-                cx.notify();
-            }))
+            .on_click(
+                cx.listener(|this, event: &gpui_kit::ClickEvent, window, cx| {
+                    this.canvas_focus.focus(window, cx);
+                    this.handle_canvas_click(event, window, cx);
+                    cx.notify();
+                }),
+            )
             .child(scroll_capture);
 
         if is_focused {
@@ -3922,6 +4008,61 @@ mod tests {
                 "Profiling Overlay checkmark follows the toggle state"
             );
         }
+    }
+
+    /// Issue #83: hit-test returns the placement whose screen rect
+    /// contains the position.
+    #[test]
+    fn hit_test_placements_finds_the_containing_placement() {
+        let hits = vec![
+            (
+                "a".to_string(),
+                gpui_kit::Bounds::new(
+                    gpui_kit::point(gpui_kit::px(0.0), gpui_kit::px(0.0)),
+                    gpui_kit::size(gpui_kit::px(100.0), gpui_kit::px(100.0)),
+                ),
+            ),
+            (
+                "b".to_string(),
+                gpui_kit::Bounds::new(
+                    gpui_kit::point(gpui_kit::px(200.0), gpui_kit::px(0.0)),
+                    gpui_kit::size(gpui_kit::px(100.0), gpui_kit::px(100.0)),
+                ),
+            ),
+        ];
+        let inside_a = gpui_kit::point(gpui_kit::px(50.0), gpui_kit::px(50.0));
+        let inside_b = gpui_kit::point(gpui_kit::px(250.0), gpui_kit::px(50.0));
+        assert_eq!(hit_test_placements(&hits, inside_a), Some("a".to_string()));
+        assert_eq!(hit_test_placements(&hits, inside_b), Some("b".to_string()));
+    }
+
+    /// Issue #83: hit-test returns `None` when the position misses
+    /// every placement.
+    #[test]
+    fn hit_test_placements_miss_returns_none() {
+        let hits = vec![(
+            "a".to_string(),
+            gpui_kit::Bounds::new(
+                gpui_kit::point(gpui_kit::px(0.0), gpui_kit::px(0.0)),
+                gpui_kit::size(gpui_kit::px(100.0), gpui_kit::px(100.0)),
+            ),
+        )];
+        let outside = gpui_kit::point(gpui_kit::px(500.0), gpui_kit::px(500.0));
+        assert_eq!(hit_test_placements(&hits, outside), None);
+        assert_eq!(hit_test_placements(&[], outside), None);
+    }
+
+    /// Issue #83: when placements overlap, the later entry in the sink
+    /// (topmost in paint order) wins.
+    #[test]
+    fn hit_test_placements_topmost_wins_on_overlap() {
+        let rect = gpui_kit::Bounds::new(
+            gpui_kit::point(gpui_kit::px(0.0), gpui_kit::px(0.0)),
+            gpui_kit::size(gpui_kit::px(100.0), gpui_kit::px(100.0)),
+        );
+        let hits = vec![("bottom".to_string(), rect), ("top".to_string(), rect)];
+        let inside = gpui_kit::point(gpui_kit::px(50.0), gpui_kit::px(50.0));
+        assert_eq!(hit_test_placements(&hits, inside), Some("top".to_string()));
     }
 
     #[test]
