@@ -3620,13 +3620,45 @@ impl CanvasView {
         // the same semantic token the deleted content div used; the
         // custom canvas root must keep painting no background of its own
         // so this token shows through.
-        let scroll_area = div()
+        // Issue #84: selection overlay — draw a highlight border around
+        // the selected placement. Positioned inside the scroll area at
+        // the placement's shifted rect (scaled by zoom), so it scrolls
+        // and zooms with the content. Absolute positioning keeps it out
+        // of the layout flow.
+        let selection_overlay = {
+            let selected_id = state
+                .tree
+                .get(board_path)
+                .and_then(|t| t.selection.as_ref())
+                .and_then(|sel| match sel {
+                    tree_model::SelectionId::Placement(id) => Some(id.clone()),
+                    tree_model::SelectionId::Node { placement, .. } => Some(placement.clone()),
+                });
+            selected_id.and_then(|id| {
+                shifted_rects.iter().find(|r| r.id == id).map(|rect| {
+                    div()
+                        .absolute()
+                        .left(px(rect.x * scale))
+                        .top(px(rect.y * scale))
+                        .w(px(rect.w * scale))
+                        .h(px(rect.h * scale))
+                        .border_2()
+                        .border_color(colors.ring)
+                        .rounded_md()
+                })
+            })
+        };
+
+        let mut scroll_area = div()
             .id(scroll_element_id)
             .flex_1()
             .overflow_scroll()
             .track_scroll(&scroll_handle)
             .bg(colors.background)
             .child(content);
+        if let Some(overlay) = selection_overlay {
+            scroll_area = scroll_area.child(overlay);
+        }
 
         let is_focused = self.canvas_focus.is_focused(window);
 
