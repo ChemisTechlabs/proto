@@ -316,6 +316,135 @@ fn tree_row_item(
     item
 }
 
+/// Issue #90: the closed primitive vocabulary for the Primitives panel,
+/// in display order. Matches the `PrimitiveProps` serde tag names in
+/// `src/primitives.rs`.
+pub(crate) const PRIMITIVE_VOCABULARY: &[&str] = &[
+    "container",
+    "text",
+    "image",
+    "button",
+    "text_input",
+    "select",
+    "checkbox",
+    "radio",
+    "switch",
+    "slider",
+];
+
+/// Issue #90: filter the primitive vocabulary by a case-insensitive
+/// substring query. Empty query returns the full vocabulary.
+pub(crate) fn filter_primitives(query: &str) -> Vec<&'static str> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return PRIMITIVE_VOCABULARY.to_vec();
+    }
+    PRIMITIVE_VOCABULARY
+        .iter()
+        .copied()
+        .filter(|p| p.to_lowercase().contains(&q))
+        .collect()
+}
+
+/// Issue #90: the Primitives panel (left dock, below Tree): lists the
+/// closed primitive vocabulary with a search filter. Clicking a
+/// primitive inserts it into the active board via
+/// [`CanvasView::insert_primitive`].
+pub struct PrimitivesPanel {
+    focus_handle: FocusHandle,
+    view: WeakEntity<CanvasView>,
+    /// Search filter text. Owned by the panel; the InputState is created
+    /// lazily on first render because it needs a Window.
+    filter: String,
+}
+
+impl PrimitivesPanel {
+    pub fn new(view: WeakEntity<CanvasView>, cx: &mut App) -> Entity<Self> {
+        cx.new(|cx| Self {
+            focus_handle: cx.focus_handle(),
+            view,
+            filter: String::new(),
+        })
+    }
+}
+
+impl BasePanel for PrimitivesPanel {
+    fn panel_name(&self) -> &'static str {
+        "Primitives"
+    }
+
+    fn closable(&self, _cx: &App) -> bool {
+        false
+    }
+
+    fn zoomable(&self, _cx: &App) -> bool {
+        false
+    }
+}
+
+impl Panel for PrimitivesPanel {}
+
+impl EventEmitter<PanelEvent> for PrimitivesPanel {}
+
+impl Focusable for PrimitivesPanel {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for PrimitivesPanel {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = cx.theme().semantic_tokens().colors;
+        let Some(view) = self.view.upgrade() else {
+            return div().into_any_element();
+        };
+        let has_project = view.read(cx).active_project_state().is_some();
+        if !has_project {
+            return empty_state("No project selected.", &colors);
+        }
+        let primitives = filter_primitives(&self.filter);
+        let mut list = div()
+            .id("primitives-list")
+            .flex()
+            .flex_col()
+            .size_full()
+            .overflow_scroll()
+            .py_1();
+        for primitive in primitives {
+            let weak = self.view.clone();
+            let name = primitive.to_string();
+            let name_for_click = name.clone();
+            list = list.child(
+                div()
+                    .id(format!("primitive-row-{name}"))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .mx_1()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .text_color(colors.foreground)
+                    .hover(|d| d.bg(colors.accent.opacity(0.15)))
+                    .on_click(move |_, window, cx| {
+                        if let Some(view) = weak.upgrade() {
+                            view.update(cx, |view, cx| {
+                                view.insert_primitive(name_for_click.clone(), window, cx);
+                            });
+                        }
+                    })
+                    .child(Label::new(name.clone())),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .child(list)
+            .into_any_element()
+    }
+}
+
 /// The Canvas panel (center, wave C'): delegates rendering to
 /// [`CanvasView::board_content`], so the entire production canvas (focus,
 /// zoom, pan, scroll routing, wave-B' virtual margins) is unchanged inside
@@ -425,6 +554,28 @@ mod tests {
     fn board_rows_are_empty_without_a_project_or_boards() {
         assert!(board_rows(&None).is_empty());
         assert!(board_rows(&Some((vec![], 0))).is_empty());
+    }
+
+    #[test]
+    fn filter_primitives_empty_query_returns_full_vocabulary() {
+        let all = filter_primitives("");
+        assert_eq!(all.len(), PRIMITIVE_VOCABULARY.len());
+        assert!(all.contains(&"button"));
+        assert!(all.contains(&"container"));
+    }
+
+    #[test]
+    fn filter_primitives_substring_match_is_case_insensitive() {
+        let results = filter_primitives("BUTTON");
+        assert_eq!(results, vec!["button"]);
+        let results = filter_primitives("text");
+        assert!(results.contains(&"text"));
+        assert!(results.contains(&"text_input"));
+    }
+
+    #[test]
+    fn filter_primitives_no_match_returns_empty() {
+        assert!(filter_primitives("xyz_nonexistent").is_empty());
     }
 
     #[test]

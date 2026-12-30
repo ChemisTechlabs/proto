@@ -1617,6 +1617,7 @@ impl CanvasView {
         let weak_self = cx.weak_entity();
         let boards_panel = panels::BoardsPanel::new(weak_self.clone(), cx);
         let tree_panel = panels::TreePanel::new(weak_self.clone(), cx);
+        let primitives_panel = panels::PrimitivesPanel::new(weak_self.clone(), cx);
         let canvas_panel = panels::CanvasPanel::new(weak_self, cx);
         // Issue #80: retained for the profiling frame-loop drive (see the
         // `profiling_panel` field doc).
@@ -1649,7 +1650,15 @@ impl CanvasView {
                         DockLayout::tabs().panel(boards_panel.clone()),
                         Some(px(140.0)),
                     )
-                    .child(DockLayout::tabs().panel(tree_panel.clone()), None),
+                    .child(
+                        DockLayout::v_split()
+                            .child(DockLayout::tabs().panel(tree_panel.clone()), None)
+                            .child(
+                                DockLayout::tabs().panel(primitives_panel.clone()),
+                                Some(px(200.0)),
+                            ),
+                        None,
+                    ),
                 window,
                 cx,
             );
@@ -2903,6 +2912,151 @@ impl CanvasView {
         if key == "delete" || key == "backspace" {
             self.delete_selection(window, cx);
         }
+    }
+
+    /// Issue #90/#91: insert a primitive into the active board. Creates
+    /// a new frame whose root node is the primitive kind, adds a
+    /// placement referencing it at a cascading offset, and persists
+    /// both via the Store. The live bridge repaints on the change.
+    pub(crate) fn insert_primitive(
+        &mut self,
+        kind: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        let Some(state) = self.active_project_state() else {
+            return;
+        };
+        let Some(db) = state.db.as_ref() else {
+            return;
+        };
+        let Some(board_path) = state.tabs.active_path().map(str::to_string) else {
+            return;
+        };
+        let project_name = db.name.clone();
+        let Some((_, board)) = state
+            .loaded
+            .workspace
+            .boards
+            .iter()
+            .find(|(p, _)| p == &board_path)
+        else {
+            return;
+        };
+        // Generate unique ids within the project/board.
+        let existing: std::collections::HashSet<&str> = state
+            .loaded
+            .workspace
+            .frames
+            .iter()
+            .map(|(_, f)| f.id.as_str())
+            .collect();
+        let mut n = 1u32;
+        let frame_id = loop {
+            let candidate = format!("{kind}-{n}");
+            if !existing.contains(candidate.as_str()) {
+                break candidate;
+            }
+            n += 1;
+        };
+        let placement_id = {
+            let existing_p: std::collections::HashSet<&str> =
+                board.frames.iter().map(|p| p.id.as_str()).collect();
+            let mut m = 1u32;
+            loop {
+                let candidate = format!("{kind}-{m}");
+                if !existing_p.contains(candidate.as_str()) {
+                    break candidate;
+                }
+                m += 1;
+            }
+        };
+        // Reuse theme + viewport from an existing frame when available.
+        let Some((_, first_frame)) = state.loaded.workspace.frames.first() else {
+            return;
+        };
+        let theme = first_frame.theme.clone();
+        let viewport = first_frame.viewport.clone();
+        // Build the new frame: a container root holding the primitive.
+        let child_node = crate::Node {
+            id: "content".to_string(),
+            kind: kind.clone(),
+            props: crate::Props::default(),
+            class: Vec::new(),
+            style: crate::Style::default(),
+            states: Default::default(),
+            bindings: Default::default(),
+            events: Default::default(),
+            visible: None,
+            repeat: None,
+            options: None,
+            a11y: None,
+            children: Vec::new(),
+        };
+        let root_node = crate::Node {
+            id: "root".to_string(),
+            kind: "container".to_string(),
+            props: crate::Props::default(),
+            class: Vec::new(),
+            style: crate::Style::default(),
+            states: Default::default(),
+            bindings: Default::default(),
+            events: Default::default(),
+            visible: None,
+            repeat: None,
+            options: None,
+            a11y: None,
+            children: vec![child_node],
+        };
+        let new_frame = crate::Frame {
+            schema_version: None,
+            id: frame_id.clone(),
+            title: Some(format!("{kind} {frame_id}")),
+            theme,
+            viewport,
+            data: None,
+            state: Default::default(),
+            classes: Default::default(),
+            components: Default::default(),
+            states: Default::default(),
+            breakpoints: Vec::new(),
+            root: root_node,
+        };
+        // Cascade placement offset based on existing placement count.
+        let offset = (board.frames.len() as i64 % 8) * 24;
+        let new_placement = crate::Placement {
+            id: placement_id,
+            frame: format!("{frame_id}.frame.json"),
+            position: crate::Position {
+                x: 40 + offset,
+                y: 40 + offset,
+            },
+            viewport: None,
+            mode: None,
+            state: None,
+        };
+        let mut updated_board = board.clone();
+        updated_board.frames.push(new_placement);
+        // Persist frame + board on the store runtime.
+        cx.spawn_in(window, async move |_this, cx| {
+            let store2 = store.clone();
+            let store3 = store.clone();
+            let task = store.runtime().spawn(async move {
+                store2.save_frame(&project_name, &new_frame).await?;
+                store3.save_board(&updated_board).await
+            });
+            let result = task.await;
+            let _ = cx.update(|_window, _app| {
+                if let Err(e) = result {
+                    eprintln!("proto: failed to insert primitive: {e}");
+                }
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     /// Issue #82: save the active DB-backed project back to its source
