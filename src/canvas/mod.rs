@@ -4379,14 +4379,11 @@ impl CanvasView {
         // this frame, so the click router always reads the latest
         // frame's rects.
         state.player_button_hits.borrow_mut().clear();
-        // Issue #83/#84: snapshot the previous frame's selection hits
-        // BEFORE clearing — the selection overlay renders from this
-        // snapshot (prepaint republishes after render, so reading the
-        // live sink here would always see it empty). One frame of lag
-        // is imperceptible; the click router reads the live sink at
-        // event time, after prepaint has republished.
-        let prev_selection_hits: Vec<(String, gpui_kit::Bounds<gpui_kit::Pixels>)> =
-            state.selection_hits.borrow().clone();
+        // Issue #83: the selection hit sink is cleared at render time
+        // and republished by the canvas engine at prepaint. The click
+        // router reads it at event time (after prepaint); the selection
+        // highlight is drawn inside the canvas engine's paint pass and
+        // needs no view-layer snapshot.
         state.selection_hits.borrow_mut().clear();
         let content: gpui_kit::AnyElement = {
             let mut entries = state.frame_scroll_handles.borrow_mut();
@@ -4444,6 +4441,33 @@ impl CanvasView {
                 })
                 .collect();
             let canvas = canvas.with_selection_hits(state.selection_hits.clone(), selection_paths);
+            // Issue #84: pass the selected placement's box path and the
+            // ring color so the canvas engine draws the highlight border
+            // at paint time — inside the engine, where screen
+            // coordinates are exact.
+            let selected_path = state
+                .tree
+                .get(board_path)
+                .and_then(|t| t.selection.as_ref())
+                .and_then(|sel| {
+                    let placement_id = match sel {
+                        tree_model::SelectionId::Placement(id) => id,
+                        tree_model::SelectionId::Node { placement, .. } => placement,
+                    };
+                    board
+                        .frames
+                        .iter()
+                        .find(|p| &p.id == placement_id)
+                        .map(|p| {
+                            let id_prefix = frame_plan::placement_id_prefix(
+                                state.generation,
+                                board_path,
+                                &p.id,
+                            );
+                            format!("{id_prefix}/placement")
+                        })
+                });
+            let canvas = canvas.with_selected_path(selected_path, colors.ring);
             canvas.into_any_element()
         };
         // Issue #80: open this frame's live-probe entry with the measured
@@ -4584,82 +4608,11 @@ impl CanvasView {
         // confused selection feedback. Keyboard focus indication is
         // handled by the key-context/action system, not a visual ring.
 
-        // Issue #84: selection overlay — draw a highlight border around
-        // the selected placement. Uses the previous frame's placement
-        // screen rects (snapshotted before the sink was cleared for
-        // this frame's republish) and the board owner's bounds (both
-        // window coordinates) to compute the canvas-region-relative
-        // position. Added as an absolutely positioned child of
-        // canvas_region, painted above the scroll content.
-        {
-            let selected_id = state
-                .tree
-                .get(board_path)
-                .and_then(|t| t.selection.as_ref())
-                .and_then(|sel| match sel {
-                    tree_model::SelectionId::Placement(id) => Some(id.clone()),
-                    tree_model::SelectionId::Node { placement, .. } => Some(placement.clone()),
-                });
-            if let Some(id) = selected_id {
-                let owner_bounds = state.board_owner.borrow().bounds;
-                let hit_rect = prev_selection_hits
-                    .iter()
-                    .find(|(pid, _)| pid == &id)
-                    .map(|(_, bounds)| *bounds);
-                if let (Some(owner), Some(hit)) = (owner_bounds, hit_rect) {
-                    let left = hit.origin.x - owner.origin.x;
-                    let top = hit.origin.y - owner.origin.y;
-                    let w = hit.size.width;
-                    let h = hit.size.height;
-                    let hs = px(RESIZE_HANDLE_SIZE);
-                    let half = px(RESIZE_HANDLE_SIZE / 2.0);
-                    let handle_style = |d: gpui_kit::Div| {
-                        d.absolute()
-                            .w(hs)
-                            .h(hs)
-                            .bg(colors.ring)
-                            .border_1()
-                            .border_color(colors.background)
-                            .rounded_sm()
-                    };
-                    let overlay = div()
-                        .absolute()
-                        .left(left)
-                        .top(top)
-                        .w(w)
-                        .h(h)
-                        .border_2()
-                        .border_color(colors.ring)
-                        .rounded_md()
-                        // Issue #86: 8 resize handles at corners + edges.
-                        .child(handle_style(div()).left(-half).top(-half))
-                        .child(
-                            handle_style(div())
-                                .left(px(w.as_f32() / 2.0) - half)
-                                .top(-half),
-                        )
-                        .child(handle_style(div()).right(-half).top(-half))
-                        .child(
-                            handle_style(div())
-                                .right(-half)
-                                .top(px(h.as_f32() / 2.0) - half),
-                        )
-                        .child(handle_style(div()).right(-half).bottom(-half))
-                        .child(
-                            handle_style(div())
-                                .left(px(w.as_f32() / 2.0) - half)
-                                .bottom(-half),
-                        )
-                        .child(handle_style(div()).left(-half).bottom(-half))
-                        .child(
-                            handle_style(div())
-                                .left(-half)
-                                .top(px(h.as_f32() / 2.0) - half),
-                        );
-                    canvas_region = canvas_region.child(overlay);
-                }
-            }
-        }
+        // Issue #84/#86: the selection highlight border and resize
+        // handles are now drawn inside the canvas engine's paint pass
+        // (CustomCanvas::draw_selection_highlight), where screen
+        // coordinates are exact — the view-layer overlay with its
+        // window-coordinate conversion was unreliable.
 
         // Issue #80: the profiling HUD paints above the canvas as an
         // absolutely positioned sibling AFTER the scroll capture, so it

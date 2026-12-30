@@ -3402,6 +3402,14 @@ pub struct CustomCanvas {
     /// look up in the prepaint screen rects. Computed at render time
     /// from the generation, board path and placement ids.
     selection_paths: Vec<(String, String)>,
+    /// Issue #84: the node path of the selected placement box (e.g.
+    /// `{id_prefix}/placement`). When set, the paint pass draws a
+    /// highlight border around that node's screen rect — inside the
+    /// canvas engine, where the coordinate system is exact, instead of
+    /// the fragile window-coordinate conversion in the view layer.
+    selected_path: Option<String>,
+    /// Issue #84: the highlight border color (the theme's ring token).
+    highlight_color: Option<Hsla>,
 }
 
 impl CustomCanvas {
@@ -3425,6 +3433,8 @@ impl CustomCanvas {
             node_culling: true,
             selection_hits: None,
             selection_paths: Vec::new(),
+            selected_path: None,
+            highlight_color: None,
         }
     }
 
@@ -3470,6 +3480,16 @@ impl CustomCanvas {
     ) -> Self {
         self.selection_hits = Some(sink);
         self.selection_paths = paths;
+        self
+    }
+
+    /// Issue #84: set the selected placement box path and highlight
+    /// color. The paint pass draws a 2px screen-space highlight border
+    /// around the matching node's screen rect — inside the canvas
+    /// engine, where screen coordinates are exact.
+    pub(crate) fn with_selected_path(mut self, path: Option<String>, color: Hsla) -> Self {
+        self.selected_path = path;
+        self.highlight_color = Some(color);
         self
     }
 
@@ -4172,8 +4192,17 @@ impl Element for CustomCanvas {
         // Clip all emitted primitives to this element's (scaled) bounds;
         // per-box masks nest inside (with_content_mask intersects).
         let mask = gpui_kit::ContentMask { bounds };
+        let selected_path = self.selected_path.clone();
+        let highlight_color = self.highlight_color;
         window.with_content_mask(Some(mask), |window| {
             paint_tree(window, cx, &mut prepaint.tree, scale, &probe);
+            // Issue #84: draw the selection highlight inside the canvas
+            // engine, where screen coordinates are exact. Walk the
+            // paint tree for the selected node and stroke a 2px
+            // screen-space border around its bounds.
+            if let (Some(path), Some(color)) = (&selected_path, highlight_color) {
+                draw_selection_highlight(window, &prepaint.tree, path, color);
+            }
         });
         if let (Some(probe), Some(start)) = (&probe, frame_time_start) {
             probe.record_paint_time(start.elapsed());
@@ -5499,6 +5528,83 @@ fn paint_text_lines(
 /// the border. Screen-space chrome borders paint AFTER the subtree as
 /// an overlay inside the ancestor masks. Text paints its glyphs at the
 /// scaled origin/font size. Corner radii are clamped to the quad size.
+/// Issue #84/#86: draw the selection highlight — a 2px screen-space
+/// border plus 8 resize handle squares — around the node whose path
+/// matches `selected_path`. Walks the paint tree recursively; draws
+/// nothing when the path is not found (the selected placement may be
+/// culled or unresolved). Called inside the canvas element's content
+/// mask, after `paint_tree`, so the highlight paints above all content.
+fn draw_selection_highlight(
+    window: &mut Window,
+    node: &PaintNode,
+    selected_path: &str,
+    color: Hsla,
+) {
+    if node.culled {
+        return;
+    }
+    if node.path == selected_path {
+        let bounds = node.screen;
+        // Highlight border: 2px screen-space stroke, transparent fill.
+        window.paint_quad(gpui_kit::quad(
+            bounds,
+            Corners::all(px(4.0)),
+            Background::from(transparent_black()),
+            Edges::all(px(2.0)),
+            color,
+            gpui_kit::BorderStyle::Solid,
+        ));
+        // Issue #86: 8 resize handle squares at corners + edge
+        // midpoints. Screen-space constant size (8px), filled with the
+        // ring color and a contrasting 1px border.
+        let hs = 8.0f32;
+        let half = hs / 2.0;
+        let left = bounds.origin.x.as_f32();
+        let top = bounds.origin.y.as_f32();
+        let right = left + bounds.size.width.as_f32();
+        let bottom = top + bounds.size.height.as_f32();
+        let mid_x = (left + right) / 2.0;
+        let mid_y = (top + bottom) / 2.0;
+        let handle_positions = [
+            (left, top),
+            (mid_x, top),
+            (right, top),
+            (right, mid_y),
+            (right, bottom),
+            (mid_x, bottom),
+            (left, bottom),
+            (left, mid_y),
+        ];
+        for (hx, hy) in handle_positions {
+            let handle_bounds =
+                Bounds::new(point(px(hx - half), px(hy - half)), size(px(hs), px(hs)));
+            // Fill square.
+            window.paint_quad(gpui_kit::quad(
+                handle_bounds,
+                Corners::all(px(2.0)),
+                Background::from(color),
+                Edges::all(px(0.0)),
+                transparent_black(),
+                gpui_kit::BorderStyle::Solid,
+            ));
+            // Contrasting 1px border so the handle reads on any
+            // background.
+            window.paint_quad(gpui_kit::quad(
+                handle_bounds,
+                Corners::all(px(2.0)),
+                Background::from(transparent_black()),
+                Edges::all(px(1.0)),
+                Hsla::white(),
+                gpui_kit::BorderStyle::Solid,
+            ));
+        }
+        return;
+    }
+    for child in &node.children {
+        draw_selection_highlight(window, child, selected_path, color);
+    }
+}
+
 fn paint_tree(
     window: &mut Window,
     cx: &mut App,
