@@ -1317,5 +1317,356 @@ mod tests {
             })
             .unwrap();
         }
+
+        /// Helper: open a headless window with the hello_tabs fixture
+        /// ingested into a temp store and the project open from the DB.
+        /// Returns (window_handle, view, store, store_dir) — store_dir must
+        /// be kept alive for the test duration.
+        async fn open_fixture_project(
+            cx: &mut TestAppContext,
+        ) -> (
+            gpui_kit::AnyWindowHandle,
+            gpui_kit::Entity<CanvasView>,
+            Arc<Store>,
+            tempfile::TempDir,
+        ) {
+            cx.executor().allow_parking();
+            let store_dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(Store::open(store_dir.path()).await.expect("open store"));
+            let ws = load_project(&example_dir("hello_tabs_proto")).expect("load fixture");
+            let store2 = store.clone();
+            let task = store
+                .runtime()
+                .spawn(async move { store2.ingest_workspace(&ws).await });
+            task.await.expect("ingest task").expect("ingest");
+
+            cx.update(gpui_kit::init);
+            let hub = Arc::new(LiveHub::new(&store));
+            let (handle, view) = cx
+                .update(|cx| {
+                    let store = store.clone();
+                    let hub = hub.clone();
+                    gpui_kit::open_window(
+                        WindowOptions {
+                            window_bounds: Some(gpui_kit::WindowBounds::Windowed(
+                                gpui_kit::Bounds::new(
+                                    Default::default(),
+                                    gpui_kit::size(gpui_kit::px(1400.0), gpui_kit::px(900.0)),
+                                ),
+                            )),
+                            ..Default::default()
+                        },
+                        cx,
+                        move |window, cx| {
+                            let view = cx.new(|cx| CanvasView::new(window, cx));
+                            view.update(cx, |v, _| {
+                                v.store = Some(store.clone());
+                                v.live_hub = Some(hub.clone());
+                            });
+                            view
+                        },
+                    )
+                })
+                .await
+                .expect("open test window");
+            let handle = handle.into();
+
+            cx.update_window(handle, |_, window, cx| {
+                view.update(cx, |v, vcx| {
+                    v.ensure_store(window, vcx, PendingStoreOp::Open("hello-tabs".to_string()))
+                });
+            })
+            .unwrap();
+            flush_until(cx, "the project to open", |cx| {
+                cx.update(|cx| view.read(cx).active_project_state().is_some())
+            });
+            flush_until(cx, "the live bridge to become ready", |cx| {
+                cx.update(|cx| {
+                    view.read(cx)
+                        .active_project_state()
+                        .and_then(|state| state.db.as_ref())
+                        .is_some_and(|db| db.live_ready)
+                })
+            });
+            (handle, view, store, store_dir)
+        }
+
+        /// Insert persists a new frame record and a places edge; the live
+        /// bridge delivers both and the workspace reflects them.
+        #[gpui_kit::test]
+        async fn insert_primitive_persists_frame_and_placement(cx: &mut TestAppContext) {
+            let (handle, view, store, _dir) = open_fixture_project(cx).await;
+
+            cx.update_window(handle, |_, window, cx| {
+                view.update(cx, |v, vcx| {
+                    v.insert_primitive("button".to_string(), window, vcx)
+                });
+            })
+            .unwrap();
+
+            // The live bridge delivers the new frame + places edge.
+            flush_until(cx, "the inserted frame to appear", |cx| {
+                cx.update(|cx| {
+                    view.read(cx).active_project_state().is_some_and(|state| {
+                        state
+                            .loaded
+                            .workspace
+                            .frames
+                            .iter()
+                            .any(|(_, f)| f.id.starts_with("button-"))
+                    })
+                })
+            });
+
+            // The store has the frame record and the places edge.
+            let records = store
+                .record_index("hello-tabs")
+                .await
+                .expect("record index");
+            assert!(
+                records
+                    .frames
+                    .iter()
+                    .any(|(_, name)| name.starts_with("button-")),
+                "frame record exists in the store"
+            );
+            let workspace = store
+                .load_workspace("hello-tabs")
+                .await
+                .expect("load workspace");
+            let board = workspace
+                .boards
+                .iter()
+                .find(|(p, _)| p == "hello.board.json")
+                .map(|(_, b)| b)
+                .expect("hello board");
+            assert!(
+                board.frames.iter().any(|p| p.id.starts_with("button-")),
+                "placement edge exists on the board"
+            );
+            // The inserted frame validates cleanly (a11y.label present).
+            assert!(
+                crate::validate::validate_workspace(&workspace).is_empty(),
+                "the workspace with the inserted primitive validates"
+            );
+
+            cx.update_window(handle, |_, _, cx| {
+                view.update(cx, |v, _| {
+                    v.live_hub.take();
+                    v.store.take();
+                });
+            })
+            .unwrap();
+        }
+
+        /// Delete persists via unrelate_place: the places edge is removed
+        /// and the live bridge updates the workspace.
+        #[gpui_kit::test]
+        async fn delete_selection_removes_placement_edge(cx: &mut TestAppContext) {
+            let (handle, view, store, _dir) = open_fixture_project(cx).await;
+
+            // Select the first placement on the active board, then delete.
+            cx.update_window(handle, |_, window, cx| {
+                view.update(cx, |v, vcx| {
+                    let board_path = v
+                        .active_project_state()
+                        .and_then(|s| s.tabs.active_path().map(str::to_string))
+                        .expect("active board");
+                    if let Some(state) = v.active_project_state_mut() {
+                        state.tree.entry(board_path).or_default().selection =
+                            Some(crate::canvas::tree_model::SelectionId::Placement(
+                                "hello-mobile".to_string(),
+                            ));
+                    }
+                    v.delete_selection(window, vcx);
+                });
+            })
+            .unwrap();
+
+            flush_until(cx, "the placement to be removed", |cx| {
+                cx.update(|cx| {
+                    view.read(cx).active_project_state().is_some_and(|state| {
+                        let board = state
+                            .loaded
+                            .workspace
+                            .boards
+                            .iter()
+                            .find(|(p, _)| p == "hello.board.json")
+                            .map(|(_, b)| b);
+                        board.is_some_and(|b| !b.frames.iter().any(|p| p.id == "hello-mobile"))
+                    })
+                })
+            });
+
+            // The store no longer has the places edge.
+            let workspace = store
+                .load_workspace("hello-tabs")
+                .await
+                .expect("load workspace");
+            let board = workspace
+                .boards
+                .iter()
+                .find(|(p, _)| p == "hello.board.json")
+                .map(|(_, b)| b)
+                .expect("hello board");
+            assert!(
+                !board.frames.iter().any(|p| p.id == "hello-mobile"),
+                "places edge removed from the store"
+            );
+
+            cx.update_window(handle, |_, _, cx| {
+                view.update(cx, |v, _| {
+                    v.live_hub.take();
+                    v.store.take();
+                });
+            })
+            .unwrap();
+        }
+
+        /// Move persists via relate_place upsert: the places edge carries
+        /// the new position and the live bridge updates the workspace.
+        #[gpui_kit::test]
+        async fn move_placement_persists_new_position(cx: &mut TestAppContext) {
+            let (handle, view, store, _dir) = open_fixture_project(cx).await;
+
+            cx.update_window(handle, |_, window, cx| {
+                view.update(cx, |v, vcx| {
+                    let drag = crate::canvas::DragState {
+                        placement_id: "hello-mobile".to_string(),
+                        board_path: "hello.board.json".to_string(),
+                        start_mouse: gpui_kit::point(gpui_kit::px(0.0), gpui_kit::px(0.0)),
+                        start_placement_pos: (0.0, 0.0),
+                        delta: (120.0, 80.0),
+                        moved: true,
+                    };
+                    v.commit_placement_move(drag, window, vcx);
+                });
+            })
+            .unwrap();
+
+            flush_until(cx, "the moved position to appear", |cx| {
+                cx.update(|cx| {
+                    view.read(cx).active_project_state().is_some_and(|state| {
+                        let board = state
+                            .loaded
+                            .workspace
+                            .boards
+                            .iter()
+                            .find(|(p, _)| p == "hello.board.json")
+                            .map(|(_, b)| b);
+                        board.is_some_and(|b| {
+                            b.frames.iter().any(|p| {
+                                p.id == "hello-mobile" && p.position.x == 120 && p.position.y == 80
+                            })
+                        })
+                    })
+                })
+            });
+
+            let workspace = store
+                .load_workspace("hello-tabs")
+                .await
+                .expect("load workspace");
+            let board = workspace
+                .boards
+                .iter()
+                .find(|(p, _)| p == "hello.board.json")
+                .map(|(_, b)| b)
+                .expect("hello board");
+            let placement = board
+                .frames
+                .iter()
+                .find(|p| p.id == "hello-mobile")
+                .expect("placement exists");
+            assert_eq!(placement.position.x, 120, "x persisted");
+            assert_eq!(placement.position.y, 80, "y persisted");
+
+            cx.update_window(handle, |_, _, cx| {
+                view.update(cx, |v, _| {
+                    v.live_hub.take();
+                    v.store.take();
+                });
+            })
+            .unwrap();
+        }
+
+        /// Resize persists via relate_place upsert: the places edge carries
+        /// the viewport override and the live bridge updates the workspace.
+        #[gpui_kit::test]
+        async fn resize_placement_persists_viewport_override(cx: &mut TestAppContext) {
+            let (handle, view, store, _dir) = open_fixture_project(cx).await;
+
+            cx.update_window(handle, |_, window, cx| {
+                view.update(cx, |v, vcx| {
+                    let resize = crate::canvas::ResizeState {
+                        placement_id: "hello-mobile".to_string(),
+                        board_path: "hello.board.json".to_string(),
+                        handle: crate::canvas::ResizeHandle::BottomRight,
+                        start_mouse: gpui_kit::point(gpui_kit::px(0.0), gpui_kit::px(0.0)),
+                        start_rect: (0.0, 0.0, 390.0, 844.0),
+                        delta: (110.0, 56.0),
+                        moved: true,
+                    };
+                    v.commit_placement_resize(resize, window, vcx);
+                });
+            })
+            .unwrap();
+
+            flush_until(cx, "the resized viewport to appear", |cx| {
+                cx.update(|cx| {
+                    view.read(cx).active_project_state().is_some_and(|state| {
+                        let board = state
+                            .loaded
+                            .workspace
+                            .boards
+                            .iter()
+                            .find(|(p, _)| p == "hello.board.json")
+                            .map(|(_, b)| b);
+                        board.is_some_and(|b| {
+                            b.frames.iter().any(|p| {
+                                p.id == "hello-mobile"
+                                    && p.viewport
+                                        == Some(crate::Viewport::Size {
+                                            width: 500,
+                                            height: 900,
+                                        })
+                            })
+                        })
+                    })
+                })
+            });
+
+            let workspace = store
+                .load_workspace("hello-tabs")
+                .await
+                .expect("load workspace");
+            let board = workspace
+                .boards
+                .iter()
+                .find(|(p, _)| p == "hello.board.json")
+                .map(|(_, b)| b)
+                .expect("hello board");
+            let placement = board
+                .frames
+                .iter()
+                .find(|p| p.id == "hello-mobile")
+                .expect("placement exists");
+            assert_eq!(
+                placement.viewport,
+                Some(crate::Viewport::Size {
+                    width: 500,
+                    height: 900
+                }),
+                "viewport override persisted"
+            );
+
+            cx.update_window(handle, |_, _, cx| {
+                view.update(cx, |v, _| {
+                    v.live_hub.take();
+                    v.store.take();
+                });
+            })
+            .unwrap();
+        }
     }
 }
