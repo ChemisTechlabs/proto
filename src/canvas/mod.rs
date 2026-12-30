@@ -6044,6 +6044,101 @@ mod tests {
             .unwrap();
         }
 
+        /// Issue #83 end-to-end: a simulated mouse click on a placement
+        /// (down + up at the same point synthesizes the ClickEvent the
+        /// canvas region listens to) selects that placement, and a
+        /// click on board background clears the selection.
+        #[gpui_kit::test]
+        async fn canvas_click_selects_placement_and_miss_clears_production(
+            cx: &mut TestAppContext,
+        ) {
+            let (window_handle, view) = open_hello_project(cx).await;
+
+            cx.update_window(window_handle, |_any_view, window, cx| {
+                settle_board(window, cx, &view, "hello.board.json");
+                window.render_frame(cx);
+
+                // The placement screen rects the engine published at
+                // prepaint drive both the click point and the
+                // expectation.
+                let hits = view
+                    .read(cx)
+                    .active_project_state()
+                    .expect("active project")
+                    .selection_hits
+                    .borrow()
+                    .clone();
+                assert!(hits.len() >= 2, "hello board has two placements");
+                let (placement_id, rect) = hits.first().expect("at least one placement hit");
+                let center = point(
+                    px(rect.origin.x.as_f32() + rect.size.width.as_f32() / 2.0),
+                    px(rect.origin.y.as_f32() + rect.size.height.as_f32() / 2.0),
+                );
+
+                let selected = |cx: &gpui_kit::App| {
+                    let v = view.read(cx);
+                    let project = v.active_project_state().expect("active project");
+                    let board_path = project
+                        .tabs
+                        .active_path()
+                        .expect("active board")
+                        .to_string();
+                    project
+                        .tree
+                        .get(&board_path)
+                        .and_then(|t| t.selection.clone())
+                };
+                assert_eq!(selected(cx), None, "no selection initially");
+
+                dispatch_mouse_down(
+                    window,
+                    gpui_kit::MouseButton::Left,
+                    center,
+                    gpui_kit::Modifiers::none(),
+                    cx,
+                );
+                dispatch_mouse_up(
+                    window,
+                    gpui_kit::MouseButton::Left,
+                    center,
+                    gpui_kit::Modifiers::none(),
+                    cx,
+                );
+                window.render_frame(cx);
+
+                assert_eq!(
+                    selected(cx),
+                    Some(SelectionId::Placement(placement_id.clone())),
+                    "clicking a placement selects it"
+                );
+
+                // A click on board background clears the selection.
+                let away = board_background_point(&view, cx, "hello.board.json");
+                dispatch_mouse_down(
+                    window,
+                    gpui_kit::MouseButton::Left,
+                    away,
+                    gpui_kit::Modifiers::none(),
+                    cx,
+                );
+                dispatch_mouse_up(
+                    window,
+                    gpui_kit::MouseButton::Left,
+                    away,
+                    gpui_kit::Modifiers::none(),
+                    cx,
+                );
+                window.render_frame(cx);
+
+                assert_eq!(
+                    selected(cx),
+                    None,
+                    "clicking board background clears the selection"
+                );
+            })
+            .unwrap();
+        }
+
         /// Dispatch a key down + key up through a direct KeyDownEvent with
         /// `prefer_character_input: false`, avoiding `with_simulated_ime()`.
         /// This is the enter/tab branch of gpui-kit's `press_key`
