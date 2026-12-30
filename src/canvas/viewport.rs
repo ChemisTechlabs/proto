@@ -366,6 +366,13 @@ impl ViewportStore {
     /// Get a copy of the viewport for a board path, or a default (100%)
     /// viewport when the board has no stored state yet. Read-only: does
     /// not create state.
+    /// Whether an explicit viewport entry exists for the board (set by a
+    /// zoom action, a restored session, or a test pin) — as opposed to a
+    /// fresh board that still reads the default.
+    pub fn contains(&self, board_path: &str) -> bool {
+        self.states.contains_key(board_path)
+    }
+
     pub fn get_or_default(&self, board_path: &str) -> Viewport {
         self.states.get(board_path).copied().unwrap_or_default()
     }

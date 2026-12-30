@@ -705,10 +705,13 @@ pub(crate) struct BoardOffsetInit {
     // healing frame when layout or scrolling changed either input mid-frame.
     render_size: (f32, f32),
     render_offset: gpui_kit::Point<gpui_kit::Pixels>,
-    /// The home offset (bbox top-left at the viewport top-left under the
-    /// stable-origin scheme) captured by render; applied once at the first
-    /// prepaint with resolved bounds.
-    home_offset: (f32, f32),
+    /// The placements bbox captured by render; the prepaint computes the
+    /// home view (scale + offset) from it and the resolved viewport size.
+    bbox: (f32, f32, f32, f32),
+    /// The view entity, used by the prepaint to set the home-view scale on
+    /// the board's viewport store (the store is a plain field, reachable
+    /// only through the view).
+    weak_view: gpui_kit::WeakEntity<CanvasView>,
     board_path: String,
     initialized: std::rc::Rc<std::cell::RefCell<std::collections::HashSet<String>>>,
 }
@@ -1012,24 +1015,53 @@ impl Element for OwnerHitbox {
         // visible region. The custom canvas scroller prepaint registers
         // through the same helper (item 5).
         OwnerHitState::register(&self.state, &self.counter, bounds, window);
-        // Wave C': initialize the board scroll offset once, at the first
+        // Wave C': initialize the board's home view once, at the first
         // prepaint with resolved bounds. Prepaint runs after layout, so
         // these bounds are always current; render-time bounds can lag one
         // frame (e.g. right after the project opens), which left the
         // offset at (0, 0) with the placements outside the viewport.
-        // The offset itself is the render-captured home offset (bbox
-        // top-left at the viewport top-left under the stable-origin
-        // scheme) — it does not depend on the resolved bounds.
+        // A FRESH board (no explicit viewport entry) gets the home view:
+        // fit-all scale capped at 100%, or the MIN_SCALE left-padded
+        // vertically-centered fallback when the content is too large to
+        // fit. A board with an explicit scale (zoom action, restored
+        // session, test pin) keeps it and gets the legacy top-left home
+        // offset at that scale. The home scale never exceeds the scale
+        // the frame was rendered at (fresh boards open at 100%), so the
+        // offset always fits the current content's clamp range; the scale
+        // change is picked up by the healing frame requested below.
         if let Some(init) = &self.init {
             let w = bounds.size.width.as_f32();
             let h = bounds.size.height.as_f32();
             if w > 0.0 && h > 0.0 && !init.initialized.borrow().contains(&init.board_path) {
                 let offset = init.handle.offset();
                 if offset.x.as_f32() == 0.0 && offset.y.as_f32() == 0.0 {
-                    init.handle.set_offset(gpui_kit::point(
-                        gpui_kit::px(init.home_offset.0),
-                        gpui_kit::px(init.home_offset.1),
-                    ));
+                    init.weak_view
+                        .update(cx, |view, _vcx| {
+                            let Some(state) = view.active_project_state_mut() else {
+                                return;
+                            };
+                            let (scale, ox, oy) = if state.viewports.contains(&init.board_path) {
+                                // Explicit scale: legacy top-left home
+                                // offset at that scale.
+                                let s = state.viewports.get_or_default(&init.board_path).scale();
+                                let vb = board_canvas::virtual_content_bounds_for_bbox(
+                                    init.bbox, w, h, s,
+                                );
+                                let (ox, oy) =
+                                    board_canvas::home_offset_for_bbox(init.bbox, &vb, s);
+                                (s, ox, oy)
+                            } else {
+                                // Fresh board: the fit-all home view.
+                                board_canvas::home_view_for_bbox(init.bbox, w, h)
+                            };
+                            state
+                                .viewports
+                                .get_or_create(&init.board_path)
+                                .set_scale(scale);
+                            init.handle
+                                .set_offset(gpui_kit::point(gpui_kit::px(ox), gpui_kit::px(oy)));
+                        })
+                        .ok();
                 }
                 init.initialized
                     .borrow_mut()
@@ -2378,10 +2410,12 @@ impl CanvasView {
         cx.notify();
     }
 
-    /// Reset the active board's view to home: 100% zoom and the scroll
-    /// offset that puts the placements bbox top-left at the viewport
-    /// top-left (the initial view). Bound to the floating reset-view
-    /// button so the user cannot get lost on the infinite canvas.
+    /// Reset the active board's view to home: the home view — fit every
+    /// placement into the viewport (capped at 100%), or, when the content
+    /// is too large to fit even at MIN_SCALE, MIN_SCALE with the bbox's
+    /// left edge padded and vertically centered. Bound to the floating
+    /// reset-view button so the user cannot get lost on the infinite
+    /// canvas.
     fn reset_view(&mut self, cx: &mut Context<Self>) {
         let Some(path) = self.active_board_path().map(str::to_string) else {
             return;
@@ -2400,14 +2434,12 @@ impl CanvasView {
                 return;
             };
             let rects = board_canvas::placement_rects(&state.loaded.workspace, board);
-            let scale = 1.0;
-            state.viewports.get_or_create(&path).set_scale(scale);
             let scroll_handle = state
                 .scroll_handles
                 .entry(path.clone())
                 .or_insert_with(ScrollHandle::new)
                 .clone();
-            // Viewport size for the margin: resolved bounds, else the
+            // Viewport size for the home view: resolved bounds, else the
             // size cached by earlier renders, else the fallback (the
             // same chain render_board_canvas uses).
             let bounds = scroll_handle.bounds();
@@ -2422,8 +2454,8 @@ impl CanvasView {
                     .copied()
                     .unwrap_or(FALLBACK_VIEWPORT_SIZE)
             };
-            let virtual_bounds = board_canvas::virtual_content_bounds(&rects, vw, vh, scale);
-            let (home_x, home_y) = board_canvas::home_offset(&rects, &virtual_bounds, scale);
+            let (scale, home_x, home_y) = board_canvas::home_view(&rects, vw, vh);
+            state.viewports.get_or_create(&path).set_scale(scale);
             scroll_handle.set_offset(gpui_kit::point(gpui_kit::px(home_x), gpui_kit::px(home_y)));
         }
         cx.notify();
@@ -4879,7 +4911,11 @@ impl CanvasView {
         });
         // Wave A2: the OwnerHitbox wrapper registers the board scroll
         // area's visible-region hitbox for the router at prepaint and
-        // initializes the board scroll offset once (wave C').
+        // initializes the board's home view once (wave C'): the prepaint
+        // computes the home view (fit-all scale, or the MIN_SCALE
+        // left-padded vertically-centered fallback) from the captured
+        // placements bbox and the resolved viewport bounds, sets the
+        // scale on the view's viewport store and applies the offset.
         let scroll_capture = OwnerHitbox::new(
             scroll_capture,
             state.board_owner.clone(),
@@ -4888,7 +4924,8 @@ impl CanvasView {
                 handle: scroll_handle.clone(),
                 render_size: (viewport_w, viewport_h),
                 render_offset,
-                home_offset: board_canvas::home_offset(&rects, &virtual_bounds, scale),
+                bbox: board_canvas::placements_bbox(&rects),
+                weak_view: cx.weak_entity(),
                 board_path: board_path.to_string(),
                 initialized: state.offset_initialized.clone(),
             }),
@@ -5960,9 +5997,57 @@ mod tests {
         /// Helper: open a headless window with the real CanvasView, load
         /// the project directory through the production open-result path,
         /// and return the window handle and view entity.
+        /// Pin the legacy 100% initial scale for every board of the open
+        /// project by creating explicit viewport entries. Fixture projects
+        /// whose content overflows the test viewport at 100% (router,
+        /// culling) are used by routing/culling tests that assert screen
+        /// coordinates derived from scale 1.0 — they are not about the
+        /// initial fit. With an explicit entry the prepaint home-view init
+        /// takes its legacy branch (top-left home offset at the existing
+        /// scale), so the offset timeline and the offset_initialized
+        /// culling guard keep their exact legacy lifecycle.
+        fn pin_legacy_scale(view: &gpui_kit::Entity<CanvasView>, cx: &mut gpui_kit::App) {
+            view.update(cx, |v, _vcx| {
+                let Some(state) = v.active_project_state_mut() else {
+                    return;
+                };
+                let board_paths: Vec<String> = state
+                    .loaded
+                    .workspace
+                    .boards
+                    .iter()
+                    .map(|(p, _)| p.clone())
+                    .collect();
+                for path in board_paths {
+                    state.viewports.get_or_create(&path).set_scale(1.0);
+                }
+            });
+        }
+
         async fn open_project_dir(
             cx: &mut TestAppContext,
             dir: PathBuf,
+        ) -> (gpui_kit::AnyWindowHandle, gpui_kit::Entity<CanvasView>) {
+            open_project_dir_impl(cx, dir, false).await
+        }
+
+        /// Open a fixture project and pin the legacy 100% initial scale
+        /// (see pin_legacy_scale) — for routing/culling fixture tests that
+        /// assert screen coordinates derived from scale 1.0. The pin runs
+        /// inside the window builder, before the first frame: a frame
+        /// renders during open_window, and the home-view init must already
+        /// see the pinned scale entries.
+        async fn open_project_dir_legacy_scale(
+            cx: &mut TestAppContext,
+            dir: PathBuf,
+        ) -> (gpui_kit::AnyWindowHandle, gpui_kit::Entity<CanvasView>) {
+            open_project_dir_impl(cx, dir, true).await
+        }
+
+        async fn open_project_dir_impl(
+            cx: &mut TestAppContext,
+            dir: PathBuf,
+            legacy_scale: bool,
         ) -> (gpui_kit::AnyWindowHandle, gpui_kit::Entity<CanvasView>) {
             cx.update(gpui_kit::init);
             let (handle, view) = cx
@@ -5983,6 +6068,9 @@ mod tests {
                             view.update(cx, |v, cx| {
                                 v.apply_open_result(&dir, window, cx, result);
                             });
+                            if legacy_scale {
+                                pin_legacy_scale(&view, cx);
+                            }
                             view
                         },
                     )
@@ -6776,6 +6864,250 @@ mod tests {
                     (offset.y.as_f32() - expected.1).abs() < 1.0,
                     "reset restores the home y: {offset:?} expected {expected:?}"
                 );
+            })
+            .unwrap();
+        }
+
+        /// Fixture with one board whose single placement (400x20000) is
+        /// too large to fit the test viewport even at MIN_SCALE — the
+        /// home-view fallback case.
+        fn write_huge_project(dir: &Path) {
+            write(
+                dir,
+                "project.json",
+                r##"{
+  "Project": {
+    "schema_version": "1.0.0",
+    "meta": {
+      "id": "huge-project",
+      "name": "Huge",
+      "author": "test",
+      "created": "2026-12-19",
+      "updated": "2026-12-19"
+    },
+    "defaults": { "theme": "brand", "mode": "light" },
+    "boards": ["huge.board.json"],
+    "frames": ["huge.frame.json"],
+    "themes": ["brand.theme.json"]
+  }
+}"##,
+            );
+            write(
+                dir,
+                "brand.theme.json",
+                r##"{ "Theme": { "name": "brand", "mode": "light",
+  "groups": { "color": { "$type": "color", "tokens": {
+    "surface": { "$value": "#ffffff" },
+    "canvas": { "$value": "#f0f0f2" },
+    "on-surface": { "$value": "#1a1a1a" }
+  } } } } }"##,
+            );
+            write(
+                dir,
+                "huge.board.json",
+                r##"{
+  "Board": {
+    "meta": { "id": "huge", "title": "Huge" },
+    "parent": { "project": "huge-project" },
+    "layout": "absolute",
+    "frames": [
+      { "id": "main", "frame": "huge.frame.json", "position": { "x": 0, "y": 0 } }
+    ]
+  }
+}"##,
+            );
+            write(
+                dir,
+                "huge.frame.json",
+                r##"{
+  "Frame": {
+    "id": "huge",
+    "title": "Huge",
+    "theme": { "name": "brand", "mode": "light" },
+    "viewport": { "width": 400, "height": 20000 },
+    "root": {
+      "id": "root",
+      "type": "page",
+      "props": { "page": { "layout": "column" } },
+      "style": { "background": "$color.surface" },
+      "children": [
+        { "id": "block", "type": "container",
+          "props": { "container": { "width": { "mode": "fill" }, "height": { "mode": "fixed", "value": 100 } } } }
+      ]
+    }
+  }
+}"##,
+            );
+        }
+
+        /// Home view on first display, fit case: a board whose content
+        /// overflows the viewport at 100% (router fixture, 600x2000)
+        /// opens fitted — the scale is the fit (capped at 100%) and every
+        /// placement is visible with the bbox top-left at the viewport
+        /// top-left. The reset button returns to the same home view after
+        /// the user zooms and pans away.
+        #[gpui_kit::test]
+        async fn initial_home_view_fits_and_reset_returns_production(cx: &mut TestAppContext) {
+            let dir = super::temp_dir("home-view-fit");
+            write_router_project(&dir);
+            // Unpinned open: the home-view init applies (no legacy scale
+            // pin), so this test exercises the feature end to end.
+            let (window_handle, view) = open_project_dir(cx, dir).await;
+
+            cx.update_window(window_handle, |_any_view, window, cx| {
+                settle_board(window, cx, &view, "router.board.json");
+                // Land the healing frame scheduled by the init.
+                window.render_frame(cx);
+
+                let bounds = scroll_bounds(&view, cx, "router.board.json");
+                let vw = bounds.size.width.as_f32();
+                let vh = bounds.size.height.as_f32();
+                let (scale, offset, rects) = view
+                    .read(cx)
+                    .active_project_state()
+                    .map(|st| {
+                        let board = st
+                            .loaded
+                            .workspace
+                            .boards
+                            .iter()
+                            .find(|(p, _)| p == "router.board.json")
+                            .map(|(_, b)| b)
+                            .expect("router board");
+                        let rects = board_canvas::placement_rects(&st.loaded.workspace, board);
+                        let h = st.scroll_handles.get("router.board.json").unwrap();
+                        (
+                            st.viewports.get_or_default("router.board.json").scale(),
+                            h.offset(),
+                            rects,
+                        )
+                    })
+                    .expect("active project");
+
+                // Router board: one 600x2000 placement at (0, 0).
+                let expected_fit = (vw / 600.0f32).min(vh / 2000.0f32).min(1.0);
+                assert!(
+                    (scale - expected_fit).abs() < 0.001,
+                    "home scale {scale} expected fit {expected_fit}"
+                );
+                // Every placement visible: the bbox maps inside the
+                // viewport with its top-left at the viewport top-left.
+                let vb = board_canvas::virtual_content_bounds(&rects, vw, vh, scale);
+                let sx = |x: f32| (x - vb.origin_x) * scale + offset.x.as_f32();
+                let sy = |y: f32| (y - vb.origin_y) * scale + offset.y.as_f32();
+                assert!(
+                    sx(0.0).abs() < 1.0,
+                    "bbox left at viewport left: {}",
+                    sx(0.0)
+                );
+                assert!(sy(0.0).abs() < 1.0, "bbox top at viewport top: {}", sy(0.0));
+                assert!(sx(600.0) <= vw + 1.0, "bbox right visible: {}", sx(600.0));
+                assert!(
+                    sy(2000.0) <= vh + 1.0,
+                    "bbox bottom visible: {}",
+                    sy(2000.0)
+                );
+
+                // Zoom and pan away, then reset: back to the same home
+                // view (fit scale + home offset).
+                view.update(cx, |v, vcx| {
+                    v.test_viewports_mut()
+                        .get_or_create("router.board.json")
+                        .set_scale(2.0);
+                    let h = v.scroll_handle_for("router.board.json");
+                    h.set_offset(point(px(-50_000.0), px(-50_000.0)));
+                    vcx.notify();
+                });
+                window.render_frame(cx);
+                view.update(cx, |v, vcx| v.reset_view(vcx));
+                window.render_frame(cx);
+
+                let (scale2, offset2) = view
+                    .read(cx)
+                    .active_project_state()
+                    .map(|st| {
+                        let h = st.scroll_handles.get("router.board.json").unwrap();
+                        (
+                            st.viewports.get_or_default("router.board.json").scale(),
+                            h.offset(),
+                        )
+                    })
+                    .expect("active project");
+                assert!(
+                    (scale2 - expected_fit).abs() < 0.001,
+                    "reset scale {scale2} expected fit {expected_fit}"
+                );
+                assert!(
+                    (offset2.x.as_f32() - offset.x.as_f32()).abs() < 1.0
+                        && (offset2.y.as_f32() - offset.y.as_f32()).abs() < 1.0,
+                    "reset offset {offset2:?} expected home {offset:?}"
+                );
+            })
+            .unwrap();
+        }
+
+        /// Home view on first display, fallback case: content too large
+        /// to fit even at MIN_SCALE (huge fixture, 400x20000) opens at
+        /// MIN_SCALE with the bbox's left edge at HOME_PADDING from the
+        /// viewport's left, vertically centered.
+        #[gpui_kit::test]
+        async fn initial_home_view_fallback_left_padded_centered_production(
+            cx: &mut TestAppContext,
+        ) {
+            let dir = super::temp_dir("home-view-fallback");
+            write_huge_project(&dir);
+            let (window_handle, view) = open_project_dir(cx, dir).await;
+
+            cx.update_window(window_handle, |_any_view, window, cx| {
+                settle_board(window, cx, &view, "huge.board.json");
+                window.render_frame(cx);
+
+                let bounds = scroll_bounds(&view, cx, "huge.board.json");
+                let vw = bounds.size.width.as_f32();
+                let vh = bounds.size.height.as_f32();
+                let (scale, offset, rects) = view
+                    .read(cx)
+                    .active_project_state()
+                    .map(|st| {
+                        let board = st
+                            .loaded
+                            .workspace
+                            .boards
+                            .iter()
+                            .find(|(p, _)| p == "huge.board.json")
+                            .map(|(_, b)| b)
+                            .expect("huge board");
+                        let rects = board_canvas::placement_rects(&st.loaded.workspace, board);
+                        let h = st.scroll_handles.get("huge.board.json").unwrap();
+                        (
+                            st.viewports.get_or_default("huge.board.json").scale(),
+                            h.offset(),
+                            rects,
+                        )
+                    })
+                    .expect("active project");
+
+                assert_eq!(scale, crate::canvas::viewport::MIN_SCALE);
+                let vb = board_canvas::virtual_content_bounds(&rects, vw, vh, scale);
+                let sx = |x: f32| (x - vb.origin_x) * scale + offset.x.as_f32();
+                let sy = |y: f32| (y - vb.origin_y) * scale + offset.y.as_f32();
+                // Left edge with padding, vertically centered (bbox
+                // 400x20000 at (0, 0)).
+                assert!(
+                    (sx(0.0) - board_canvas::HOME_PADDING).abs() < 1.0,
+                    "bbox left at padding: {}",
+                    sx(0.0)
+                );
+                let center = (sy(0.0) + sy(20000.0)) / 2.0;
+                assert!(
+                    (center - vh / 2.0).abs() < 1.0,
+                    "bbox vertically centered: {center} vs {}",
+                    vh / 2.0
+                );
+                // The offset stays inside GPUI's clamp range.
+                assert!(offset.x.as_f32() <= 0.0 && offset.y.as_f32() <= 0.0);
+                assert!(offset.x.as_f32() >= -(vb.width * scale - vw));
+                assert!(offset.y.as_f32() >= -(vb.height * scale - vh));
             })
             .unwrap();
         }
@@ -9960,7 +10292,7 @@ mod tests {
         ) {
             let dir = super::temp_dir("player-gate-inactive");
             write_router_project(&dir);
-            let (window_handle, view) = open_project_dir(cx, dir).await;
+            let (window_handle, view) = open_project_dir_legacy_scale(cx, dir).await;
 
             cx.update_window(window_handle, |_any_view, window, cx| {
                 let board_start = settle_board(window, cx, &view, "router.board.json");
@@ -10014,7 +10346,7 @@ mod tests {
         async fn play_toggle_switches_scroll_capture_production(cx: &mut TestAppContext) {
             let dir = super::temp_dir("player-gate-toggle");
             write_router_project(&dir);
-            let (window_handle, view) = open_project_dir(cx, dir).await;
+            let (window_handle, view) = open_project_dir_legacy_scale(cx, dir).await;
 
             cx.update_window(window_handle, |_any_view, window, cx| {
                 let board_start = settle_board(window, cx, &view, "router.board.json");
@@ -10122,7 +10454,7 @@ mod tests {
         async fn reset_restores_inner_scroll_and_play_state_production(cx: &mut TestAppContext) {
             let dir = super::temp_dir("player-reset");
             write_router_project(&dir);
-            let (window_handle, view) = open_project_dir(cx, dir).await;
+            let (window_handle, view) = open_project_dir_legacy_scale(cx, dir).await;
 
             cx.update_window(window_handle, |_any_view, window, cx| {
                 activate_play_all(&view, cx);
@@ -10196,7 +10528,7 @@ mod tests {
         ) {
             let dir = super::temp_dir("player-hover");
             write_router_project(&dir);
-            let (window_handle, view) = open_project_dir(cx, dir).await;
+            let (window_handle, view) = open_project_dir_legacy_scale(cx, dir).await;
 
             cx.update_window(window_handle, |_any_view, window, cx| {
                 settle_board(window, cx, &view, "router.board.json");
@@ -10269,7 +10601,7 @@ mod tests {
         async fn player_button_click_toggles_play_production(cx: &mut TestAppContext) {
             let dir = super::temp_dir("player-click");
             write_router_project(&dir);
-            let (window_handle, view) = open_project_dir(cx, dir).await;
+            let (window_handle, view) = open_project_dir_legacy_scale(cx, dir).await;
 
             cx.update_window(window_handle, |_any_view, window, cx| {
                 settle_board(window, cx, &view, "router.board.json");
@@ -10343,7 +10675,7 @@ mod tests {
         async fn fullscreen_button_opens_a_second_window_production(cx: &mut TestAppContext) {
             let dir = super::temp_dir("player-fullscreen");
             write_router_project(&dir);
-            let (window_handle, view) = open_project_dir(cx, dir).await;
+            let (window_handle, view) = open_project_dir_legacy_scale(cx, dir).await;
             let windows_before = cx.windows().len();
 
             cx.update_window(window_handle, |_any_view, window, cx| {
@@ -10447,7 +10779,7 @@ mod tests {
         async fn fullscreen_open_noop_leaves_play_inactive_production(cx: &mut TestAppContext) {
             let dir = super::temp_dir("player-fullscreen-noop");
             write_router_project(&dir);
-            let (window_handle, view) = open_project_dir(cx, dir).await;
+            let (window_handle, view) = open_project_dir_legacy_scale(cx, dir).await;
             let windows_before = cx.windows().len();
 
             cx.update_window(window_handle, |_any_view, window, cx| {
@@ -10548,7 +10880,7 @@ mod tests {
         async fn inner_scroller_owns_wheel_production(cx: &mut TestAppContext) {
             let dir = super::temp_dir("router-inner");
             write_router_project(&dir);
-            let (window_handle, view) = open_project_dir(cx, dir).await;
+            let (window_handle, view) = open_project_dir_legacy_scale(cx, dir).await;
 
             cx.update_window(window_handle, |_any_view, window, cx| {
                 activate_play_all(&view, cx);
@@ -10606,7 +10938,7 @@ mod tests {
         ) {
             let dir = super::temp_dir("router-outer");
             write_router_project(&dir);
-            let (window_handle, view) = open_project_dir(cx, dir).await;
+            let (window_handle, view) = open_project_dir_legacy_scale(cx, dir).await;
 
             cx.update_window(window_handle, |_any_view, window, cx| {
                 activate_play_all(&view, cx);
@@ -10667,7 +10999,7 @@ mod tests {
         ) {
             let dir = super::temp_dir("router-zero-range-outer");
             write_zero_range_project(&dir);
-            let (window_handle, view) = open_project_dir(cx, dir).await;
+            let (window_handle, view) = open_project_dir_legacy_scale(cx, dir).await;
 
             cx.update_window(window_handle, |_any_view, window, cx| {
                 activate_play_all(&view, cx);
@@ -10740,7 +11072,7 @@ mod tests {
         ) {
             let dir = super::temp_dir("router-zero-range-board");
             write_zero_range_project(&dir);
-            let (window_handle, view) = open_project_dir(cx, dir).await;
+            let (window_handle, view) = open_project_dir_legacy_scale(cx, dir).await;
 
             cx.update_window(window_handle, |_any_view, window, cx| {
                 // Issue #42: activate play so the ZERO-RANGE rule (not
@@ -10799,7 +11131,7 @@ mod tests {
         async fn ranged_scroller_still_owns_wheel_production(cx: &mut TestAppContext) {
             let dir = super::temp_dir("router-ranged-still-owns");
             write_zero_range_project(&dir);
-            let (window_handle, view) = open_project_dir(cx, dir).await;
+            let (window_handle, view) = open_project_dir_legacy_scale(cx, dir).await;
 
             cx.update_window(window_handle, |_any_view, window, cx| {
                 activate_play_all(&view, cx);
@@ -10978,7 +11310,7 @@ mod tests {
         ) {
             let dir = super::temp_dir("router-plain");
             write_router_project(&dir);
-            let (window_handle, view) = open_project_dir(cx, dir).await;
+            let (window_handle, view) = open_project_dir_legacy_scale(cx, dir).await;
 
             cx.update_window(window_handle, |_any_view, window, cx| {
                 let board_start = settle_board(window, cx, &view, "router.board.json");
@@ -11030,7 +11362,7 @@ mod tests {
         async fn board_owns_wheel_over_board_background_production(cx: &mut TestAppContext) {
             let dir = super::temp_dir("router-background");
             write_router_project(&dir);
-            let (window_handle, view) = open_project_dir(cx, dir).await;
+            let (window_handle, view) = open_project_dir_legacy_scale(cx, dir).await;
 
             cx.update_window(window_handle, |_any_view, window, cx| {
                 let board_start = settle_board(window, cx, &view, "router.board.json");
@@ -11069,7 +11401,7 @@ mod tests {
         async fn board_trackpad_pan_is_transversal_production(cx: &mut TestAppContext) {
             let dir = super::temp_dir("router-transversal");
             write_router_project(&dir);
-            let (window_handle, view) = open_project_dir(cx, dir).await;
+            let (window_handle, view) = open_project_dir_legacy_scale(cx, dir).await;
 
             cx.update_window(window_handle, |_any_view, window, cx| {
                 activate_play_all(&view, cx);
@@ -11214,7 +11546,7 @@ mod tests {
         async fn outside_board_viewport_propagates_production(cx: &mut TestAppContext) {
             let dir = super::temp_dir("router-chrome");
             write_router_project(&dir);
-            let (window_handle, view) = open_project_dir(cx, dir).await;
+            let (window_handle, view) = open_project_dir_legacy_scale(cx, dir).await;
 
             cx.update_window(window_handle, |_any_view, window, cx| {
                 let board_start = settle_board(window, cx, &view, "router.board.json");
@@ -11254,7 +11586,7 @@ mod tests {
         async fn inner_at_limit_leaves_board_unchanged_production(cx: &mut TestAppContext) {
             let dir = super::temp_dir("router-limit");
             write_router_project(&dir);
-            let (window_handle, view) = open_project_dir(cx, dir).await;
+            let (window_handle, view) = open_project_dir_legacy_scale(cx, dir).await;
 
             cx.update_window(window_handle, |_any_view, window, cx| {
                 activate_play_all(&view, cx);
@@ -11314,7 +11646,7 @@ mod tests {
         async fn ctrl_wheel_over_inner_zooms_board_only_production(cx: &mut TestAppContext) {
             let dir = super::temp_dir("router-zoom");
             write_router_project(&dir);
-            let (window_handle, view) = open_project_dir(cx, dir).await;
+            let (window_handle, view) = open_project_dir_legacy_scale(cx, dir).await;
 
             cx.update_window(window_handle, |_any_view, window, cx| {
                 window.render_frame(cx);
@@ -11710,7 +12042,7 @@ mod tests {
         async fn clipped_scroller_cannot_capture_board_point_production(cx: &mut TestAppContext) {
             let dir = super::temp_dir("router-clipped");
             write_clipped_project(&dir);
-            let (window_handle, view) = open_project_dir(cx, dir).await;
+            let (window_handle, view) = open_project_dir_legacy_scale(cx, dir).await;
 
             cx.update_window(window_handle, |_any_view, window, cx| {
                 activate_play_all(&view, cx);
@@ -11926,7 +12258,7 @@ mod tests {
         async fn owner_hitbox_refreshed_every_frame_production(cx: &mut TestAppContext) {
             let dir = super::temp_dir("router-lifecycle");
             write_router_project(&dir);
-            let (window_handle, view) = open_project_dir(cx, dir).await;
+            let (window_handle, view) = open_project_dir_legacy_scale(cx, dir).await;
 
             cx.update_window(window_handle, |_any_view, window, cx| {
                 activate_play_all(&view, cx);
@@ -12024,7 +12356,7 @@ mod tests {
         async fn culled_placement_hitbox_lifecycle_production(cx: &mut TestAppContext) {
             let dir = super::temp_dir("cull-lifecycle");
             write_culling_project(&dir);
-            let (window_handle, view) = open_project_dir(cx, dir).await;
+            let (window_handle, view) = open_project_dir_legacy_scale(cx, dir).await;
 
             cx.update_window(window_handle, |_any_view, window, cx| {
                 // `home.board.json` is the initially active board, so
@@ -12221,7 +12553,7 @@ mod tests {
         async fn zoom_then_pan_culling_uses_scaled_viewport_production(cx: &mut TestAppContext) {
             let dir = super::temp_dir("cull-zoom-then-pan");
             write_culling_project(&dir);
-            let (window_handle, view) = open_project_dir(cx, dir).await;
+            let (window_handle, view) = open_project_dir_legacy_scale(cx, dir).await;
 
             cx.update_window(window_handle, |_any_view, window, cx| {
                 view.update(cx, |v, cx| v.select_board(1, cx));
@@ -12374,7 +12706,7 @@ mod tests {
         ) {
             let dir = super::temp_dir("cull-missing-entry-latch");
             write_culling_project(&dir);
-            let (window_handle, view) = open_project_dir(cx, dir).await;
+            let (window_handle, view) = open_project_dir_legacy_scale(cx, dir).await;
 
             cx.update_window(window_handle, |_any_view, window, cx| {
                 view.update(cx, |v, cx| v.select_board(1, cx));
@@ -12461,7 +12793,7 @@ mod tests {
         async fn resize_requests_healing_frame_for_culling_production(cx: &mut TestAppContext) {
             let dir = super::temp_dir("cull-resize-healing");
             write_culling_project(&dir);
-            let (window_handle, view) = open_project_dir(cx, dir).await;
+            let (window_handle, view) = open_project_dir_legacy_scale(cx, dir).await;
 
             cx.update_window(window_handle, |_any_view, window, cx| {
                 view.update(cx, |v, cx| v.select_board(1, cx));
@@ -12689,7 +13021,7 @@ mod tests {
         async fn stale_inner_latch_not_honored_after_culling_production(cx: &mut TestAppContext) {
             let dir = super::temp_dir("cull-stale-latch");
             write_culling_project(&dir);
-            let (window_handle, view) = open_project_dir(cx, dir).await;
+            let (window_handle, view) = open_project_dir_legacy_scale(cx, dir).await;
 
             cx.update_window(window_handle, |_any_view, window, cx| {
                 view.update(cx, |v, cx| v.select_board(1, cx));

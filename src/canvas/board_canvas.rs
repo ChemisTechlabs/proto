@@ -313,8 +313,20 @@ pub fn virtual_content_bounds(
     viewport_h: f32,
     scale: f32,
 ) -> VirtualBounds {
+    virtual_content_bounds_for_bbox(placements_bbox(rects), viewport_w, viewport_h, scale)
+}
+
+/// [`virtual_content_bounds`] for an already-computed placements bbox —
+/// the form the OwnerHitbox prepaint uses, where only the bbox is
+/// captured from render.
+pub(crate) fn virtual_content_bounds_for_bbox(
+    bbox: (f32, f32, f32, f32),
+    viewport_w: f32,
+    viewport_h: f32,
+    scale: f32,
+) -> VirtualBounds {
     let scale = if scale > 0.0 { scale } else { 1.0 };
-    let (min_x, min_y, max_x, max_y) = placements_bbox(rects);
+    let (min_x, min_y, max_x, max_y) = bbox;
     let margin_x = viewport_w.max(0.0) / scale;
     let margin_y = viewport_h.max(0.0) / scale;
     let origin_x = VIRTUAL_ORIGIN.min(min_x - margin_x);
@@ -334,12 +346,70 @@ pub fn virtual_content_bounds(
 /// reset-view button target. `bounds` must be the virtual bounds the
 /// render computes for the same rects and scale.
 pub fn home_offset(rects: &[PlacementRect], bounds: &VirtualBounds, scale: f32) -> (f32, f32) {
+    home_offset_for_bbox(placements_bbox(rects), bounds, scale)
+}
+
+/// [`home_offset`] for an already-computed placements bbox.
+pub(crate) fn home_offset_for_bbox(
+    bbox: (f32, f32, f32, f32),
+    bounds: &VirtualBounds,
+    scale: f32,
+) -> (f32, f32) {
     let scale = if scale > 0.0 { scale } else { 1.0 };
-    let (min_x, min_y, _, _) = placements_bbox(rects);
+    let (min_x, min_y, _, _) = bbox;
     (
         -((min_x - bounds.origin_x) * scale),
         -((min_y - bounds.origin_y) * scale),
     )
+}
+
+/// Screen-px padding between the placements bbox's left edge and the
+/// viewport's left edge in the home-view fallback (content too large to
+/// fit even at [`super::viewport::MIN_SCALE`]).
+pub const HOME_PADDING: f32 = 24.0;
+
+/// Home view for a board: `(scale, offset_x, offset_y)` — the initial
+/// view on first display and the floating reset-view button target.
+///
+/// The initial zoom always tries to show every placement: the fit scale
+/// (bbox into the viewport) is used when achievable within the zoom
+/// limits, capped at [`super::viewport::DEFAULT_SCALE`] (home never zooms
+/// in past 100%), positioned with the bbox's top-left at the viewport's
+/// top-left ([`home_offset`]). When the content is too large to fit even
+/// at [`super::viewport::MIN_SCALE`], the scale clamps to MIN_SCALE and
+/// the bbox sits at the left edge with [`HOME_PADDING`], vertically
+/// centered, so the user lands on readable content instead of empty
+/// canvas.
+pub fn home_view(rects: &[PlacementRect], viewport_w: f32, viewport_h: f32) -> (f32, f32, f32) {
+    home_view_for_bbox(placements_bbox(rects), viewport_w, viewport_h)
+}
+
+/// [`home_view`] for an already-computed placements bbox — the form the
+/// OwnerHitbox prepaint uses, where only the bbox is captured from
+/// render and the viewport size is the resolved bounds.
+pub(crate) fn home_view_for_bbox(
+    bbox: (f32, f32, f32, f32),
+    viewport_w: f32,
+    viewport_h: f32,
+) -> (f32, f32, f32) {
+    let (min_x, min_y, max_x, max_y) = bbox;
+    let bbox_w = (max_x - min_x).max(1.0);
+    let bbox_h = (max_y - min_y).max(1.0);
+    let vw = viewport_w.max(1.0);
+    let vh = viewport_h.max(1.0);
+    let fit = (vw / bbox_w).min(vh / bbox_h);
+    if fit >= super::viewport::MIN_SCALE {
+        let scale = fit.min(super::viewport::DEFAULT_SCALE);
+        let bounds = virtual_content_bounds_for_bbox(bbox, vw, vh, scale);
+        let (ox, oy) = home_offset_for_bbox(bbox, &bounds, scale);
+        (scale, ox, oy)
+    } else {
+        let scale = super::viewport::MIN_SCALE;
+        let bounds = virtual_content_bounds_for_bbox(bbox, vw, vh, scale);
+        let ox = HOME_PADDING - (min_x - bounds.origin_x) * scale;
+        let oy = vh / 2.0 - ((min_y + max_y) / 2.0 - bounds.origin_y) * scale;
+        (scale, ox, oy)
+    }
 }
 
 /// Visible board region used for placement culling.
@@ -959,6 +1029,82 @@ mod tests {
             "bbox top at screen 0: {content_y} + {oy}"
         );
         // The home offset stays inside GPUI's clamp range [-max, 0].
+        assert!(ox <= 0.0 && oy <= 0.0);
+        assert!(ox >= -(vb.width * scale - vw));
+        assert!(oy >= -(vb.height * scale - vh));
+    }
+
+    fn home_test_rects() -> Vec<PlacementRect> {
+        vec![
+            PlacementRect {
+                id: "a".into(),
+                x: 450.0,
+                y: 120.0,
+                w: 396.0,
+                h: 484.0,
+                label: String::new(),
+                resolved: true,
+            },
+            PlacementRect {
+                id: "b".into(),
+                x: 0.0,
+                y: 0.0,
+                w: 390.0,
+                h: 844.0,
+                label: String::new(),
+                resolved: true,
+            },
+        ]
+    }
+
+    #[test]
+    fn home_view_fits_oversized_content_and_caps_at_100_percent() {
+        let rects = home_test_rects();
+        // bbox 846x844. Viewport 500x400: fit = min(500/846, 400/844)
+        // = 0.474 — achievable, so the home scale is the fit (below the
+        // 100% cap) and every placement is inside the viewport.
+        let (vw, vh) = (500.0f32, 400.0f32);
+        let (scale, ox, oy) = home_view(&rects, vw, vh);
+        let expected_fit = (vw / 846.0f32).min(vh / 844.0f32);
+        assert!((scale - expected_fit).abs() < 0.001, "scale {scale}");
+        let (min_x, min_y, max_x, max_y) = placements_bbox(&rects);
+        let vb = virtual_content_bounds(&rects, vw, vh, scale);
+        // Top-left positioning: bbox min lands at screen (0, 0) and the
+        // bbox max lands inside the viewport on both axes.
+        let sx = |x: f32| (x - vb.origin_x) * scale + ox;
+        let sy = |y: f32| (y - vb.origin_y) * scale + oy;
+        assert!(sx(min_x).abs() < 0.01 && sy(min_y).abs() < 0.01);
+        assert!(sx(max_x) <= vw + 0.01 && sy(max_y) <= vh + 0.01);
+        // Viewport 2000x2000: fit > 1, capped at 100%.
+        let (scale2, _, _) = home_view(&rects, 2000.0, 2000.0);
+        assert_eq!(scale2, crate::canvas::viewport::DEFAULT_SCALE);
+    }
+
+    #[test]
+    fn home_view_falls_back_to_min_scale_left_padded_and_vertically_centered() {
+        let rects = home_test_rects();
+        // bbox 846x844 in a 60x40 viewport: fit = 0.047 < MIN_SCALE
+        // (0.1) — showing everything is impossible, so the scale clamps
+        // to MIN_SCALE, the bbox's left edge sits at HOME_PADDING from
+        // the viewport's left, and the bbox is vertically centered.
+        let (vw, vh) = (60.0f32, 40.0f32);
+        let (scale, ox, oy) = home_view(&rects, vw, vh);
+        assert_eq!(scale, crate::canvas::viewport::MIN_SCALE);
+        let (min_x, min_y, max_x, max_y) = placements_bbox(&rects);
+        let vb = virtual_content_bounds(&rects, vw, vh, scale);
+        let sx = |x: f32| (x - vb.origin_x) * scale + ox;
+        let sy = |y: f32| (y - vb.origin_y) * scale + oy;
+        assert!(
+            (sx(min_x) - HOME_PADDING).abs() < 0.01,
+            "bbox left at padding: {}",
+            sx(min_x)
+        );
+        let center_screen = (sy(min_y) + sy(max_y)) / 2.0;
+        assert!(
+            (center_screen - vh / 2.0).abs() < 0.01,
+            "bbox vertically centered: {center_screen}"
+        );
+        // The fallback offset stays inside GPUI's clamp range [-max, 0].
         assert!(ox <= 0.0 && oy <= 0.0);
         assert!(ox >= -(vb.width * scale - vw));
         assert!(oy >= -(vb.height * scale - vh));
