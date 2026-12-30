@@ -868,6 +868,7 @@ gpui_kit::actions!(
         ZoomReset,
         ZoomFit,
         OpenProject,
+        SaveProject,
         ExitFullscreen,
         ToggleProfiling
     ]
@@ -1506,7 +1507,10 @@ fn tree_item(row: &TreeRow, expanded: &std::collections::HashSet<String>) -> Tre
 /// Accepted: the app opens a single canvas window today.
 fn canvas_menus(profiling_enabled: bool) -> [Menu; 2] {
     [
-        Menu::new("File").items([MenuItem::action("Open", OpenProject)]),
+        Menu::new("File").items([
+            MenuItem::action("Open", OpenProject),
+            MenuItem::action("Save", SaveProject),
+        ]),
         Menu::new("Debug").items([
             MenuItem::action("Profiling Overlay", ToggleProfiling).checked(profiling_enabled)
         ]),
@@ -1561,6 +1565,9 @@ impl CanvasView {
             // from the home screen and from any panel, like the menu item.
             KeyBinding::new("cmd-o", OpenProject, None),
             KeyBinding::new("ctrl-o", OpenProject, None),
+            // Issue #82: Save is global like Open, firing from anywhere.
+            KeyBinding::new("cmd-s", SaveProject, None),
+            KeyBinding::new("ctrl-s", SaveProject, None),
             // Issue #80: the profiling overlay toggle is global (no key
             // context) like OpenProject, so it fires from anywhere,
             // matching the Debug menu item's dispatch path. Decision
@@ -2898,6 +2905,52 @@ impl CanvasView {
         }
     }
 
+    /// Issue #82: save the active DB-backed project back to its source
+    /// directory. Exports the store state via `Store::export_project`
+    /// on the store runtime. Projects without a source directory (e.g.
+    /// created via New Project) cannot be saved to disk — shows an
+    /// error dialog instead.
+    pub(crate) fn save_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        let Some(state) = self.active_project_state() else {
+            return;
+        };
+        let Some(db) = state.db.as_ref() else {
+            return;
+        };
+        let name = db.name.clone();
+        let Some(target) = state.loaded.source_dir.clone() else {
+            show_error_dialog(
+                window,
+                cx,
+                "Cannot save project",
+                "This project has no source directory. Use New Project from a directory or open one from disk first.",
+            );
+            return;
+        };
+        cx.spawn_in(window, async move |_this, cx| {
+            let store2 = store.clone();
+            let task = store
+                .runtime()
+                .spawn(async move { store2.export_project(&name, &target).await });
+            let result = task.await;
+            let _ = cx.update(|window, app| {
+                let _ = _this.update(app, |_view, vcx| match result {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => {
+                        show_error_dialog(window, vcx, "Cannot save project", &e.to_string());
+                    }
+                    Err(join) => {
+                        show_error_dialog(window, vcx, "Cannot save project", &join.to_string());
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
     /// Issue #87: delete the selected placement from the active board.
     /// Clones the board, removes the placement from `frames`, saves via
     /// `Store::save_board`, and clears the selection. The live bridge
@@ -3327,6 +3380,11 @@ impl Render for CanvasView {
             // focusable region, so the action bubbles here.
             .on_action(cx.listener(|this, _: &OpenProject, window, cx| {
                 this.open_project(window, cx);
+            }))
+            // Issue #82: File > Save and Cmd/Ctrl+S dispatch SaveProject
+            // through the focus path, same as OpenProject.
+            .on_action(cx.listener(|this, _: &SaveProject, window, cx| {
+                this.save_project(window, cx);
             }))
             // Issue #80: the Debug menu's Profiling Overlay item and the
             // global Cmd/Ctrl+Shift+P binding dispatch ToggleProfiling
