@@ -3239,6 +3239,55 @@ impl CanvasView {
     /// Clones the board, updates the placement position, and saves
     /// through `Store::save_board` on the store's runtime. The live
     /// bridge picks up the change and repaints.
+    /// Optimistic local apply of a placement mutation: update the
+    /// workspace placement and invalidate the render caches exactly
+    /// like the live bridge's `apply_place_edge` does, so the next
+    /// render shows the committed geometry immediately. Without this,
+    /// releasing a drag/resize cleared the live preview and the canvas
+    /// blinked back to the pre-save state until the async DB write and
+    /// the bridge delivery landed (the reported A→B→A flicker).
+    /// Idempotent: the bridge's own delivery re-applies the same values.
+    fn apply_placement_optimistic(
+        state: &mut ProjectState,
+        board_path: &str,
+        placement: &crate::Placement,
+    ) {
+        if let Some((_, board)) = state
+            .loaded
+            .workspace
+            .boards
+            .iter_mut()
+            .find(|(p, _)| p == board_path)
+        {
+            if let Some(existing) = board.frames.iter_mut().find(|p| p.id == placement.id) {
+                *existing = placement.clone();
+            } else {
+                board.frames.push(placement.clone());
+            }
+        }
+        // Part of the tree sync key; bumping mirrors the bridge and
+        // invalidates the GPUI-side plan cache (a resize changes the
+        // effective viewport the plan is built from).
+        state.content_revision += 1;
+        let Some(db) = state.db.as_mut() else {
+            return;
+        };
+        let edge_rid = db
+            .index
+            .edge_rid(board_path, &placement.id)
+            .map(str::to_owned);
+        let frame_rid = db.index.frame_rid(&placement.frame).map(str::to_owned);
+        if let Some(edge_rid) = edge_rid {
+            let mut cache = db.cache.borrow_mut();
+            cache.invalidate_geometry(&edge_rid);
+            if let Some(frame_rid) = frame_rid
+                && cache.plan_matches(&frame_rid, &edge_rid)
+            {
+                cache.invalidate_plan(&frame_rid);
+            }
+        }
+    }
+
     fn commit_placement_move(
         &mut self,
         drag: DragState,
@@ -3248,34 +3297,49 @@ impl CanvasView {
         let Some(store) = self.store.clone() else {
             return;
         };
-        let Some(state) = self.active_project_state() else {
+        let Some(key) = self.active_project.clone() else {
             return;
         };
-        let Some(db) = state.db.as_ref() else {
-            return;
+        let board_path = drag.board_path.clone();
+        let prepared = {
+            let Some(state) = self.active_project_state() else {
+                return;
+            };
+            let Some(db) = state.db.as_ref() else {
+                return;
+            };
+            let project_name = db.name.clone();
+            let Some((_, board)) = state
+                .loaded
+                .workspace
+                .boards
+                .iter()
+                .find(|(p, _)| p == &drag.board_path)
+            else {
+                return;
+            };
+            let board_name = board.meta.id.clone();
+            let Some(placement) = board.frames.iter().find(|p| p.id == drag.placement_id) else {
+                return;
+            };
+            let frame_key = placement.frame.clone();
+            let previous = placement.clone();
+            let mut updated = placement.clone();
+            updated.position.x = (drag.start_placement_pos.0 + drag.delta.0) as i64;
+            updated.position.y = (drag.start_placement_pos.1 + drag.delta.1) as i64;
+            (project_name, board_name, frame_key, previous, updated)
         };
-        let project_name = db.name.clone();
-        let Some((_, board)) = state
-            .loaded
-            .workspace
-            .boards
-            .iter()
-            .find(|(p, _)| p == &drag.board_path)
-        else {
-            return;
-        };
-        let board_name = board.meta.id.clone();
-        let Some(placement) = board.frames.iter().find(|p| p.id == drag.placement_id) else {
-            return;
-        };
-        let frame_key = placement.frame.clone();
-        let mut updated = placement.clone();
-        updated.position.x = (drag.start_placement_pos.0 + drag.delta.0) as i64;
-        updated.position.y = (drag.start_placement_pos.1 + drag.delta.1) as i64;
+        let (project_name, board_name, frame_key, previous, updated) = prepared;
+        // Optimistic state: apply locally now so the release frame shows
+        // the definitive position; roll back if the DB write fails.
+        if let Some(state) = self.active_project_state_mut() {
+            Self::apply_placement_optimistic(state, &board_path, &updated);
+        }
+        cx.notify();
         // Placements live as `places` graph edges, not in the board body.
         // Persist via relate_place (upsert by edge name), resolving
         // record ids through the project's record index.
-        cx.spawn_in(window, async move |_this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let store2 = store.clone();
             let task = store.runtime().spawn(async move {
                 let records = store2.record_index(&project_name).await?;
@@ -3302,9 +3366,16 @@ impl CanvasView {
                 store2.relate_place(&board_rid, &frame_rid, &updated).await
             });
             let result = task.await;
-            let _ = cx.update(|_window, _app| {
+            let _ = cx.update(|_window, app| {
                 if let Err(e) = result {
                     eprintln!("proto: failed to move placement: {e}");
+                    // Roll back the optimistic local apply.
+                    let _ = this.update(app, |v, vcx| {
+                        if let Some(state) = v.projects.get_mut(&key) {
+                            Self::apply_placement_optimistic(state, &board_path, &previous);
+                        }
+                        vcx.notify();
+                    });
                 }
             });
         })
@@ -3576,37 +3647,52 @@ impl CanvasView {
         let Some(store) = self.store.clone() else {
             return;
         };
-        let Some(state) = self.active_project_state() else {
+        let Some(key) = self.active_project.clone() else {
             return;
         };
-        let Some(db) = state.db.as_ref() else {
-            return;
+        let board_path = resize.board_path.clone();
+        let prepared = {
+            let Some(state) = self.active_project_state() else {
+                return;
+            };
+            let Some(db) = state.db.as_ref() else {
+                return;
+            };
+            let project_name = db.name.clone();
+            let Some((_, board)) = state
+                .loaded
+                .workspace
+                .boards
+                .iter()
+                .find(|(p, _)| p == &resize.board_path)
+            else {
+                return;
+            };
+            let board_name = board.meta.id.clone();
+            let Some(placement) = board.frames.iter().find(|p| p.id == resize.placement_id) else {
+                return;
+            };
+            let frame_key = placement.frame.clone();
+            let previous = placement.clone();
+            let (new_x, new_y, new_w, new_h) =
+                resize_rect_for_handle(resize.handle, resize.start_rect, resize.delta);
+            let mut updated = placement.clone();
+            updated.position.x = new_x as i64;
+            updated.position.y = new_y as i64;
+            updated.viewport = Some(crate::Viewport::Size {
+                width: new_w as u32,
+                height: new_h as u32,
+            });
+            (project_name, board_name, frame_key, previous, updated)
         };
-        let project_name = db.name.clone();
-        let Some((_, board)) = state
-            .loaded
-            .workspace
-            .boards
-            .iter()
-            .find(|(p, _)| p == &resize.board_path)
-        else {
-            return;
-        };
-        let board_name = board.meta.id.clone();
-        let Some(placement) = board.frames.iter().find(|p| p.id == resize.placement_id) else {
-            return;
-        };
-        let frame_key = placement.frame.clone();
-        let (new_x, new_y, new_w, new_h) =
-            resize_rect_for_handle(resize.handle, resize.start_rect, resize.delta);
-        let mut updated = placement.clone();
-        updated.position.x = new_x as i64;
-        updated.position.y = new_y as i64;
-        updated.viewport = Some(crate::Viewport::Size {
-            width: new_w as u32,
-            height: new_h as u32,
-        });
-        cx.spawn_in(window, async move |_this, cx| {
+        let (project_name, board_name, frame_key, previous, updated) = prepared;
+        // Optimistic state: apply locally now so the release frame shows
+        // the definitive size; roll back if the DB write fails.
+        if let Some(state) = self.active_project_state_mut() {
+            Self::apply_placement_optimistic(state, &board_path, &updated);
+        }
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
             let store2 = store.clone();
             let task = store.runtime().spawn(async move {
                 let records = store2.record_index(&project_name).await?;
@@ -3633,9 +3719,16 @@ impl CanvasView {
                 store2.relate_place(&board_rid, &frame_rid, &updated).await
             });
             let result = task.await;
-            let _ = cx.update(|_window, _app| {
+            let _ = cx.update(|_window, app| {
                 if let Err(e) = result {
                     eprintln!("proto: failed to resize placement: {e}");
+                    // Roll back the optimistic local apply.
+                    let _ = this.update(app, |v, vcx| {
+                        if let Some(state) = v.projects.get_mut(&key) {
+                            Self::apply_placement_optimistic(state, &board_path, &previous);
+                        }
+                        vcx.notify();
+                    });
                 }
             });
         })
@@ -6683,6 +6776,403 @@ mod tests {
                     (offset.y.as_f32() - expected.1).abs() < 1.0,
                     "reset restores the home y: {offset:?} expected {expected:?}"
                 );
+            })
+            .unwrap();
+        }
+
+        /// Open the hello fixture through the DB path (store + live hub +
+        /// PendingStoreOp::Open), replicating the production app
+        /// environment where projects are ingested into the embedded
+        /// store on open. Returns the window, view, store and the temp
+        /// store directory (kept alive by the caller).
+        async fn open_fixture_project_db(
+            cx: &mut TestAppContext,
+        ) -> (
+            gpui_kit::AnyWindowHandle,
+            gpui_kit::Entity<CanvasView>,
+            std::sync::Arc<Store>,
+            tempfile::TempDir,
+        ) {
+            cx.executor().allow_parking();
+            let store_dir = tempfile::tempdir().expect("temp store dir");
+            let store =
+                std::sync::Arc::new(Store::open(store_dir.path()).await.expect("open store"));
+            let ws = load_project(
+                &Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/hello_tabs_proto"),
+            )
+            .expect("load fixture");
+            let store2 = store.clone();
+            let task = store
+                .runtime()
+                .spawn(async move { store2.ingest_workspace(&ws).await });
+            task.await.expect("ingest task").expect("ingest");
+
+            cx.update(gpui_kit::init);
+            let hub = std::sync::Arc::new(LiveHub::new(&store));
+            let (handle, view) = cx
+                .update(|cx| {
+                    let store = store.clone();
+                    let hub = hub.clone();
+                    gpui_kit::open_window(
+                        WindowOptions {
+                            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                                Default::default(),
+                                size(px(1400.0), px(900.0)),
+                            ))),
+                            ..Default::default()
+                        },
+                        cx,
+                        move |window, cx| {
+                            let view = cx.new(|cx| CanvasView::new(window, cx));
+                            view.update(cx, |v, _| {
+                                v.store = Some(store.clone());
+                                v.live_hub = Some(hub.clone());
+                            });
+                            view
+                        },
+                    )
+                })
+                .await
+                .expect("open test window");
+            let handle = handle.into();
+
+            cx.update_window(handle, |_, window, cx| {
+                view.update(cx, |v, vcx| {
+                    v.ensure_store(
+                        window,
+                        vcx,
+                        super::super::live_bridge::PendingStoreOp::Open("hello-tabs".to_string()),
+                    )
+                });
+            })
+            .unwrap();
+            flush_until_db(cx, "the project to open", |cx| {
+                cx.update(|cx| view.read(cx).active_project_state().is_some())
+            });
+            flush_until_db(cx, "the live bridge to become ready", |cx| {
+                cx.update(|cx| {
+                    view.read(cx)
+                        .active_project_state()
+                        .and_then(|state| state.db.as_ref())
+                        .is_some_and(|db| db.live_ready)
+                })
+            });
+            (handle, view, store, store_dir)
+        }
+
+        /// Run the foreground executor until `condition` holds, yielding
+        /// real time between passes so the store's tokio runtime can
+        /// deliver live events to the bridge task (same pattern as the
+        /// live_bridge driver tests).
+        fn flush_until_db(
+            cx: &mut TestAppContext,
+            stage: &'static str,
+            mut condition: impl FnMut(&mut TestAppContext) -> bool,
+        ) {
+            cx.executor().allow_parking();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                cx.run_until_parked();
+                if condition(cx) {
+                    return;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for {stage}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+
+        /// Optimistic state regression test (drag): releasing a drag must
+        /// show the definitive position on the very next frame — not blink
+        /// back to the pre-save position until the async DB write and the
+        /// bridge delivery land. Goes through the real mouse path in the
+        /// DB-backed environment.
+        #[gpui_kit::test]
+        async fn drag_release_shows_optimistic_position_production(cx: &mut TestAppContext) {
+            let (handle, view, store, _dir) = open_fixture_project_db(cx).await;
+
+            cx.update_window(handle, |_, window, cx| {
+                settle_board(window, cx, &view, "hello.board.json");
+                window.render_frame(cx);
+
+                let hits = view
+                    .read(cx)
+                    .active_project_state()
+                    .expect("project")
+                    .selection_hits
+                    .borrow()
+                    .clone();
+                let (_, rect) = hits
+                    .iter()
+                    .find(|(id, _)| id == "hello-mobile")
+                    .expect("hello-mobile hit");
+                let start = point(
+                    px(rect.origin.x.as_f32() + rect.size.width.as_f32() / 2.0),
+                    px(rect.origin.y.as_f32() + rect.size.height.as_f32() / 2.0),
+                );
+                let target = point(px(start.x.as_f32() + 120.0), px(start.y.as_f32() + 80.0));
+
+                dispatch_mouse_down(
+                    window,
+                    gpui_kit::MouseButton::Left,
+                    start,
+                    gpui_kit::Modifiers::none(),
+                    cx,
+                );
+                dispatch_mouse_move(
+                    window,
+                    target,
+                    Some(gpui_kit::MouseButton::Left),
+                    gpui_kit::Modifiers::none(),
+                    cx,
+                );
+                window.render_frame(cx);
+                dispatch_mouse_up(
+                    window,
+                    gpui_kit::MouseButton::Left,
+                    target,
+                    gpui_kit::Modifiers::none(),
+                    cx,
+                );
+
+                // Immediately after the release — WITHOUT flushing the
+                // store runtime — the next frame must already show the
+                // definitive position (optimistic local apply), not the
+                // pre-save position.
+                window.render_frame(cx);
+                let hits2 = view
+                    .read(cx)
+                    .active_project_state()
+                    .expect("project")
+                    .selection_hits
+                    .borrow()
+                    .clone();
+                let (_, rect2) = hits2
+                    .iter()
+                    .find(|(id, _)| id == "hello-mobile")
+                    .expect("hello-mobile hit");
+                assert!(
+                    (rect2.origin.x.as_f32() - rect.origin.x.as_f32() - 120.0).abs() < 1.0
+                        && (rect2.origin.y.as_f32() - rect.origin.y.as_f32() - 80.0).abs() < 1.0,
+                    "release frame must show the definitive position (optimistic), got {rect2:?} vs start {rect:?}"
+                );
+                // The workspace itself must already carry the new position.
+                let position = view.read(cx).active_project_state().and_then(|state| {
+                    state
+                        .loaded
+                        .workspace
+                        .boards
+                        .iter()
+                        .find(|(p, _)| p == "hello.board.json")
+                        .and_then(|(_, b)| {
+                            b.frames
+                                .iter()
+                                .find(|p| p.id == "hello-mobile")
+                                .map(|p| (p.position.x, p.position.y))
+                        })
+                });
+                assert_eq!(
+                    position,
+                    Some((120, 80)),
+                    "workspace must carry the optimistic position immediately"
+                );
+            })
+            .unwrap();
+
+            // The async write still persists. Poll the STORE directly:
+            // the optimistic apply already satisfies any workspace-based
+            // condition, so only the store itself proves persistence.
+            cx.executor().allow_parking();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            let persisted = loop {
+                cx.run_until_parked();
+                let workspace = store
+                    .load_workspace("hello-tabs")
+                    .await
+                    .expect("load workspace");
+                let pos = workspace
+                    .boards
+                    .iter()
+                    .find(|(p, _)| p == "hello.board.json")
+                    .and_then(|(_, b)| b.frames.iter().find(|p| p.id == "hello-mobile"))
+                    .map(|p| (p.position.x, p.position.y));
+                if pos == Some((120, 80)) {
+                    break pos;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for the moved position to persist in the store"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            };
+            assert_eq!(persisted, Some((120, 80)), "position persisted");
+
+            cx.update_window(handle, |_, _, cx| {
+                view.update(cx, |v, _| {
+                    v.live_hub.take();
+                    v.store.take();
+                });
+            })
+            .unwrap();
+        }
+
+        /// Optimistic state regression test (resize): releasing a resize
+        /// must show the definitive size on the very next frame.
+        #[gpui_kit::test]
+        async fn resize_release_shows_optimistic_size_production(cx: &mut TestAppContext) {
+            let (handle, view, store, _dir) = open_fixture_project_db(cx).await;
+
+            cx.update_window(handle, |_, window, cx| {
+                settle_board(window, cx, &view, "hello.board.json");
+                // Select hello-watch in the domain state (the resize
+                // hit-test reads the domain selection). hello-watch sits
+                // at (450, 0) with a 396x484 override, so its bottom-right
+                // handle and the +60/+40 drag target stay inside the
+                // 1400x900 test window — mouse events outside the window
+                // bounds are never dispatched by GPUI.
+                view.update(cx, |v, vcx| {
+                    if let Some(state) = v.active_project_state_mut() {
+                        state
+                            .tree
+                            .entry("hello.board.json".to_string())
+                            .or_default()
+                            .selection = Some(SelectionId::Placement("hello-watch".into()));
+                    }
+                    vcx.notify();
+                });
+                window.render_frame(cx);
+
+                let hits = view
+                    .read(cx)
+                    .active_project_state()
+                    .expect("project")
+                    .selection_hits
+                    .borrow()
+                    .clone();
+                let (_, rect) = hits
+                    .iter()
+                    .find(|(id, _)| id == "hello-watch")
+                    .expect("hello-watch hit");
+                let handle_pt = point(
+                    px(rect.origin.x.as_f32() + rect.size.width.as_f32() - 2.0),
+                    px(rect.origin.y.as_f32() + rect.size.height.as_f32() - 2.0),
+                );
+                let target = point(
+                    px(handle_pt.x.as_f32() + 60.0),
+                    px(handle_pt.y.as_f32() + 40.0),
+                );
+
+                dispatch_mouse_down(
+                    window,
+                    gpui_kit::MouseButton::Left,
+                    handle_pt,
+                    gpui_kit::Modifiers::none(),
+                    cx,
+                );
+                dispatch_mouse_move(
+                    window,
+                    target,
+                    Some(gpui_kit::MouseButton::Left),
+                    gpui_kit::Modifiers::none(),
+                    cx,
+                );
+                window.render_frame(cx);
+                dispatch_mouse_up(
+                    window,
+                    gpui_kit::MouseButton::Left,
+                    target,
+                    gpui_kit::Modifiers::none(),
+                    cx,
+                );
+
+                // Immediately after the release — WITHOUT flushing the
+                // store runtime — the next frame must show the definitive
+                // size (396+60 x 484+40 at scale 1).
+                window.render_frame(cx);
+                let hits2 = view
+                    .read(cx)
+                    .active_project_state()
+                    .expect("project")
+                    .selection_hits
+                    .borrow()
+                    .clone();
+                let (_, rect2) = hits2
+                    .iter()
+                    .find(|(id, _)| id == "hello-watch")
+                    .expect("hello-watch hit");
+                assert!(
+                    (rect2.size.width.as_f32() - 456.0).abs() < 1.0
+                        && (rect2.size.height.as_f32() - 524.0).abs() < 1.0,
+                    "release frame must show the definitive size (optimistic), got {rect2:?}"
+                );
+                let viewport = view.read(cx).active_project_state().and_then(|state| {
+                    state
+                        .loaded
+                        .workspace
+                        .boards
+                        .iter()
+                        .find(|(p, _)| p == "hello.board.json")
+                        .and_then(|(_, b)| b.frames.iter().find(|p| p.id == "hello-watch"))
+                        .and_then(|p| p.viewport.clone())
+                });
+                assert_eq!(
+                    viewport,
+                    Some(crate::Viewport::Size {
+                        width: 456,
+                        height: 524
+                    }),
+                    "workspace must carry the optimistic viewport immediately"
+                );
+            })
+            .unwrap();
+
+            // The async write still persists. Poll the STORE directly:
+            // the optimistic apply already satisfies any workspace-based
+            // condition, so only the store itself proves persistence.
+            cx.executor().allow_parking();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            let persisted = loop {
+                cx.run_until_parked();
+                let workspace = store
+                    .load_workspace("hello-tabs")
+                    .await
+                    .expect("load workspace");
+                let vp = workspace
+                    .boards
+                    .iter()
+                    .find(|(p, _)| p == "hello.board.json")
+                    .and_then(|(_, b)| b.frames.iter().find(|p| p.id == "hello-watch"))
+                    .and_then(|p| p.viewport.clone());
+                if vp
+                    == Some(crate::Viewport::Size {
+                        width: 456,
+                        height: 524,
+                    })
+                {
+                    break vp;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for the resized viewport to persist in the store"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            };
+            assert_eq!(
+                persisted,
+                Some(crate::Viewport::Size {
+                    width: 456,
+                    height: 524
+                }),
+                "viewport override persisted"
+            );
+
+            cx.update_window(handle, |_, _, cx| {
+                view.update(cx, |v, _| {
+                    v.live_hub.take();
+                    v.store.take();
+                });
             })
             .unwrap();
         }

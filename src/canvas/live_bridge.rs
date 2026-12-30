@@ -1524,7 +1524,9 @@ mod tests {
         }
 
         /// Move persists via relate_place upsert: the places edge carries
-        /// the new position and the live bridge updates the workspace.
+        /// the new position. The commit applies optimistically to the
+        /// workspace (no blink back on release); the store poll below
+        /// proves the async write lands.
         #[gpui_kit::test]
         async fn move_placement_persists_new_position(cx: &mut TestAppContext) {
             let (handle, view, store, _dir) = open_fixture_project(cx).await;
@@ -1544,42 +1546,33 @@ mod tests {
             })
             .unwrap();
 
-            flush_until(cx, "the moved position to appear", |cx| {
-                cx.update(|cx| {
-                    view.read(cx).active_project_state().is_some_and(|state| {
-                        let board = state
-                            .loaded
-                            .workspace
-                            .boards
-                            .iter()
-                            .find(|(p, _)| p == "hello.board.json")
-                            .map(|(_, b)| b);
-                        board.is_some_and(|b| {
-                            b.frames.iter().any(|p| {
-                                p.id == "hello-mobile" && p.position.x == 120 && p.position.y == 80
-                            })
-                        })
-                    })
-                })
-            });
-
-            let workspace = store
-                .load_workspace("hello-tabs")
-                .await
-                .expect("load workspace");
-            let board = workspace
-                .boards
-                .iter()
-                .find(|(p, _)| p == "hello.board.json")
-                .map(|(_, b)| b)
-                .expect("hello board");
-            let placement = board
-                .frames
-                .iter()
-                .find(|p| p.id == "hello-mobile")
-                .expect("placement exists");
-            assert_eq!(placement.position.x, 120, "x persisted");
-            assert_eq!(placement.position.y, 80, "y persisted");
+            // The optimistic apply satisfies any workspace-based
+            // condition instantly, so persistence is proven by polling
+            // the STORE directly until the async write lands.
+            cx.executor().allow_parking();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let persisted = loop {
+                cx.run_until_parked();
+                let workspace = store
+                    .load_workspace("hello-tabs")
+                    .await
+                    .expect("load workspace");
+                let pos = workspace
+                    .boards
+                    .iter()
+                    .find(|(p, _)| p == "hello.board.json")
+                    .and_then(|(_, b)| b.frames.iter().find(|p| p.id == "hello-mobile"))
+                    .map(|p| (p.position.x, p.position.y));
+                if pos == Some((120, 80)) {
+                    break pos;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for the moved position to persist in the store"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            assert_eq!(persisted, Some((120, 80)), "position persisted");
 
             cx.update_window(handle, |_, _, cx| {
                 view.update(cx, |v, _| {
@@ -1591,7 +1584,9 @@ mod tests {
         }
 
         /// Resize persists via relate_place upsert: the places edge carries
-        /// the viewport override and the live bridge updates the workspace.
+        /// the viewport override. The commit applies optimistically to the
+        /// workspace (no blink back on release); the store poll below
+        /// proves the async write lands.
         #[gpui_kit::test]
         async fn resize_placement_persists_viewport_override(cx: &mut TestAppContext) {
             let (handle, view, store, _dir) = open_fixture_project(cx).await;
@@ -1612,47 +1607,39 @@ mod tests {
             })
             .unwrap();
 
-            flush_until(cx, "the resized viewport to appear", |cx| {
-                cx.update(|cx| {
-                    view.read(cx).active_project_state().is_some_and(|state| {
-                        let board = state
-                            .loaded
-                            .workspace
-                            .boards
-                            .iter()
-                            .find(|(p, _)| p == "hello.board.json")
-                            .map(|(_, b)| b);
-                        board.is_some_and(|b| {
-                            b.frames.iter().any(|p| {
-                                p.id == "hello-mobile"
-                                    && p.viewport
-                                        == Some(crate::Viewport::Size {
-                                            width: 500,
-                                            height: 900,
-                                        })
-                            })
-                        })
+            // The optimistic apply satisfies any workspace-based
+            // condition instantly, so persistence is proven by polling
+            // the STORE directly until the async write lands.
+            cx.executor().allow_parking();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let persisted = loop {
+                cx.run_until_parked();
+                let workspace = store
+                    .load_workspace("hello-tabs")
+                    .await
+                    .expect("load workspace");
+                let vp = workspace
+                    .boards
+                    .iter()
+                    .find(|(p, _)| p == "hello.board.json")
+                    .and_then(|(_, b)| b.frames.iter().find(|p| p.id == "hello-mobile"))
+                    .and_then(|p| p.viewport.clone());
+                if vp
+                    == Some(crate::Viewport::Size {
+                        width: 500,
+                        height: 900,
                     })
-                })
-            });
-
-            let workspace = store
-                .load_workspace("hello-tabs")
-                .await
-                .expect("load workspace");
-            let board = workspace
-                .boards
-                .iter()
-                .find(|(p, _)| p == "hello.board.json")
-                .map(|(_, b)| b)
-                .expect("hello board");
-            let placement = board
-                .frames
-                .iter()
-                .find(|p| p.id == "hello-mobile")
-                .expect("placement exists");
+                {
+                    break vp;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for the resized viewport to persist in the store"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            };
             assert_eq!(
-                placement.viewport,
+                persisted,
                 Some(crate::Viewport::Size {
                     width: 500,
                     height: 900
