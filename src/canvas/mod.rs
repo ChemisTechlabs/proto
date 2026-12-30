@@ -3207,6 +3207,17 @@ impl CanvasView {
         let theme = first_frame.theme.clone();
         let viewport = first_frame.viewport.clone();
         // Build the new frame: a container root holding the primitive.
+        // Interactive primitives require a11y.label (validation error
+        // otherwise) — provide a sensible default from the primitive kind.
+        let a11y = match kind.as_str() {
+            "button" | "text_input" | "select" | "checkbox" | "radio" | "switch" | "slider" => {
+                Some(crate::A11y {
+                    label: kind.clone(),
+                    role: None,
+                })
+            }
+            _ => None,
+        };
         let child_node = crate::Node {
             id: "content".to_string(),
             kind: kind.clone(),
@@ -3219,7 +3230,7 @@ impl CanvasView {
             visible: None,
             repeat: None,
             options: None,
-            a11y: None,
+            a11y,
             children: Vec::new(),
         };
         let root_node = crate::Node {
