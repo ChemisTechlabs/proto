@@ -4298,8 +4298,14 @@ impl CanvasView {
         // this frame, so the click router always reads the latest
         // frame's rects.
         state.player_button_hits.borrow_mut().clear();
-        // Issue #83: same for the selection hit sink — cleared at
-        // render time, republished by the canvas engine at prepaint.
+        // Issue #83/#84: snapshot the previous frame's selection hits
+        // BEFORE clearing — the selection overlay renders from this
+        // snapshot (prepaint republishes after render, so reading the
+        // live sink here would always see it empty). One frame of lag
+        // is imperceptible; the click router reads the live sink at
+        // event time, after prepaint has republished.
+        let prev_selection_hits: Vec<(String, gpui_kit::Bounds<gpui_kit::Pixels>)> =
+            state.selection_hits.borrow().clone();
         state.selection_hits.borrow_mut().clear();
         let content: gpui_kit::AnyElement = {
             let mut entries = state.frame_scroll_handles.borrow_mut();
@@ -4498,12 +4504,12 @@ impl CanvasView {
         // handled by the key-context/action system, not a visual ring.
 
         // Issue #84: selection overlay — draw a highlight border around
-        // the selected placement. Uses the placement screen rects
-        // published by the canvas engine at prepaint (window
-        // coordinates) and the board owner's bounds (also window
-        // coordinates) to compute the canvas-region-relative position.
-        // Added as an absolutely positioned child of canvas_region,
-        // painted above the scroll content.
+        // the selected placement. Uses the previous frame's placement
+        // screen rects (snapshotted before the sink was cleared for
+        // this frame's republish) and the board owner's bounds (both
+        // window coordinates) to compute the canvas-region-relative
+        // position. Added as an absolutely positioned child of
+        // canvas_region, painted above the scroll content.
         {
             let selected_id = state
                 .tree
@@ -4515,9 +4521,7 @@ impl CanvasView {
                 });
             if let Some(id) = selected_id {
                 let owner_bounds = state.board_owner.borrow().bounds;
-                let hit_rect = state
-                    .selection_hits
-                    .borrow()
+                let hit_rect = prev_selection_hits
                     .iter()
                     .find(|(pid, _)| pid == &id)
                     .map(|(_, bounds)| *bounds);
