@@ -55,7 +55,7 @@
 //! separately in [`board_canvas`].
 //!
 //! Wave 6 adds canvas-only keyboard zoom. The pure viewport model
-//! ([`viewport`]) holds a per-board zoom scale clamped to 10–200% with a
+//! ([`viewport`]) holds a per-board zoom scale clamped to 10–400% with a
 //! named stop list for deterministic keyboard steps, anchor-preserving
 //! zoom math, coordinate conversion and fit-to-content. The canvas view
 //! owns a [`ViewportStore`] keyed by stable board path (preserved across
