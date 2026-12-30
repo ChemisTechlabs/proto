@@ -2883,13 +2883,83 @@ impl CanvasView {
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if event.keystroke.key.as_str() == "space" && !self.space_held {
             self.space_held = true;
             cx.notify();
+            return;
         }
+        // Issue #87: Delete/Backspace removes the selected placement.
+        let key = event.keystroke.key.as_str();
+        if key == "delete" || key == "backspace" {
+            self.delete_selection(window, cx);
+        }
+    }
+
+    /// Issue #87: delete the selected placement from the active board.
+    /// Clones the board, removes the placement from `frames`, saves via
+    /// `Store::save_board`, and clears the selection. The live bridge
+    /// repaints on the change event.
+    fn delete_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        let Some(state) = self.active_project_state() else {
+            return;
+        };
+        let Some(board_path) = state.tabs.active_path().map(str::to_string) else {
+            return;
+        };
+        let selection = state
+            .tree
+            .get(&board_path)
+            .and_then(|t| t.selection.clone());
+        let placement_id = match selection {
+            Some(tree_model::SelectionId::Placement(id)) => id,
+            Some(tree_model::SelectionId::Node { placement, .. }) => placement,
+            None => return,
+        };
+        if state.db.is_none() {
+            return;
+        }
+        let Some((_, board)) = state
+            .loaded
+            .workspace
+            .boards
+            .iter()
+            .find(|(p, _)| p == &board_path)
+        else {
+            return;
+        };
+        let mut updated_board = board.clone();
+        updated_board.frames.retain(|p| p.id != placement_id);
+        // Clear the selection immediately for responsive feedback.
+        if let Some(state_mut) = self.active_project_state_mut() {
+            state_mut
+                .tree
+                .entry(board_path.clone())
+                .or_default()
+                .selection = None;
+        }
+        self.tree_state.update(cx, |ts, cx| {
+            ts.set_selected_item(None, cx);
+        });
+        cx.spawn_in(window, async move |_this, cx| {
+            let store2 = store.clone();
+            let task = store
+                .runtime()
+                .spawn(async move { store2.save_board(&updated_board).await });
+            let result = task.await;
+            let _ = cx.update(|_window, _app| {
+                if let Err(e) = result {
+                    eprintln!("proto: failed to save board after delete: {e}");
+                }
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     /// Handle key up on the canvas region (wave 7).
