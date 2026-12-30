@@ -490,14 +490,16 @@ pub(crate) fn inspector_subject(
         }
         Some(SelectionId::Node { placement, node }) => {
             // Find the node kind by walking the placement's frame tree.
+            // Frames are keyed by file path (the same string
+            // `placement.frame` carries), not by the frame's meta id.
             let kind = workspace
                 .frames
                 .iter()
-                .find(|(_, f)| {
+                .find(|(path, _)| {
                     board
                         .frames
                         .iter()
-                        .any(|p| &p.id == placement && p.frame == f.id)
+                        .any(|p| &p.id == placement && &p.frame == path)
                 })
                 .and_then(|(_, f)| find_node_kind(&f.root, node))
                 .unwrap_or_default();

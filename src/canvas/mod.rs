@@ -2883,13 +2883,24 @@ impl CanvasView {
                                 .map(|(_, b)| b)
                             {
                                 if let Some(placement) = board.frames.iter().find(|p| p.id == id) {
+                                    // The rendered placement size is the
+                                    // EFFECTIVE viewport (the placement's
+                                    // override when present, else the
+                                    // frame's) — the same source
+                                    // `board_canvas::placement_rect` uses.
+                                    // Using the frame viewport here made
+                                    // the first preview frame jump to the
+                                    // wrong size whenever an override
+                                    // existed.
                                     let (w, h) = state
                                         .loaded
                                         .workspace
                                         .frames
                                         .iter()
-                                        .find(|(_, f)| f.id == placement.frame)
-                                        .map(|(_, f)| f.viewport.size())
+                                        .find(|(path, _)| path == &placement.frame)
+                                        .map(|(_, f)| {
+                                            board_canvas::effective_viewport(placement, f).size()
+                                        })
                                         .unwrap_or((800, 600));
                                     self.resize_state = Some(ResizeState {
                                         placement_id: id,
@@ -4662,7 +4673,7 @@ impl CanvasView {
                                         .workspace
                                         .frames
                                         .iter()
-                                        .find(|(_, f)| f.id == p.frame)
+                                        .find(|(path, _)| path == &p.frame)
                                         .map(|(_, f)| f)
                                 })?;
                         find_node_path(&frame.root, node)
@@ -6214,6 +6225,161 @@ mod tests {
                     && (rect.size.height.as_f32() - 844.0).abs() < 1.0,
                 "placement highlight must be the placement box (390x844): {rect:?}"
             );
+        }
+
+        /// End-to-end node highlight: a sidebar NODE selection must draw
+        /// the highlight around the node's own rect inside the placement,
+        /// not the placement box. Regression cover for the frame lookup
+        /// keyed by file path (the meta-id lookup never matched, so the
+        /// node target never resolved and no node highlight ever drew).
+        #[gpui_kit::test]
+        async fn sidebar_node_selection_highlights_the_node_rect_production(
+            cx: &mut TestAppContext,
+        ) {
+            let (window_handle, view) = open_hello_project(cx).await;
+            let probe = std::rc::Rc::new(super::super::custom_canvas::Probe::default());
+
+            cx.update_window(window_handle, |_, window, cx| {
+                view.update(cx, |v, _| v.test_probe = Some(probe.clone()));
+                window.render_frame(cx);
+                let tree = view.read(cx).tree_state.clone();
+                let item_id = SelectionId::Node {
+                    placement: "hello-mobile".into(),
+                    node: "tab-hello-dot".into(),
+                }
+                .item_id();
+                tree.update(cx, |state, cx| {
+                    let row = TreeItem::new(item_id, "");
+                    state.set_selected_item(Some(&row), cx);
+                });
+            })
+            .unwrap();
+            cx.update_window(window_handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.render_frame(cx);
+            })
+            .unwrap();
+
+            assert!(
+                probe.highlight_draws.get() > 0,
+                "node selection must draw a highlight"
+            );
+            let rect = probe
+                .last_highlight_rect
+                .get()
+                .expect("highlight rect recorded");
+            // The dot node is strictly smaller than the placement box
+            // (390x844 at scale 1): the highlight is on the node itself.
+            assert!(
+                rect.size.width.as_f32() < 390.0 && rect.size.height.as_f32() < 844.0,
+                "node highlight must be the node rect, not the placement box: {rect:?}"
+            );
+        }
+
+        /// Regression test: the resize preview must start from the
+        /// placement's EFFECTIVE viewport (the override when present),
+        /// not the frame viewport — otherwise the first preview frame
+        /// jumps to the wrong size. hello-watch overrides the frame
+        /// viewport (396x484 against the frame's 390x844).
+        #[gpui_kit::test]
+        async fn resize_preview_starts_from_effective_viewport_production(cx: &mut TestAppContext) {
+            let (window_handle, view) = open_hello_project(cx).await;
+
+            cx.update_window(window_handle, |_, window, cx| {
+                settle_board(window, cx, &view, "hello.board.json");
+                // Select hello-watch in the domain state (the resize
+                // hit-test reads the domain selection).
+                view.update(cx, |v, vcx| {
+                    if let Some(state) = v.active_project_state_mut() {
+                        state
+                            .tree
+                            .entry("hello.board.json".to_string())
+                            .or_default()
+                            .selection = Some(SelectionId::Placement("hello-watch".into()));
+                    }
+                    vcx.notify();
+                });
+                window.render_frame(cx);
+
+                let hits = view
+                    .read(cx)
+                    .active_project_state()
+                    .expect("project")
+                    .selection_hits
+                    .borrow()
+                    .clone();
+                let (_, rect) = hits
+                    .iter()
+                    .find(|(id, _)| id == "hello-watch")
+                    .expect("hello-watch hit");
+                // Effective viewport override at the default scale 1.
+                assert!(
+                    (rect.size.width.as_f32() - 396.0).abs() < 1.0,
+                    "override width: {rect:?}"
+                );
+                assert!(
+                    (rect.size.height.as_f32() - 484.0).abs() < 1.0,
+                    "override height: {rect:?}"
+                );
+
+                // Grab the bottom-right resize handle and drag +60/+40.
+                let handle_pt = point(
+                    px(rect.origin.x.as_f32() + rect.size.width.as_f32() - 2.0),
+                    px(rect.origin.y.as_f32() + rect.size.height.as_f32() - 2.0),
+                );
+                dispatch_mouse_down(
+                    window,
+                    gpui_kit::MouseButton::Left,
+                    handle_pt,
+                    gpui_kit::Modifiers::none(),
+                    cx,
+                );
+                let target = point(
+                    px(handle_pt.x.as_f32() + 60.0),
+                    px(handle_pt.y.as_f32() + 40.0),
+                );
+                dispatch_mouse_move(
+                    window,
+                    target,
+                    Some(gpui_kit::MouseButton::Left),
+                    gpui_kit::Modifiers::none(),
+                    cx,
+                );
+                window.render_frame(cx);
+
+                let hits2 = view
+                    .read(cx)
+                    .active_project_state()
+                    .expect("project")
+                    .selection_hits
+                    .borrow()
+                    .clone();
+                let (_, rect2) = hits2
+                    .iter()
+                    .find(|(id, _)| id == "hello-watch")
+                    .expect("hello-watch hit");
+                // The preview must grow FROM the effective viewport
+                // (396+60 x 484+40), not jump to the frame viewport
+                // (390x844) first.
+                assert!(
+                    (rect2.size.width.as_f32() - 456.0).abs() < 1.0,
+                    "preview width must start from the override: {rect2:?}"
+                );
+                assert!(
+                    (rect2.size.height.as_f32() - 524.0).abs() < 1.0,
+                    "preview height must start from the override: {rect2:?}"
+                );
+
+                dispatch_mouse_up(
+                    window,
+                    gpui_kit::MouseButton::Left,
+                    target,
+                    gpui_kit::Modifiers::none(),
+                    cx,
+                );
+                window.render_frame(cx);
+            })
+            .unwrap();
         }
 
         /// Dispatch a key down + key up through a direct KeyDownEvent with
