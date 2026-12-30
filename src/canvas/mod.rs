@@ -1663,6 +1663,12 @@ pub struct CanvasView {
     /// the live probe's enabled flag;
     /// [`CanvasView::toggle_profiling`] is the single writer of both.
     profiling_enabled: bool,
+    /// Test-only observation hook (driver-gated): when set, the canvas
+    /// element is built with this probe attached, so driver tests can
+    /// assert what the paint pass actually drew (e.g. the selection
+    /// highlight) through the real view → panel → paint path.
+    #[cfg(all(test, feature = "driver"))]
+    pub(crate) test_probe: Option<std::rc::Rc<custom_canvas::Probe>>,
     /// Issue #80: the app-wide live frame-time probe, lent into the
     /// canvas element each render while profiling is enabled (the same
     /// ownership pattern as `owner_counter` / the shaping cache). When
@@ -1920,6 +1926,8 @@ impl CanvasView {
             // Issue #80: profiling starts disabled — no probe attached,
             // no clock reads, no driven frames.
             profiling_enabled: false,
+            #[cfg(all(test, feature = "driver"))]
+            test_probe: None,
             live_probe: std::rc::Rc::new(custom_canvas::LiveFrameProbe::new()),
             profiling_panel,
         };
@@ -4272,15 +4280,28 @@ impl CanvasView {
         else {
             return;
         };
-        let Some(state) = self.active_project_state_mut() else {
-            return;
+        let changed = {
+            let Some(state) = self.active_project_state_mut() else {
+                return;
+            };
+            let Some(board_path) = state.tabs.active_path().map(str::to_string) else {
+                return;
+            };
+            let tree = state.tree.entry(board_path).or_default();
+            if tree.selection.as_ref() != Some(&selection) {
+                tree.selection = Some(selection);
+                true
+            } else {
+                false
+            }
         };
-        let Some(board_path) = state.tabs.active_path().map(str::to_string) else {
-            return;
-        };
-        let tree = state.tree.entry(board_path).or_default();
-        if tree.selection.as_ref() != Some(&selection) {
-            tree.selection = Some(selection);
+        // Issue #84/#33: the canvas is rendered inside the dock-cached
+        // CanvasPanel, which re-renders only when this view notifies.
+        // Without this notify a sidebar selection updated the state but
+        // never repainted the canvas, so the selection highlight (and the
+        // resize handles) never appeared.
+        if changed {
+            cx.notify();
         }
     }
 
@@ -4655,6 +4676,13 @@ impl CanvasView {
                     canvas.with_selected_node(placement_box, node_path, colors.ring)
                 }
                 None => canvas.with_selected_path(selected_path, colors.ring),
+            };
+            // Driver-gated test hook: attach the observation probe so
+            // tests can assert what the paint pass actually drew.
+            #[cfg(all(test, feature = "driver"))]
+            let canvas = match &self.test_probe {
+                Some(probe) => canvas.with_probe(probe.clone()),
+                None => canvas,
             };
             canvas.into_any_element()
         };
@@ -6137,6 +6165,55 @@ mod tests {
                 );
             })
             .unwrap();
+        }
+
+        /// Regression test for the reported "highlights never appear":
+        /// a sidebar (tree panel) selection must notify the view so the
+        /// dock-cached CanvasPanel re-renders and the paint pass actually
+        /// draws the highlight border. Observes the real paint through
+        /// the driver-gated probe hook (Probe::highlight_draws).
+        #[gpui_kit::test]
+        async fn sidebar_selection_repaints_canvas_highlight_production(cx: &mut TestAppContext) {
+            let (window_handle, view) = open_hello_project(cx).await;
+            let probe = std::rc::Rc::new(super::super::custom_canvas::Probe::default());
+
+            cx.update_window(window_handle, |_, window, cx| {
+                view.update(cx, |v, _| v.test_probe = Some(probe.clone()));
+                window.render_frame(cx);
+                // Sidebar path: select the placement row through the
+                // tree panel state, exactly like a user click on the
+                // Tree panel row does.
+                let tree = view.read(cx).tree_state.clone();
+                let item_id = SelectionId::Placement("hello-mobile".into()).item_id();
+                tree.update(cx, |state, cx| {
+                    let row = TreeItem::new(item_id, "");
+                    state.set_selected_item(Some(&row), cx);
+                });
+            })
+            .unwrap();
+            // The tree notify flushes at the end of the update; the view
+            // observer mirrors the selection into the domain state and
+            // (with the fix) notifies the view, so the next frames
+            // repaint the canvas with the highlight attached.
+            cx.update_window(window_handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.render_frame(cx);
+            })
+            .unwrap();
+
+            assert!(
+                probe.highlight_draws.get() > 0,
+                "sidebar selection must repaint the canvas and draw the highlight border"
+            );
+            let rect = probe
+                .last_highlight_rect
+                .get()
+                .expect("highlight rect recorded");
+            assert!(
+                (rect.size.width.as_f32() - 390.0).abs() < 1.0
+                    && (rect.size.height.as_f32() - 844.0).abs() < 1.0,
+                "placement highlight must be the placement box (390x844): {rect:?}"
+            );
         }
 
         /// Dispatch a key down + key up through a direct KeyDownEvent with

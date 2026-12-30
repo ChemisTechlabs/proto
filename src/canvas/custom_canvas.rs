@@ -2981,6 +2981,16 @@ pub struct Probe {
     /// ZERO clock reads (each site guards the `Instant::now()` on this
     /// flag AND the probe's presence).
     pub record_frame_times: Cell<bool>,
+    /// How many selection-highlight borders the paint pass drew
+    /// (cumulative; issue #84/#33 end-to-end coverage: proves the view →
+    /// panel → paint wiring actually reaches the pixel, not just the
+    /// state). Inert in production (`probe = None`).
+    pub highlight_draws: Cell<usize>,
+    /// The screen rect of the most recently drawn highlight border
+    /// (issue #84/#33 end-to-end coverage: distinguishes a placement
+    /// highlight from a node highlight by geometry). Inert in
+    /// production (`probe = None`).
+    pub last_highlight_rect: Cell<Option<Bounds<Pixels>>>,
 }
 
 impl Probe {
@@ -4228,7 +4238,7 @@ impl Element for CustomCanvas {
             // paint tree for the selected node and stroke a 2px
             // screen-space border around its bounds.
             if let (Some(path), Some(color)) = (&selected_path, highlight_color) {
-                draw_selection_highlight(window, &prepaint.tree, path, color);
+                draw_selection_highlight(window, &prepaint.tree, path, color, &probe);
             }
             // Issue #33: node-level highlight for sidebar node
             // selections — a 2px border around the node's own screen
@@ -4238,6 +4248,10 @@ impl Element for CustomCanvas {
                 && let Some(rect) = find_node_highlight_rect(&prepaint.tree, box_path, node_path)
             {
                 draw_highlight_border(window, rect, color);
+                if let Some(probe) = &probe {
+                    probe.highlight_draws.set(probe.highlight_draws.get() + 1);
+                    probe.last_highlight_rect.set(Some(rect));
+                }
             }
         });
         if let (Some(probe), Some(start)) = (&probe, frame_time_start) {
@@ -5618,6 +5632,7 @@ fn draw_selection_highlight(
     node: &PaintNode,
     selected_path: &str,
     color: Hsla,
+    probe: &Option<Rc<Probe>>,
 ) {
     if node.culled {
         return;
@@ -5626,6 +5641,10 @@ fn draw_selection_highlight(
         let bounds = node.screen;
         // Highlight border: 2px screen-space stroke, transparent fill.
         draw_highlight_border(window, bounds, color);
+        if let Some(probe) = probe {
+            probe.highlight_draws.set(probe.highlight_draws.get() + 1);
+            probe.last_highlight_rect.set(Some(bounds));
+        }
         // Issue #86: 8 resize handle squares at corners + edge
         // midpoints. Screen-space constant size (8px), filled with the
         // ring color and a contrasting 1px border.
@@ -5673,7 +5692,7 @@ fn draw_selection_highlight(
         return;
     }
     for child in &node.children {
-        draw_selection_highlight(window, child, selected_path, color);
+        draw_selection_highlight(window, child, selected_path, color, probe);
     }
 }
 
