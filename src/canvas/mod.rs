@@ -217,13 +217,17 @@
 //! [`crate::live_update`] brain — affected-set resolution plus the
 //! record-id-keyed render cache — so only the affected placements are
 //! invalidated and recomputed; `cx.notify()` fires only at the edges.
-//! Filesystem-opened projects keep the previous direct render path.
+//! Issue #81 (filesystem open ingests into DB): picking a project directory
+//! from the filesystem now ingests it into the embedded store
+//! ([`Store::ingest_workspace`]) and opens it from the DB through the same
+//! pipeline as any store project — the project becomes editable and
+//! persisted. The previous read-only direct render path is retained only
+//! for CLI/import and tests ([`try_open_project`]).
 //!
 //! Issue #43 (empty-project creation): the New Project button next to Open
 //! asks for a title only, then calls the same [`Store::create_project`] path
 //! as the MCP `create_project` tool and opens the result through the store
-//! pipeline above. The canvas remains read-only apart from this creation
-//! flow; editions stay MCP-only.
+//! pipeline above.
 //!
 //! Issue #42/#46 (frame player controls): each resolved frame on the
 //! board carries an ALWAYS-VISIBLE player chrome on its frame-title line
@@ -1073,10 +1077,12 @@ pub enum OpenProjectResult {
 /// The picked file's parent directory is the project directory; callers
 /// pass that directory. On success returns [`OpenProjectResult::Opened`]
 /// with the workspace and theme set; on any failure returns the
-/// corresponding variant with dialog-ready message(s). The filesystem
-/// loader stays the CLI/import path; the canvas opens projects from the
-/// embedded store through the same [`validate_loaded`] pipeline (Phase
-/// 3b-2).
+/// corresponding variant with dialog-ready message(s).
+///
+/// Since issue #81 the GUI open flow ingests the directory into the
+/// embedded store ([`Store::ingest_workspace`]) and opens from the DB;
+/// this function remains as the pure load+validate path used by CLI,
+/// tests, and the ingest flow's filesystem load step.
 pub fn try_open_project(dir: &Path) -> OpenProjectResult {
     let workspace = match load_project(dir) {
         Ok(ws) => ws,
@@ -1648,6 +1654,10 @@ impl CanvasView {
     /// project in the collection.
     ///
     /// Returns `true` when a project was stored — the caller should notify.
+    ///
+    /// Test-only since issue #81: the GUI open flow now ingests into the
+    /// store via `open_project_filesystem` -> `PendingStoreOp::IngestAndOpen`.
+    #[cfg(test)]
     fn apply_open_result(
         &mut self,
         dir: &Path,
@@ -1705,12 +1715,13 @@ impl CanvasView {
         true
     }
 
-    /// The filesystem open flow (the import path since Phase 3b-2): prompt
-    /// for a `project.json` file, then load and validate the picked file's
-    /// parent directory. The Open button itself lists the store's projects
+    /// The filesystem open flow (issue #81): prompt for a `project.json`
+    /// file, then ingest the picked file's parent directory into the
+    /// embedded store and open it from the DB — the same pipeline as the
+    /// [`AUTO_OPEN_ENV`] flow. The project becomes editable and persisted.
+    /// The Open button itself lists the store's projects
     /// (`live_bridge::CanvasView::open_project`); this flow stays reachable
-    /// through the picker dialog's import action and keeps the filesystem
-    /// loader in use for CLI/import.
+    /// through the picker dialog's import action.
     fn open_project_filesystem(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -1729,17 +1740,15 @@ impl CanvasView {
                     };
                     let dir = dir.to_path_buf();
 
-                    // Pure decision logic: load, validate, build themes. No GUI.
-                    let result = try_open_project(&dir);
-
-                    // Apply the outcome inside the window context: store on
-                    // success, show an alert dialog on any failure. The
-                    // current state stays untouched on failure.
+                    // Ingest into the embedded store and open from the DB
+                    // (issue #81): the project becomes editable and persisted.
                     let _ = cx.update(|window, app| {
-                        let _ = this.update(app, |view, cx| {
-                            if view.apply_open_result(&dir, window, cx, result) {
-                                cx.notify();
-                            }
+                        let _ = this.update(app, |view, vcx| {
+                            view.ensure_store(
+                                window,
+                                vcx,
+                                live_bridge::PendingStoreOp::IngestAndOpen(dir),
+                            );
                         });
                     });
                 }

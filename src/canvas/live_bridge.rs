@@ -1120,6 +1120,115 @@ mod tests {
             .unwrap();
         }
 
+        /// Issue #81: the filesystem open flow ingests the picked directory
+        /// into the embedded store and opens the project from the DB. This
+        /// drives the same `PendingStoreOp::IngestAndOpen` that
+        /// `open_project_filesystem` dispatches after the native picker
+        /// returns (the picker itself stays untested, like the other
+        /// dialogs). Proves the full path: filesystem load -> ingest ->
+        /// load from DB -> validate -> live bridge ready.
+        #[gpui_kit::test]
+        async fn ingest_and_open_loads_filesystem_project_into_the_store(cx: &mut TestAppContext) {
+            cx.executor().allow_parking();
+            let store_dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(Store::open(store_dir.path()).await.expect("open store"));
+
+            cx.update(gpui_kit::init);
+            let hub = Arc::new(LiveHub::new(&store));
+            let (handle, view) = cx
+                .update(|cx| {
+                    let store = store.clone();
+                    let hub = hub.clone();
+                    gpui_kit::open_window(
+                        WindowOptions {
+                            window_bounds: Some(gpui_kit::WindowBounds::Windowed(
+                                gpui_kit::Bounds::new(
+                                    Default::default(),
+                                    gpui_kit::size(gpui_kit::px(1400.0), gpui_kit::px(900.0)),
+                                ),
+                            )),
+                            ..Default::default()
+                        },
+                        cx,
+                        move |window, cx| {
+                            let view = cx.new(|cx| CanvasView::new(window, cx));
+                            view.update(cx, |v, _| {
+                                v.store = Some(store.clone());
+                                v.live_hub = Some(hub.clone());
+                            });
+                            view
+                        },
+                    )
+                })
+                .await
+                .expect("open test window");
+            let handle = handle.into();
+
+            // Dispatch the same op the filesystem picker flow dispatches
+            // since issue #81: ingest the directory, then open from the DB.
+            let fixture = example_dir("hello_tabs_proto");
+            cx.update_window(handle, |_, window, cx| {
+                view.update(cx, |v, vcx| {
+                    v.ensure_store(window, vcx, PendingStoreOp::IngestAndOpen(fixture))
+                });
+            })
+            .unwrap();
+
+            // The project opens from the DB (not the filesystem path).
+            flush_until(cx, "the ingested project to open", |cx| {
+                cx.update(|cx| view.read(cx).active_project_state().is_some())
+            });
+
+            cx.update(|cx| {
+                let state = view.read(cx).active_project_state().expect("project open");
+                // The project key is the synthetic db:// key, not the
+                // filesystem directory path.
+                assert!(
+                    state.db.is_some(),
+                    "ingested project has DB state (editable)"
+                );
+                let db = state.db.as_ref().expect("db state");
+                assert_eq!(db.name, "hello-tabs");
+                // The source directory survives for image asset resolution.
+                assert!(state.loaded.source_dir.is_some());
+                // The workspace loaded from the DB matches the fixture.
+                assert!(!state.loaded.workspace.boards.is_empty());
+                assert!(!state.loaded.workspace.frames.is_empty());
+            });
+
+            // The live bridge becomes ready: the project is fully editable.
+            flush_until(cx, "the live bridge to become ready", |cx| {
+                cx.update(|cx| {
+                    view.read(cx)
+                        .active_project_state()
+                        .and_then(|state| state.db.as_ref())
+                        .is_some_and(|db| db.live_ready)
+                })
+            });
+
+            // The project is also persisted in the store: a fresh load from
+            // the DB returns the same workspace.
+            let workspace = store
+                .load_workspace("hello-tabs")
+                .await
+                .expect("load ingested project");
+            assert!(
+                crate::validate::validate_workspace(&workspace).is_empty(),
+                "the ingested project validates cleanly"
+            );
+            assert!(!workspace.boards.is_empty());
+
+            // Detach the store from the view; the Arc drops run the store's
+            // Drop safety net, as in the bridge test above.
+            cx.update_window(handle, |_, _, cx| {
+                view.update(cx, |v, _| {
+                    v.live_hub.take();
+                    v.store.take();
+                });
+            })
+            .unwrap();
+        }
+
         /// The New Project store operation creates through the shared path
         /// and opens the resulting EMPTY project on its default Main board.
         /// The dialog itself stays untested here, like the native picker and
