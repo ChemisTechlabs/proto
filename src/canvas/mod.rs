@@ -788,6 +788,55 @@ pub(crate) fn hit_test_resize_handle(
     None
 }
 
+/// Issue #86: compute the predicted rect during a resize drag, given
+/// the start rect, the active handle and the pointer delta in
+/// board-logical coordinates. Pure and unit-testable — shared by the
+/// live preview (handle_mouse_move) and the commit
+/// (commit_placement_resize) so preview and persistence never
+/// disagree. Returns `(x, y, w, h)` clamped to a 40px minimum size.
+pub(crate) fn resize_rect_for_handle(
+    handle: ResizeHandle,
+    start_rect: (f32, f32, f32, f32),
+    delta: (f32, f32),
+) -> (f32, f32, f32, f32) {
+    let (start_x, start_y, start_w, start_h) = start_rect;
+    let (dx, dy) = delta;
+    let (mut x, mut y, mut w, mut h) = (start_x, start_y, start_w, start_h);
+    match handle {
+        ResizeHandle::Right => w = start_w + dx,
+        ResizeHandle::Bottom => h = start_h + dy,
+        ResizeHandle::BottomRight => {
+            w = start_w + dx;
+            h = start_h + dy;
+        }
+        ResizeHandle::Left => {
+            x = start_x + dx;
+            w = start_w - dx;
+        }
+        ResizeHandle::Top => {
+            y = start_y + dy;
+            h = start_h - dy;
+        }
+        ResizeHandle::TopLeft => {
+            x = start_x + dx;
+            y = start_y + dy;
+            w = start_w - dx;
+            h = start_h - dy;
+        }
+        ResizeHandle::TopRight => {
+            y = start_y + dy;
+            w = start_w + dx;
+            h = start_h - dy;
+        }
+        ResizeHandle::BottomLeft => {
+            x = start_x + dx;
+            w = start_w - dx;
+            h = start_h + dy;
+        }
+    }
+    (x, y, w.max(40.0), h.max(40.0))
+}
+
 /// Issue #86: state of an in-progress placement resize.
 #[derive(Debug, Clone)]
 pub(crate) struct ResizeState {
@@ -1084,6 +1133,12 @@ pub struct ProjectState {
     /// coordinates. Applied to the placement's rect during render;
     /// cleared on drag commit or cancel.
     pub(crate) drag_offset: std::cell::RefCell<Option<(String, f32, f32)>>,
+    /// Issue #86: live resize rect for visual feedback during
+    /// resize drag. `(placement_id, x, y, w, h)` in board-logical
+    /// coordinates — the full predicted rect, not just a delta, so
+    /// edge/corner handles that also move the origin render
+    /// correctly. Applied during render; cleared on commit or cancel.
+    pub(crate) resize_offset: std::cell::RefCell<Option<(String, f32, f32, f32, f32)>>,
 }
 
 /// Phase 3b-2: the store identity and live-update state of an open project
@@ -1136,6 +1191,7 @@ impl ProjectState {
             tree: std::collections::HashMap::new(),
             selection_hits: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
             drag_offset: std::cell::RefCell::new(None),
+            resize_offset: std::cell::RefCell::new(None),
         }
     }
 
@@ -2860,10 +2916,14 @@ impl CanvasView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Issue #86: track resize delta.
+        // Issue #86: track resize delta and update the live preview
+        // rect so the placement resizes visually during the drag.
         if let Some(resize) = self.resize_state.clone() {
             if event.pressed_button != Some(MouseButton::Left) {
                 self.resize_state = None;
+                if let Some(state) = self.active_project_state() {
+                    *state.resize_offset.borrow_mut() = None;
+                }
                 cx.notify();
                 return;
             }
@@ -2879,6 +2939,12 @@ impl CanvasView {
                 r.moved = moved;
             }
             if moved {
+                let (nx, ny, nw, nh) =
+                    resize_rect_for_handle(resize.handle, resize.start_rect, (dx, dy));
+                if let Some(state) = self.active_project_state() {
+                    *state.resize_offset.borrow_mut() =
+                        Some((resize.placement_id.clone(), nx, ny, nw, nh));
+                }
                 cx.notify();
             }
             return;
@@ -2990,6 +3056,9 @@ impl CanvasView {
     ) {
         // Issue #86: commit placement resize on mouse up.
         if let Some(resize) = self.resize_state.take() {
+            if let Some(state) = self.active_project_state() {
+                *state.resize_offset.borrow_mut() = None;
+            }
             if resize.moved && event.button == MouseButton::Left {
                 self.commit_placement_resize(resize, window, cx);
             }
@@ -3348,43 +3417,8 @@ impl CanvasView {
             return;
         };
         let frame_key = placement.frame.clone();
-        let (start_x, start_y, start_w, start_h) = resize.start_rect;
-        let (dx, dy) = resize.delta;
-        let (mut new_x, mut new_y, mut new_w, mut new_h) = (start_x, start_y, start_w, start_h);
-        match resize.handle {
-            ResizeHandle::Right => new_w = start_w + dx,
-            ResizeHandle::Bottom => new_h = start_h + dy,
-            ResizeHandle::BottomRight => {
-                new_w = start_w + dx;
-                new_h = start_h + dy;
-            }
-            ResizeHandle::Left => {
-                new_x = start_x + dx;
-                new_w = start_w - dx;
-            }
-            ResizeHandle::Top => {
-                new_y = start_y + dy;
-                new_h = start_h - dy;
-            }
-            ResizeHandle::TopLeft => {
-                new_x = start_x + dx;
-                new_y = start_y + dy;
-                new_w = start_w - dx;
-                new_h = start_h - dy;
-            }
-            ResizeHandle::TopRight => {
-                new_y = start_y + dy;
-                new_w = start_w + dx;
-                new_h = start_h - dy;
-            }
-            ResizeHandle::BottomLeft => {
-                new_x = start_x + dx;
-                new_w = start_w - dx;
-                new_h = start_h + dy;
-            }
-        }
-        new_w = new_w.max(40.0);
-        new_h = new_h.max(40.0);
+        let (new_x, new_y, new_w, new_h) =
+            resize_rect_for_handle(resize.handle, resize.start_rect, resize.delta);
         let mut updated = placement.clone();
         updated.position.x = new_x as i64;
         updated.position.y = new_y as i64;
@@ -4291,6 +4325,19 @@ impl CanvasView {
                 }
             }
         }
+        // Issue #86: apply the live resize preview rect. The resizing
+        // placement's rect is replaced by the predicted rect (position
+        // and size), giving real-time visual feedback during the drag.
+        if let Some((resize_id, nx, ny, nw, nh)) = state.resize_offset.borrow().as_ref() {
+            for rect in rects.iter_mut() {
+                if &rect.id == resize_id {
+                    rect.x = *nx;
+                    rect.y = *ny;
+                    rect.w = *nw;
+                    rect.h = *nh;
+                }
+            }
+        }
         // Wave B' (D2): the scrollable content is the placements bbox
         // expanded by a dynamic margin of one viewport per side, so any
         // placement can be scrolled completely out of view at any zoom.
@@ -4885,6 +4932,53 @@ mod tests {
                 "Profiling Overlay checkmark follows the toggle state"
             );
         }
+    }
+
+    /// Issue #86: resize rect computation — right handle increases
+    /// width, left handle moves origin and decreases width, corners
+    /// adjust both axes, minimum size is clamped.
+    #[test]
+    fn resize_rect_for_handle_computes_correct_rects() {
+        let start = (100.0, 100.0, 200.0, 150.0);
+
+        // Right handle: drag right (+dx) increases width.
+        assert_eq!(
+            resize_rect_for_handle(ResizeHandle::Right, start, (50.0, 0.0)),
+            (100.0, 100.0, 250.0, 150.0)
+        );
+        // Right handle: drag left (-dx) decreases width.
+        assert_eq!(
+            resize_rect_for_handle(ResizeHandle::Right, start, (-50.0, 0.0)),
+            (100.0, 100.0, 150.0, 150.0)
+        );
+        // Left handle: drag right (+dx) moves origin right and
+        // decreases width.
+        assert_eq!(
+            resize_rect_for_handle(ResizeHandle::Left, start, (50.0, 0.0)),
+            (150.0, 100.0, 150.0, 150.0)
+        );
+        // Left handle: drag left (-dx) moves origin left and increases
+        // width.
+        assert_eq!(
+            resize_rect_for_handle(ResizeHandle::Left, start, (-50.0, 0.0)),
+            (50.0, 100.0, 250.0, 150.0)
+        );
+        // BottomRight corner: both axes grow.
+        assert_eq!(
+            resize_rect_for_handle(ResizeHandle::BottomRight, start, (50.0, 30.0)),
+            (100.0, 100.0, 250.0, 180.0)
+        );
+        // TopLeft corner: origin moves, both dimensions shrink.
+        assert_eq!(
+            resize_rect_for_handle(ResizeHandle::TopLeft, start, (20.0, 10.0)),
+            (120.0, 110.0, 180.0, 140.0)
+        );
+        // Minimum size clamp: dragging far past the origin clamps to
+        // 40px.
+        let (_, _, w, h) = resize_rect_for_handle(ResizeHandle::Right, start, (-500.0, 0.0));
+        assert_eq!(w, 40.0, "width clamps to 40px minimum");
+        let (_, _, _, h) = resize_rect_for_handle(ResizeHandle::Bottom, start, (0.0, -500.0));
+        assert_eq!(h, 40.0, "height clamps to 40px minimum");
     }
 
     /// Issue #86: resize handle hit-test finds each corner and edge.
