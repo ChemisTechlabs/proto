@@ -2600,8 +2600,11 @@ impl CanvasView {
             return;
         }
         // Issue #85: left-button down on a placement starts a drag-to-move.
+        // Does NOT stop propagation: the subsequent ClickEvent must still
+        // fire so handle_canvas_click performs the selection. Drag commit
+        // happens in handle_mouse_up only when the pointer moved beyond
+        // the click threshold.
         if event.button == MouseButton::Left && !self.space_held {
-            // Phase 1: read-only — hit-test and find the placement position.
             let drag_info = self.active_project_state().and_then(|state| {
                 let hit = hit_test_placements(&state.selection_hits.borrow(), event.position)?;
                 let board = state
@@ -2612,36 +2615,21 @@ impl CanvasView {
                     .find(|(p, _)| p == &path)
                     .map(|(_, b)| b)?;
                 let placement = board.frames.iter().find(|p| p.id == hit)?;
-                let current_selection = state.tree.get(&path).and_then(|t| t.selection.clone());
                 Some((
                     hit,
                     (placement.position.x as f32, placement.position.y as f32),
-                    current_selection,
                 ))
             });
-            if let Some((placement_id, start_pos, current_selection)) = drag_info {
+            if let Some((placement_id, start_pos)) = drag_info {
                 self.drag_state = Some(DragState {
-                    placement_id: placement_id.clone(),
+                    placement_id,
                     board_path: path.clone(),
                     start_mouse: event.position,
                     start_placement_pos: start_pos,
                     delta: (0.0, 0.0),
                     moved: false,
                 });
-                // Select the placement being dragged.
-                let selection = tree_model::SelectionId::Placement(placement_id);
-                if current_selection.as_ref() != Some(&selection) {
-                    if let Some(state_mut) = self.active_project_state_mut() {
-                        state_mut.tree.entry(path.clone()).or_default().selection =
-                            Some(selection.clone());
-                    }
-                    let probe = TreeItem::new(selection.item_id(), "");
-                    self.tree_state.update(cx, |ts, cx| {
-                        ts.set_selected_item(Some(&probe), cx);
-                    });
-                }
                 self.canvas_focus.focus(window, cx);
-                cx.stop_propagation();
                 cx.notify();
             }
         }
@@ -3759,6 +3747,7 @@ impl CanvasView {
             .flex_col()
             .flex_1()
             .min_h_0()
+            .overflow_hidden()
             .track_focus(&self.canvas_focus)
             .key_context(CANVAS_KEY_CONTEXT)
             .on_action(cx.listener(|this, action: &ZoomIn, window, cx| {
