@@ -3408,6 +3408,14 @@ pub struct CustomCanvas {
     /// canvas engine, where the coordinate system is exact, instead of
     /// the fragile window-coordinate conversion in the view layer.
     selected_path: Option<String>,
+    /// Issue #33: the selected IR node inside a placement, as
+    /// `(placement_box_path, raw_node_path)`. Raw node paths repeat
+    /// across placements of the same frame, so the paint pass matches
+    /// hierarchically: the node path only counts inside the subtree of
+    /// the placement box node. When set, a 2px highlight border is
+    /// drawn around the node's screen rect — no resize handles, those
+    /// belong to placement selections.
+    selected_node: Option<(String, String)>,
     /// Issue #84: the highlight border color (the theme's ring token).
     highlight_color: Option<Hsla>,
 }
@@ -3434,6 +3442,7 @@ impl CustomCanvas {
             selection_hits: None,
             selection_paths: Vec::new(),
             selected_path: None,
+            selected_node: None,
             highlight_color: None,
         }
     }
@@ -3489,6 +3498,23 @@ impl CustomCanvas {
     /// engine, where screen coordinates are exact.
     pub(crate) fn with_selected_path(mut self, path: Option<String>, color: Hsla) -> Self {
         self.selected_path = path;
+        self.highlight_color = Some(color);
+        self
+    }
+
+    /// Issue #33: set the selected IR node target — the placement box
+    /// path plus the raw node path inside that placement's frame — and
+    /// the highlight color. The paint pass draws a 2px screen-space
+    /// border around the node's screen rect, matched hierarchically
+    /// inside the placement subtree (raw node paths repeat across
+    /// placements of the same frame).
+    pub(crate) fn with_selected_node(
+        mut self,
+        placement_box_path: String,
+        node_path: String,
+        color: Hsla,
+    ) -> Self {
+        self.selected_node = Some((placement_box_path, node_path));
         self.highlight_color = Some(color);
         self
     }
@@ -4193,6 +4219,7 @@ impl Element for CustomCanvas {
         // per-box masks nest inside (with_content_mask intersects).
         let mask = gpui_kit::ContentMask { bounds };
         let selected_path = self.selected_path.clone();
+        let selected_node = self.selected_node.clone();
         let highlight_color = self.highlight_color;
         window.with_content_mask(Some(mask), |window| {
             paint_tree(window, cx, &mut prepaint.tree, scale, &probe);
@@ -4202,6 +4229,15 @@ impl Element for CustomCanvas {
             // screen-space border around its bounds.
             if let (Some(path), Some(color)) = (&selected_path, highlight_color) {
                 draw_selection_highlight(window, &prepaint.tree, path, color);
+            }
+            // Issue #33: node-level highlight for sidebar node
+            // selections — a 2px border around the node's own screen
+            // rect, matched hierarchically inside the placement
+            // subtree (no resize handles; those belong to placements).
+            if let (Some((box_path, node_path)), Some(color)) = (&selected_node, highlight_color)
+                && let Some(rect) = find_node_highlight_rect(&prepaint.tree, box_path, node_path)
+            {
+                draw_highlight_border(window, rect, color);
             }
         });
         if let (Some(probe), Some(start)) = (&probe, frame_time_start) {
@@ -5520,14 +5556,57 @@ fn paint_text_lines(
     }
 }
 
-/// Paint one node in TREE ORDER, interleaving boxes and text: a box
-/// paints its background quad, then its children inside the
-/// border-inset (padding) mask, then its IR border quad ON TOP of the
-/// children (gpui style.rs:742-755) — so overflowing or negatively
-/// positioned children can neither paint over nor hold hit area over
-/// the border. Screen-space chrome borders paint AFTER the subtree as
-/// an overlay inside the ancestor masks. Text paints its glyphs at the
-/// scaled origin/font size. Corner radii are clamped to the quad size.
+/// Issue #84/#33: stroke the 2px screen-space highlight border around
+/// `bounds` in `color` (transparent fill, 4px corner radii).
+fn draw_highlight_border(window: &mut Window, bounds: Bounds<Pixels>, color: Hsla) {
+    window.paint_quad(gpui_kit::quad(
+        bounds,
+        Corners::all(px(4.0)),
+        Background::from(transparent_black()),
+        Edges::all(px(2.0)),
+        color,
+        gpui_kit::BorderStyle::Solid,
+    ));
+}
+
+/// Issue #33: the screen rect of the IR node `node_path` inside the
+/// placement subtree rooted at the placement box node
+/// `placement_box_path`. Raw node paths repeat across placements of
+/// the same frame, so the walk is hierarchical: the node path only
+/// matches inside the selected placement's subtree. `None` when the
+/// placement or the node is not in the paint tree (culled or
+/// unresolved). Pure and unit-testable.
+fn find_node_highlight_rect(
+    node: &PaintNode,
+    placement_box_path: &str,
+    node_path: &str,
+) -> Option<Bounds<Pixels>> {
+    find_node_highlight_rect_inner(node, placement_box_path, node_path, false)
+}
+
+fn find_node_highlight_rect_inner(
+    node: &PaintNode,
+    placement_box_path: &str,
+    node_path: &str,
+    inside: bool,
+) -> Option<Bounds<Pixels>> {
+    if node.culled {
+        return None;
+    }
+    let inside = inside || node.path == placement_box_path;
+    if inside && node.path == node_path {
+        return Some(node.screen);
+    }
+    for child in &node.children {
+        if let Some(rect) =
+            find_node_highlight_rect_inner(child, placement_box_path, node_path, inside)
+        {
+            return Some(rect);
+        }
+    }
+    None
+}
+
 /// Issue #84/#86: draw the selection highlight — a 2px screen-space
 /// border plus 8 resize handle squares — around the node whose path
 /// matches `selected_path`. Walks the paint tree recursively; draws
@@ -5546,14 +5625,7 @@ fn draw_selection_highlight(
     if node.path == selected_path {
         let bounds = node.screen;
         // Highlight border: 2px screen-space stroke, transparent fill.
-        window.paint_quad(gpui_kit::quad(
-            bounds,
-            Corners::all(px(4.0)),
-            Background::from(transparent_black()),
-            Edges::all(px(2.0)),
-            color,
-            gpui_kit::BorderStyle::Solid,
-        ));
+        draw_highlight_border(window, bounds, color);
         // Issue #86: 8 resize handle squares at corners + edge
         // midpoints. Screen-space constant size (8px), filled with the
         // ring color and a contrasting 1px border.
@@ -5605,6 +5677,14 @@ fn draw_selection_highlight(
     }
 }
 
+/// Paint one node in TREE ORDER, interleaving boxes and text: a box
+/// paints its background quad, then its children inside the
+/// border-inset (padding) mask, then its IR border quad ON TOP of the
+/// children (gpui style.rs:742-755) — so overflowing or negatively
+/// positioned children can neither paint over nor hold hit area over
+/// the border. Screen-space chrome borders paint AFTER the subtree as
+/// an overlay inside the ancestor masks. Text paints its glyphs at the
+/// scaled origin/font size. Corner radii are clamped to the quad size.
 fn paint_tree(
     window: &mut Window,
     cx: &mut App,
@@ -7232,6 +7312,96 @@ mod tests {
             origin: point(px(x), px(y)),
             size: size(px(w), px(h)),
         }
+    }
+
+    // -- Issue #33 node-level highlight matching (pure helpers) --
+
+    fn paint_node(path: &str, screen: Bounds<Pixels>, children: Vec<PaintNode>) -> PaintNode {
+        PaintNode {
+            path: path.to_string(),
+            screen,
+            paint: NodePaint::Group,
+            shaped: None,
+            scrollbar: None,
+            children,
+            culled: false,
+        }
+    }
+
+    /// find_node_highlight_rect matches the raw node path only inside
+    /// the selected placement's subtree: two placements of the same
+    /// frame share raw node paths, and only the selected placement may
+    /// match.
+    #[test]
+    fn node_highlight_rect_matches_hierarchically_inside_the_placement() {
+        // Two placements of the same frame: identical raw node paths.
+        let placement_a = paint_node(
+            "g0::a/placement",
+            logical_rect(0.0, 0.0, 600.0, 400.0),
+            vec![paint_node(
+                "root/content",
+                logical_rect(10.0, 10.0, 200.0, 100.0),
+                vec![],
+            )],
+        );
+        let placement_b = paint_node(
+            "g0::b/placement",
+            logical_rect(700.0, 0.0, 600.0, 400.0),
+            vec![paint_node(
+                "root/content",
+                logical_rect(710.0, 10.0, 200.0, 100.0),
+                vec![],
+            )],
+        );
+        let tree = paint_node(
+            "canvas",
+            logical_rect(0.0, 0.0, 1400.0, 900.0),
+            vec![placement_a, placement_b],
+        );
+
+        // Selecting the node in placement B returns B's rect, not A's.
+        let rect_b = find_node_highlight_rect(&tree, "g0::b/placement", "root/content")
+            .expect("node rect inside placement B");
+        assert_eq!(rect_b, logical_rect(710.0, 10.0, 200.0, 100.0));
+
+        // Selecting the same raw path in placement A returns A's rect.
+        let rect_a = find_node_highlight_rect(&tree, "g0::a/placement", "root/content")
+            .expect("node rect inside placement A");
+        assert_eq!(rect_a, logical_rect(10.0, 10.0, 200.0, 100.0));
+
+        // Unknown placement box or unknown node path: no highlight.
+        assert_eq!(
+            find_node_highlight_rect(&tree, "g0::c/placement", "root/content"),
+            None
+        );
+        assert_eq!(
+            find_node_highlight_rect(&tree, "g0::a/placement", "root/missing"),
+            None
+        );
+    }
+
+    /// A culled subtree never yields a highlight rect.
+    #[test]
+    fn node_highlight_rect_skips_culled_subtrees() {
+        let mut culled_placement = paint_node(
+            "g0::a/placement",
+            logical_rect(0.0, 0.0, 600.0, 400.0),
+            vec![paint_node(
+                "root/content",
+                logical_rect(10.0, 10.0, 200.0, 100.0),
+                vec![],
+            )],
+        );
+        culled_placement.culled = true;
+        let tree = paint_node(
+            "canvas",
+            logical_rect(0.0, 0.0, 1400.0, 900.0),
+            vec![culled_placement],
+        );
+        assert_eq!(
+            find_node_highlight_rect(&tree, "g0::a/placement", "root/content"),
+            None
+        );
     }
 
     // -- Issue #78 frame-time harness statistics (pure helpers) --

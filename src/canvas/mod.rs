@@ -846,6 +846,23 @@ pub(crate) fn add_child_to_node(
     false
 }
 
+/// Issue #33: the raw plan path of the IR node carrying `id` within a
+/// frame tree — the id path joined from the root (e.g.
+/// `root/content/hello-text`). Content nodes keep this raw path as
+/// their paint-tree path, so it is the key the canvas engine's
+/// node-level highlight matches against (hierarchically inside the
+/// owning placement, because raw paths repeat across placements of
+/// the same frame). `None` when no node carries the id. Pure and
+/// unit-testable.
+pub(crate) fn find_node_path(node: &crate::Node, id: &str) -> Option<String> {
+    if node.id == id {
+        return Some(node.id.clone());
+    }
+    node.children
+        .iter()
+        .find_map(|child| find_node_path(child, id).map(|path| format!("{}/{path}", node.id)))
+}
+
 /// Issue #86: compute the predicted rect during a resize drag, given
 /// the start rect, the active handle and the pointer delta in
 /// board-logical coordinates. Pure and unit-testable — shared by the
@@ -2833,7 +2850,11 @@ impl CanvasView {
                     .and_then(|t| t.selection.as_ref())
                     .and_then(|sel| match sel {
                         tree_model::SelectionId::Placement(id) => Some(id.clone()),
-                        tree_model::SelectionId::Node { placement, .. } => Some(placement.clone()),
+                        // Issue #33: resize handles are drawn only for
+                        // placement selections (a node selection
+                        // highlights the node itself), so the hit-test
+                        // applies only to them as well.
+                        tree_model::SelectionId::Node { .. } => None,
                     });
                 if let Some(id) = selected_id {
                     let hit_rect = state
@@ -4583,29 +4604,58 @@ impl CanvasView {
             // ring color so the canvas engine draws the highlight border
             // at paint time — inside the engine, where screen
             // coordinates are exact.
-            let selected_path = state
-                .tree
-                .get(board_path)
-                .and_then(|t| t.selection.as_ref())
-                .and_then(|sel| {
-                    let placement_id = match sel {
-                        tree_model::SelectionId::Placement(id) => id,
-                        tree_model::SelectionId::Node { placement, .. } => placement,
-                    };
-                    board
-                        .frames
-                        .iter()
-                        .find(|p| &p.id == placement_id)
-                        .map(|p| {
-                            let id_prefix = frame_plan::placement_id_prefix(
-                                state.generation,
-                                board_path,
-                                &p.id,
-                            );
-                            format!("{id_prefix}/placement")
-                        })
-                });
-            let canvas = canvas.with_selected_path(selected_path, colors.ring);
+            let selection = state.tree.get(board_path).and_then(|t| t.selection.clone());
+            let selected_path = selection.as_ref().and_then(|sel| {
+                let placement_id = match sel {
+                    tree_model::SelectionId::Placement(id) => id,
+                    tree_model::SelectionId::Node { placement, .. } => placement,
+                };
+                board
+                    .frames
+                    .iter()
+                    .find(|p| &p.id == placement_id)
+                    .map(|p| {
+                        let id_prefix =
+                            frame_plan::placement_id_prefix(state.generation, board_path, &p.id);
+                        format!("{id_prefix}/placement")
+                    })
+            });
+            // Issue #33: a sidebar node selection highlights the node
+            // itself inside the owning placement, not only the
+            // placement box. The engine matches the raw node path
+            // hierarchically inside the placement subtree (raw paths
+            // repeat across placements of the same frame). Falls back
+            // to the placement-box highlight when the node path cannot
+            // be resolved.
+            let selected_node = match &selection {
+                Some(tree_model::SelectionId::Node { placement, node }) => {
+                    selected_path.clone().and_then(|placement_box| {
+                        let frame =
+                            board
+                                .frames
+                                .iter()
+                                .find(|p| &p.id == placement)
+                                .and_then(|p| {
+                                    state
+                                        .loaded
+                                        .workspace
+                                        .frames
+                                        .iter()
+                                        .find(|(_, f)| f.id == p.frame)
+                                        .map(|(_, f)| f)
+                                })?;
+                        find_node_path(&frame.root, node)
+                            .map(|node_path| (placement_box, node_path))
+                    })
+                }
+                _ => None,
+            };
+            let canvas = match selected_node {
+                Some((placement_box, node_path)) => {
+                    canvas.with_selected_node(placement_box, node_path, colors.ring)
+                }
+                None => canvas.with_selected_path(selected_path, colors.ring),
+            };
             canvas.into_any_element()
         };
         // Issue #80: open this frame's live-probe entry with the measured
@@ -5085,6 +5135,37 @@ mod tests {
             build_primitive_node("new3", "text", None),
         ));
         assert_eq!(root.children.len(), before);
+    }
+
+    /// Issue #33: find_node_path returns the id path joined from the
+    /// root — the raw plan path the canvas engine matches the
+    /// node-level highlight against.
+    #[test]
+    fn find_node_path_joins_ids_from_the_root() {
+        let root = build_primitive_node("root", "container", None);
+        let mut content = build_primitive_node("content", "container", None);
+        content
+            .children
+            .push(build_primitive_node("hello-text", "text", None));
+        let mut root = root;
+        root.children.push(content);
+        root.children
+            .push(build_primitive_node("sidebar", "container", None));
+
+        assert_eq!(find_node_path(&root, "root").as_deref(), Some("root"));
+        assert_eq!(
+            find_node_path(&root, "hello-text").as_deref(),
+            Some("root/content/hello-text")
+        );
+        assert_eq!(
+            find_node_path(&root, "content").as_deref(),
+            Some("root/content")
+        );
+        assert_eq!(
+            find_node_path(&root, "sidebar").as_deref(),
+            Some("root/sidebar")
+        );
+        assert_eq!(find_node_path(&root, "missing"), None);
     }
 
     /// Issue #86: resize rect computation — right handle increases
