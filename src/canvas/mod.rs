@@ -1002,6 +1002,11 @@ pub struct ProjectState {
     /// element and the click handler reach the same sink.
     pub(crate) selection_hits:
         std::rc::Rc<std::cell::RefCell<Vec<(String, gpui_kit::Bounds<gpui_kit::Pixels>)>>>,
+    /// Issue #85: live drag offset for visual feedback during
+    /// drag-to-move. `(placement_id, dx, dy)` in board-logical
+    /// coordinates. Applied to the placement's rect during render;
+    /// cleared on drag commit or cancel.
+    pub(crate) drag_offset: std::cell::RefCell<Option<(String, f32, f32)>>,
 }
 
 /// Phase 3b-2: the store identity and live-update state of an open project
@@ -1053,6 +1058,7 @@ impl ProjectState {
             board_owner: std::rc::Rc::new(std::cell::RefCell::new(OwnerHitState::default())),
             tree: std::collections::HashMap::new(),
             selection_hits: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+            drag_offset: std::cell::RefCell::new(None),
         }
     }
 
@@ -2686,6 +2692,38 @@ impl CanvasView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Issue #85: track placement drag delta for visual feedback.
+        if let Some(drag) = self.drag_state.clone() {
+            if event.pressed_button != Some(MouseButton::Left) {
+                // Button released outside — cancel the drag.
+                self.drag_state = None;
+                if let Some(state) = self.active_project_state() {
+                    *state.drag_offset.borrow_mut() = None;
+                }
+                cx.notify();
+                return;
+            }
+            let scale = self
+                .active_project_state()
+                .map(|s| s.viewports.get_or_default(&drag.board_path).scale())
+                .unwrap_or(1.0);
+            let dx_screen = event.position.x.as_f32() - drag.start_mouse.x.as_f32();
+            let dy_screen = event.position.y.as_f32() - drag.start_mouse.y.as_f32();
+            let dx = dx_screen / scale;
+            let dy = dy_screen / scale;
+            let moved = dx.abs() > 2.0 || dy.abs() > 2.0;
+            if let Some(d) = self.drag_state.as_mut() {
+                d.delta = (dx, dy);
+                d.moved = moved;
+            }
+            if moved {
+                if let Some(state) = self.active_project_state() {
+                    *state.drag_offset.borrow_mut() = Some((drag.placement_id.clone(), dx, dy));
+                }
+                cx.notify();
+            }
+            return;
+        }
         if !self.pan_active {
             return;
         }
@@ -2756,9 +2794,20 @@ impl CanvasView {
     fn handle_mouse_up(
         &mut self,
         event: &MouseUpEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Issue #85: commit placement drag on mouse up.
+        if let Some(drag) = self.drag_state.take() {
+            if let Some(state) = self.active_project_state() {
+                *state.drag_offset.borrow_mut() = None;
+            }
+            if drag.moved && event.button == MouseButton::Left {
+                self.commit_placement_move(drag, window, cx);
+            }
+            cx.notify();
+            return;
+        }
         if !self.pan_active {
             return;
         }
@@ -2769,6 +2818,62 @@ impl CanvasView {
             self.pan_board_path = None;
             cx.notify();
         }
+    }
+
+    /// Issue #85: persist a placement move to the IR via the Store.
+    /// Clones the board, updates the placement position, and saves
+    /// through `Store::save_board` on the store's runtime. The live
+    /// bridge picks up the change and repaints.
+    fn commit_placement_move(
+        &mut self,
+        drag: DragState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        let Some(state) = self.active_project_state() else {
+            return;
+        };
+        let Some(db) = state.db.as_ref() else {
+            // Filesystem-only project (shouldn't happen since #81):
+            // update in-memory workspace only.
+            return;
+        };
+        let project_name = db.name.clone();
+        let Some((_, board)) = state
+            .loaded
+            .workspace
+            .boards
+            .iter()
+            .find(|(p, _)| p == &drag.board_path)
+        else {
+            return;
+        };
+        let mut updated_board = board.clone();
+        let new_x = drag.start_placement_pos.0 + drag.delta.0;
+        let new_y = drag.start_placement_pos.1 + drag.delta.1;
+        for placement in updated_board.frames.iter_mut() {
+            if placement.id == drag.placement_id {
+                placement.position.x = new_x as i64;
+                placement.position.y = new_y as i64;
+            }
+        }
+        cx.spawn_in(window, async move |_this, cx| {
+            let store2 = store.clone();
+            let task = store
+                .runtime()
+                .spawn(async move { store2.save_board(&updated_board).await });
+            let result = task.await;
+            let _ = cx.update(|_window, _app| {
+                if let Err(e) = result {
+                    eprintln!("proto: failed to save board after move: {e}");
+                }
+            });
+        })
+        .detach();
+        let _ = project_name;
     }
 
     /// Handle key down on the canvas region (wave 7).
@@ -3513,6 +3618,18 @@ impl CanvasView {
             }
             None => board_canvas::placement_rects(&project.workspace, board),
         };
+        // Issue #85: apply the live drag offset for visual feedback
+        // during drag-to-move. The dragged placement's rect is shifted
+        // by the current drag delta (board-logical coordinates).
+        let mut rects = rects;
+        if let Some((drag_id, dx, dy)) = state.drag_offset.borrow().as_ref() {
+            for rect in rects.iter_mut() {
+                if &rect.id == drag_id {
+                    rect.x += dx;
+                    rect.y += dy;
+                }
+            }
+        }
         // Wave B' (D2): the scrollable content is the placements bbox
         // expanded by a dynamic margin of one viewport per side, so any
         // placement can be scrolled completely out of view at any zoom.
