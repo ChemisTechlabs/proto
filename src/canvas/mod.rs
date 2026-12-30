@@ -55,7 +55,7 @@
 //! separately in [`board_canvas`].
 //!
 //! Wave 6 adds canvas-only keyboard zoom. The pure viewport model
-//! ([`viewport`]) holds a per-board zoom scale clamped to 25–400% with a
+//! ([`viewport`]) holds a per-board zoom scale clamped to 10–200% with a
 //! named stop list for deterministic keyboard steps, anchor-preserving
 //! zoom math, coordinate conversion and fit-to-content. The canvas view
 //! owns a [`ViewportStore`] keyed by stable board path (preserved across
@@ -6723,7 +6723,7 @@ mod tests {
                         state
                             .viewports
                             .get_or_create("hello.board.json")
-                            .set_scale(2.5);
+                            .set_scale(2.0);
                     }
                     v.scroll_handle_for("hello.board.json")
                         .set_offset(point(px(-123_000.0), px(-45_000.0)));
@@ -7566,11 +7566,11 @@ mod tests {
                 // offset is set, so the ScrollHandle's max_offset reflects
                 // the scaled content size and does not clamp the offset.
 
-                // Hello is active: set scale 3.0, render, then set offset.
+                // Hello is active: set scale 1.5, render, then set offset.
                 view.update(cx, |v, cx| {
                     v.test_viewports_mut()
                         .get_or_create("hello.board.json")
-                        .set_scale(3.0);
+                        .set_scale(1.5);
                     cx.notify();
                 });
                 window.render_frame(cx);
@@ -7624,14 +7624,14 @@ mod tests {
                 });
                 window.render_frame(cx);
 
-                // Assert Hello's production state is restored: scale 3.0, offset (-200, -100).
+                // Assert Hello's production state is restored: scale 1.5, offset (-200, -100).
                 view.update(cx, |v, cx| {
                     assert_eq!(v.test_tabs().active_path(), Some("hello.board.json"));
                     assert_eq!(
                         v.test_viewports()
                             .get_or_default("hello.board.json")
                             .scale(),
-                        3.0
+                        1.5
                     );
                     let hh = v.scroll_handle_read("hello.board.json").unwrap();
                     assert_eq!(hh.offset().x.as_f32(), -200.0);
@@ -7672,7 +7672,7 @@ mod tests {
                     // Set state on Hello.
                     v.test_viewports_mut()
                         .get_or_create("hello.board.json")
-                        .set_scale(3.0);
+                        .set_scale(1.5);
                     let hh = v.scroll_handle_for("hello.board.json");
                     hh.set_offset(point(px(-500.0), px(-400.0)));
                     assert_eq!(v.test_viewports().len(), 1);
@@ -7691,7 +7691,7 @@ mod tests {
                         v.test_viewports()
                             .get_or_default("hello.board.json")
                             .scale(),
-                        3.0
+                        1.5
                     );
                     let hh = v.scroll_handle_read("hello.board.json").unwrap();
                     assert_eq!(hh.offset().x.as_f32(), -500.0);
@@ -7923,13 +7923,15 @@ mod tests {
                 });
                 window.render_frame(cx);
 
-                // Set scale 2.0 so the content overflows both axes, making
-                // the anchor-preserving offset observable on both axes.
+                // Set scale 1.5 (headroom below MAX_SCALE 2.0 so the
+                // zoom-in notch below does not clamp). The stable-origin
+                // virtual extent overflows both axes at any scale, so the
+                // anchor-preserving offset stays observable.
                 // Also set a known negative offset.
                 view.update(cx, |v, cx| {
                     v.test_viewports_mut()
                         .get_or_create("hello.board.json")
-                        .set_scale(2.0);
+                        .set_scale(1.5);
                     let h = v.scroll_handle_for("hello.board.json");
                     h.set_offset(point(px(-100.0), px(-100.0)));
                     cx.notify();
@@ -7949,13 +7951,13 @@ mod tests {
                     px(bounds.origin.y.as_f32() + bounds.size.height.as_f32() / 3.0),
                 );
 
-                // Precondition: scale is 2.0, offset is (-100, -100).
+                // Precondition: scale is 1.5, offset is (-100, -100).
                 let scale_before = view
                     .read(cx)
                     .test_viewports()
                     .get_or_default("hello.board.json")
                     .scale();
-                assert_eq!(scale_before, 2.0);
+                assert_eq!(scale_before, 1.5);
                 let offset_before = view.update(cx, |v, _cx| {
                     v.scroll_handle_read("hello.board.json")
                         .expect("handle")
@@ -7966,7 +7968,7 @@ mod tests {
 
                 // Dispatch Ctrl+scroll up (negative delta.y = zoom in) at the
                 // cursor. Use Lines delta of -3 (one notch up).
-                // At scale 2.0, one notch up (factor 1.1) gives 2.2.
+                // At scale 1.5, one notch up (factor 1.1) gives 1.65.
                 let ctrl = gpui_kit::Modifiers {
                     control: true,
                     ..Default::default()
@@ -7980,37 +7982,37 @@ mod tests {
                 );
                 window.render_frame(cx);
 
-                // Assert scale increased (1 notch up = 1.1x: 2.0 * 1.1 = 2.2).
+                // Assert scale increased (1 notch up = 1.1x: 1.5 * 1.1 = 1.65).
                 let scale_after = view
                     .read(cx)
                     .test_viewports()
                     .get_or_default("hello.board.json")
                     .scale();
                 assert!(
-                    scale_after > 2.0,
+                    scale_after > 1.5,
                     "Ctrl+scroll up should zoom in, got scale {scale_after}"
                 );
                 assert!(
-                    (scale_after - 2.2).abs() < 0.001,
-                    "expected ~2.2 scale, got {scale_after}"
+                    (scale_after - 1.65).abs() < 0.001,
+                    "expected ~1.65 scale, got {scale_after}"
                 );
 
                 // Assert the offset was adjusted to preserve the anchor.
                 // Anchor local coords:
                 let anchor_local_x = bounds.size.width.as_f32() * 0.25;
                 let anchor_local_y = bounds.size.height.as_f32() / 3.0;
-                // Anchor content at old scale 2.0, offset (-100, -100):
+                // Anchor content at old scale 1.5, offset (-100, -100):
                 //   anchor_content = (anchor_local - offset) / old_scale
-                //                  = (anchor_local + 100) / 2.0
-                // New offset at scale 2.2: the standard anchor term.
+                //                  = (anchor_local + 100) / 1.5
+                // New offset at scale 1.65: the standard anchor term.
                 // The virtual content origin is the stable constant, so
                 // zoom no longer shifts it and no margin correction
                 // applies (removed with the stable-origin infinite
                 // canvas).
-                let anchor_content_x = (anchor_local_x - (-100.0)) / 2.0;
-                let anchor_content_y = (anchor_local_y - (-100.0)) / 2.0;
-                let expected_ox = anchor_local_x - anchor_content_x * 2.2;
-                let expected_oy = anchor_local_y - anchor_content_y * 2.2;
+                let anchor_content_x = (anchor_local_x - (-100.0)) / 1.5;
+                let anchor_content_y = (anchor_local_y - (-100.0)) / 1.5;
+                let expected_ox = anchor_local_x - anchor_content_x * 1.65;
+                let expected_oy = anchor_local_y - anchor_content_y * 1.65;
                 let offset = view.update(cx, |v, _cx| {
                     v.scroll_handle_read("hello.board.json")
                         .expect("handle")
@@ -8647,12 +8649,12 @@ mod tests {
             cx.update_window(window_handle, |_any_view, window, cx| {
                 window.render_frame(cx);
 
-                // --- Hello: set scale 2.0 (content overflows both axes),
+                // --- Hello: set scale 1.5 (headroom below MAX_SCALE 2.0),
                 // then Ctrl+scroll to zoom further, then set a distinct offset. ---
                 view.update(cx, |v, cx| {
                     v.test_viewports_mut()
                         .get_or_create("hello.board.json")
-                        .set_scale(2.0);
+                        .set_scale(1.5);
                     cx.notify();
                 });
                 window.render_frame(cx);
@@ -8679,10 +8681,11 @@ mod tests {
                     .test_viewports()
                     .get_or_default("hello.board.json")
                     .scale();
-                assert!(hello_scale > 2.0, "Hello should be zoomed in beyond 2.0");
+                assert!(hello_scale > 1.5, "Hello should be zoomed in beyond 1.5");
 
-                // Set a distinct offset on Hello. Scale is now > 2.0 so
-                // content overflows both axes and the offset is not clamped.
+                // Set a distinct offset on Hello. The stable-origin virtual
+                // extent overflows both axes at any scale, so the offset is
+                // not clamped.
                 view.update(cx, |v, cx| {
                     let h = v.scroll_handle_for("hello.board.json");
                     h.set_offset(point(px(-50.0), px(-30.0)));
@@ -8697,11 +8700,11 @@ mod tests {
                 });
                 window.render_frame(cx);
 
-                // --- List: set scale 2.0, pinch to zoom, then set a different offset. ---
+                // --- List: set scale 1.0, pinch to zoom, then set a different offset. ---
                 view.update(cx, |v, cx| {
                     v.test_viewports_mut()
                         .get_or_create("list.board.json")
-                        .set_scale(2.0);
+                        .set_scale(1.0);
                     cx.notify();
                 });
                 window.render_frame(cx);
@@ -8718,7 +8721,7 @@ mod tests {
                     .test_viewports()
                     .get_or_default("list.board.json")
                     .scale();
-                assert!(list_scale > 2.0, "List should be zoomed in beyond 2.0");
+                assert!(list_scale > 1.0, "List should be zoomed in beyond 1.0");
                 assert!(
                     (list_scale - hello_scale).abs() > 0.01,
                     "Hello and List should have different scales"
@@ -8797,9 +8800,10 @@ mod tests {
             cx.update_window(window_handle, |_any_view, window, cx| {
                 window.render_frame(cx);
 
-                // Set a known scale and offset.
+                // Set a known scale and offset (1.5 leaves headroom below
+                // MAX_SCALE 2.0 for the zoom-in assertions below).
                 view.update(cx, |v, cx| {
-                    v.test_viewports_mut().get_or_create("hello.board.json").set_scale(2.0);
+                    v.test_viewports_mut().get_or_create("hello.board.json").set_scale(1.5);
                     let h = v.scroll_handle_for("hello.board.json");
                     h.set_offset(point(px(-100.0), px(-100.0)));
                     cx.notify();
@@ -8905,7 +8909,7 @@ mod tests {
                 // pans the board handle manually with GPUI's native axis
                 // distribution; the scale must not change.
                 view.update(cx, |v, cx| {
-                    v.test_viewports_mut().get_or_create("hello.board.json").set_scale(2.0);
+                    v.test_viewports_mut().get_or_create("hello.board.json").set_scale(1.5);
                     let h = v.scroll_handle_for("hello.board.json");
                     h.set_offset(point(px(-100.0), px(-100.0)));
                     cx.notify();

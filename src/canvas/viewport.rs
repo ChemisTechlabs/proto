@@ -7,7 +7,7 @@
 //! the GPUI `ScrollHandle`; this model computes what the offset should
 //! become so the canvas view can apply it.
 //!
-//! Scale limits are 25% to 400% (`MIN_SCALE`..=`MAX_SCALE`). Keyboard
+//! Scale limits are 10% to 200% (`MIN_SCALE`..=`MAX_SCALE`). Keyboard
 //! zoom uses the named stop list [`ZOOM_STOPS`]: zoom in picks the next
 //! stop strictly above the current scale, zoom out picks the previous
 //! stop strictly below it. Both clamp to the limits.
@@ -44,11 +44,11 @@
 //! stay 1px. Grid cell spacing and all placement geometry scale by the
 //! viewport scale.
 
-/// Minimum zoom scale (25%).
-pub const MIN_SCALE: f32 = 0.25;
+/// Minimum zoom scale (10%).
+pub const MIN_SCALE: f32 = 0.1;
 
-/// Maximum zoom scale (400%).
-pub const MAX_SCALE: f32 = 4.0;
+/// Maximum zoom scale (200%).
+pub const MAX_SCALE: f32 = 2.0;
 
 /// Default zoom scale (100%).
 pub const DEFAULT_SCALE: f32 = 1.0;
@@ -59,7 +59,7 @@ pub const DEFAULT_SCALE: f32 = 1.0;
 /// out picks the previous stop strictly below it. Both clamp to
 /// [`MIN_SCALE`]..=[`MAX_SCALE`]. The list is the named, documented
 /// keyboard step policy for wave 6 and is pinned by tests.
-pub const ZOOM_STOPS: &[f32] = &[0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0];
+pub const ZOOM_STOPS: &[f32] = &[0.1, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
 
 /// Wheel zoom sensitivity: fractional scale change per wheel notch
 /// (wave 7). A notch is [`WHEEL_LINES_PER_NOTCH`] lines of a
@@ -401,12 +401,12 @@ mod tests {
     #[test]
     fn set_scale_clamps_to_limits() {
         let mut v = Viewport::new();
-        assert_eq!(v.set_scale(0.1), MIN_SCALE);
-        assert_eq!(v.scale(), 0.25);
+        assert_eq!(v.set_scale(0.05), MIN_SCALE);
+        assert_eq!(v.scale(), 0.1);
         assert_eq!(v.set_scale(10.0), MAX_SCALE);
-        assert_eq!(v.scale(), 4.0);
-        assert_eq!(v.set_scale(2.0), 2.0);
         assert_eq!(v.scale(), 2.0);
+        assert_eq!(v.set_scale(1.5), 1.5);
+        assert_eq!(v.scale(), 1.5);
     }
 
     #[test]
@@ -415,10 +415,8 @@ mod tests {
         assert_eq!(v.zoom_in(), 1.25);
         assert_eq!(v.zoom_in(), 1.5);
         assert_eq!(v.zoom_in(), 2.0);
-        assert_eq!(v.zoom_in(), 3.0);
-        assert_eq!(v.zoom_in(), 4.0);
         // Already at max: stays at max.
-        assert_eq!(v.zoom_in(), 4.0);
+        assert_eq!(v.zoom_in(), 2.0);
         assert_eq!(v.scale(), MAX_SCALE);
     }
 
@@ -428,8 +426,9 @@ mod tests {
         assert_eq!(v.zoom_out(), 0.75);
         assert_eq!(v.zoom_out(), 0.5);
         assert_eq!(v.zoom_out(), 0.25);
+        assert_eq!(v.zoom_out(), 0.1);
         // Already at min: stays at min.
-        assert_eq!(v.zoom_out(), 0.25);
+        assert_eq!(v.zoom_out(), 0.1);
         assert_eq!(v.scale(), MIN_SCALE);
     }
 
@@ -493,9 +492,9 @@ mod tests {
 
     #[test]
     fn fit_scale_clamps_to_limits() {
-        // Tiny content in a huge viewport: would exceed 400%, clamps.
+        // Tiny content in a huge viewport: would exceed 200%, clamps.
         assert_eq!(Viewport::fit_scale(10.0, 10.0, 10000.0, 10000.0), MAX_SCALE);
-        // Huge content in a tiny viewport: would go below 25%, clamps.
+        // Huge content in a tiny viewport: would go below 10%, clamps.
         assert_eq!(Viewport::fit_scale(10000.0, 10000.0, 10.0, 10.0), MIN_SCALE);
     }
 
@@ -703,9 +702,9 @@ mod tests {
 
     #[test]
     fn pinch_zoom_clamps_to_limits() {
-        let s = Viewport::pinch_zoom_scale(4.0, 1.0); // would be 8.0
+        let s = Viewport::pinch_zoom_scale(2.0, 1.0); // would be 4.0
         assert_eq!(s, MAX_SCALE);
-        let s = Viewport::pinch_zoom_scale(0.25, -0.5); // would be 0.125
+        let s = Viewport::pinch_zoom_scale(0.25, -0.9); // would be 0.025
         assert_eq!(s, MIN_SCALE);
     }
 
