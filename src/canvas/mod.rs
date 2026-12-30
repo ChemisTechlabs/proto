@@ -788,6 +788,64 @@ pub(crate) fn hit_test_resize_handle(
     None
 }
 
+/// Default a11y for a primitive kind: interactive primitives require
+/// `a11y.label` (validation error otherwise); structural primitives
+/// need none. Returns `Some(A11y { label: kind, role: None })` for
+/// interactive kinds, `None` otherwise. Pure and unit-testable.
+pub(crate) fn default_a11y_for_kind(kind: &str) -> Option<crate::A11y> {
+    match kind {
+        "button" | "text_input" | "select" | "checkbox" | "radio" | "switch" | "slider" => {
+            Some(crate::A11y {
+                label: kind.to_string(),
+                role: None,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Build a new primitive node with the given id, kind and a11y. All
+/// other fields are defaults (empty props, no classes, no bindings).
+/// Pure and unit-testable.
+pub(crate) fn build_primitive_node(id: &str, kind: &str, a11y: Option<crate::A11y>) -> crate::Node {
+    crate::Node {
+        id: id.to_string(),
+        kind: kind.to_string(),
+        props: crate::Props::default(),
+        class: Vec::new(),
+        style: crate::Style::default(),
+        states: Default::default(),
+        bindings: Default::default(),
+        events: Default::default(),
+        visible: None,
+        repeat: None,
+        options: None,
+        a11y,
+        children: Vec::new(),
+    }
+}
+
+/// Find a node by id in a frame tree and push `child` onto its
+/// children. Returns `true` when the node was found and the child
+/// added, `false` when the id does not exist in the tree. Pure and
+/// unit-testable.
+pub(crate) fn add_child_to_node(
+    node: &mut crate::Node,
+    target_id: &str,
+    child: crate::Node,
+) -> bool {
+    if node.id == target_id {
+        node.children.push(child);
+        return true;
+    }
+    for existing in node.children.iter_mut() {
+        if add_child_to_node(existing, target_id, child.clone()) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Issue #86: compute the predicted rect during a resize drag, given
 /// the start rect, the active handle and the pointer delta in
 /// board-logical coordinates. Pure and unit-testable — shared by the
@@ -3232,6 +3290,71 @@ impl CanvasView {
             return;
         };
         let project_name = db.name.clone();
+
+        // Build the primitive node with a11y defaults for interactive
+        // kinds (validation requires a11y.label on interactive
+        // primitives).
+        let a11y = default_a11y_for_kind(&kind);
+        let new_node = build_primitive_node(&kind, &kind, a11y);
+
+        // If a node is selected in the tree, add the primitive as its
+        // child and save the owning frame. Otherwise fall through to
+        // creating a new frame + placement on the board.
+        let selection = state
+            .tree
+            .get(&board_path)
+            .and_then(|t| t.selection.clone());
+        if let Some(tree_model::SelectionId::Node {
+            placement: ref placement_id,
+            node: ref node_id,
+        }) = selection
+        {
+            let Some((_, board)) = state
+                .loaded
+                .workspace
+                .boards
+                .iter()
+                .find(|(p, _)| p == &board_path)
+            else {
+                return;
+            };
+            let Some(placement) = board.frames.iter().find(|p| &p.id == placement_id) else {
+                return;
+            };
+            let frame_key = placement.frame.clone();
+            let Some((_, frame)) = state
+                .loaded
+                .workspace
+                .frames
+                .iter()
+                .find(|(key, _)| key == &frame_key)
+            else {
+                return;
+            };
+            let mut updated_frame = frame.clone();
+            if !add_child_to_node(&mut updated_frame.root, node_id, new_node) {
+                eprintln!("proto: node `{node_id}` not found in frame `{frame_key}`");
+                return;
+            }
+            cx.spawn_in(window, async move |_this, cx| {
+                let store2 = store.clone();
+                let task = store
+                    .runtime()
+                    .spawn(async move { store2.save_frame(&project_name, &updated_frame).await });
+                let result = task.await;
+                let _ = cx.update(|_window, _app| {
+                    if let Err(e) = result {
+                        eprintln!("proto: failed to add child node: {e}");
+                    }
+                });
+            })
+            .detach();
+            cx.notify();
+            return;
+        }
+
+        // No node selected: create a new frame + placement on the board
+        // (the original insert behavior).
         let Some((_, board)) = state
             .loaded
             .workspace
@@ -3241,7 +3364,6 @@ impl CanvasView {
         else {
             return;
         };
-        // Generate unique ids within the project/board.
         let existing: std::collections::HashSet<&str> = state
             .loaded
             .workspace
@@ -3269,39 +3391,11 @@ impl CanvasView {
                 m += 1;
             }
         };
-        // Reuse theme + viewport from an existing frame when available.
         let Some((_, first_frame)) = state.loaded.workspace.frames.first() else {
             return;
         };
         let theme = first_frame.theme.clone();
         let viewport = first_frame.viewport.clone();
-        // Build the new frame: a container root holding the primitive.
-        // Interactive primitives require a11y.label (validation error
-        // otherwise) — provide a sensible default from the primitive kind.
-        let a11y = match kind.as_str() {
-            "button" | "text_input" | "select" | "checkbox" | "radio" | "switch" | "slider" => {
-                Some(crate::A11y {
-                    label: kind.clone(),
-                    role: None,
-                })
-            }
-            _ => None,
-        };
-        let child_node = crate::Node {
-            id: "content".to_string(),
-            kind: kind.clone(),
-            props: crate::Props::default(),
-            class: Vec::new(),
-            style: crate::Style::default(),
-            states: Default::default(),
-            bindings: Default::default(),
-            events: Default::default(),
-            visible: None,
-            repeat: None,
-            options: None,
-            a11y,
-            children: Vec::new(),
-        };
         let root_node = crate::Node {
             id: "root".to_string(),
             kind: "container".to_string(),
@@ -3315,7 +3409,7 @@ impl CanvasView {
             repeat: None,
             options: None,
             a11y: None,
-            children: vec![child_node],
+            children: vec![new_node],
         };
         let new_frame = crate::Frame {
             schema_version: None,
@@ -3331,7 +3425,6 @@ impl CanvasView {
             breakpoints: Vec::new(),
             root: root_node,
         };
-        // Cascade placement offset based on existing placement count.
         let offset = (board.frames.len() as i64 % 8) * 24;
         let new_placement = crate::Placement {
             id: placement_id.clone(),
@@ -3345,8 +3438,6 @@ impl CanvasView {
             state: None,
         };
         let board_name = board.meta.id.clone();
-        // Persist: save the frame record, then create the places edge
-        // via relate_place (placements are graph edges, not board body).
         cx.spawn_in(window, async move |_this, cx| {
             let store2 = store.clone();
             let task = store.runtime().spawn(async move {
@@ -4932,6 +5023,68 @@ mod tests {
                 "Profiling Overlay checkmark follows the toggle state"
             );
         }
+    }
+
+    /// default_a11y_for_kind: interactive kinds get a label, structural
+    /// kinds get None.
+    #[test]
+    fn default_a11y_for_kind_covers_interactive_and_structural() {
+        for kind in [
+            "button",
+            "text_input",
+            "select",
+            "checkbox",
+            "radio",
+            "switch",
+            "slider",
+        ] {
+            let a11y = default_a11y_for_kind(kind);
+            assert!(a11y.is_some(), "{kind} should have a11y");
+            assert_eq!(a11y.unwrap().label, kind);
+        }
+        for kind in ["container", "text", "image", "overlay", "page"] {
+            assert!(
+                default_a11y_for_kind(kind).is_none(),
+                "{kind} needs no a11y"
+            );
+        }
+    }
+
+    /// add_child_to_node: finds the target at any depth and appends;
+    /// returns false when the id is absent.
+    #[test]
+    fn add_child_to_node_finds_target_at_any_depth() {
+        let mut root = build_primitive_node("root", "container", None);
+        let mut child = build_primitive_node("child", "container", None);
+        child
+            .children
+            .push(build_primitive_node("grandchild", "text", None));
+        root.children.push(child);
+
+        // Add to the root.
+        assert!(add_child_to_node(
+            &mut root,
+            "root",
+            build_primitive_node("new1", "button", default_a11y_for_kind("button")),
+        ));
+        assert_eq!(root.children.len(), 2);
+
+        // Add to a nested node.
+        assert!(add_child_to_node(
+            &mut root,
+            "grandchild",
+            build_primitive_node("new2", "text", None),
+        ));
+        assert_eq!(root.children[0].children[0].children.len(), 1);
+
+        // Missing id returns false and changes nothing.
+        let before = root.children.len();
+        assert!(!add_child_to_node(
+            &mut root,
+            "nonexistent",
+            build_primitive_node("new3", "text", None),
+        ));
+        assert_eq!(root.children.len(), before);
     }
 
     /// Issue #86: resize rect computation — right handle increases
