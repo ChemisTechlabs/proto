@@ -3036,8 +3036,6 @@ impl CanvasView {
             return;
         };
         let Some(db) = state.db.as_ref() else {
-            // Filesystem-only project (shouldn't happen since #81):
-            // update in-memory workspace only.
             return;
         };
         let project_name = db.name.clone();
@@ -3050,29 +3048,51 @@ impl CanvasView {
         else {
             return;
         };
-        let mut updated_board = board.clone();
-        let new_x = drag.start_placement_pos.0 + drag.delta.0;
-        let new_y = drag.start_placement_pos.1 + drag.delta.1;
-        for placement in updated_board.frames.iter_mut() {
-            if placement.id == drag.placement_id {
-                placement.position.x = new_x as i64;
-                placement.position.y = new_y as i64;
-            }
-        }
+        let board_name = board.meta.id.clone();
+        let Some(placement) = board.frames.iter().find(|p| p.id == drag.placement_id) else {
+            return;
+        };
+        let frame_key = placement.frame.clone();
+        let mut updated = placement.clone();
+        updated.position.x = (drag.start_placement_pos.0 + drag.delta.0) as i64;
+        updated.position.y = (drag.start_placement_pos.1 + drag.delta.1) as i64;
+        // Placements live as `places` graph edges, not in the board body.
+        // Persist via relate_place (upsert by edge name), resolving
+        // record ids through the project's record index.
         cx.spawn_in(window, async move |_this, cx| {
             let store2 = store.clone();
-            let task = store
-                .runtime()
-                .spawn(async move { store2.save_board(&updated_board).await });
+            let task = store.runtime().spawn(async move {
+                let records = store2.record_index(&project_name).await?;
+                let board_rid = records
+                    .boards
+                    .iter()
+                    .find(|(_, name)| name == &board_name)
+                    .map(|(rid, _)| rid.clone())
+                    .ok_or_else(|| crate::storage::StorageError::Data {
+                        message: format!("board `{board_name}` not found"),
+                    })?;
+                let frame_name = frame_key
+                    .strip_suffix(".frame.json")
+                    .unwrap_or(&frame_key)
+                    .to_string();
+                let frame_rid = records
+                    .frames
+                    .iter()
+                    .find(|(_, name)| name == &frame_name)
+                    .map(|(rid, _)| rid.clone())
+                    .ok_or_else(|| crate::storage::StorageError::Data {
+                        message: format!("frame `{frame_name}` not found"),
+                    })?;
+                store2.relate_place(&board_rid, &frame_rid, &updated).await
+            });
             let result = task.await;
             let _ = cx.update(|_window, _app| {
                 if let Err(e) = result {
-                    eprintln!("proto: failed to save board after move: {e}");
+                    eprintln!("proto: failed to move placement: {e}");
                 }
             });
         })
         .detach();
-        let _ = project_name;
     }
 
     /// Handle key down on the canvas region (wave 7).
@@ -3234,7 +3254,7 @@ impl CanvasView {
         // Cascade placement offset based on existing placement count.
         let offset = (board.frames.len() as i64 % 8) * 24;
         let new_placement = crate::Placement {
-            id: placement_id,
+            id: placement_id.clone(),
             frame: format!("{frame_id}.frame.json"),
             position: crate::Position {
                 x: 40 + offset,
@@ -3244,15 +3264,33 @@ impl CanvasView {
             mode: None,
             state: None,
         };
-        let mut updated_board = board.clone();
-        updated_board.frames.push(new_placement);
-        // Persist frame + board on the store runtime.
+        let board_name = board.meta.id.clone();
+        // Persist: save the frame record, then create the places edge
+        // via relate_place (placements are graph edges, not board body).
         cx.spawn_in(window, async move |_this, cx| {
             let store2 = store.clone();
-            let store3 = store.clone();
             let task = store.runtime().spawn(async move {
                 store2.save_frame(&project_name, &new_frame).await?;
-                store3.save_board(&updated_board).await
+                let records = store2.record_index(&project_name).await?;
+                let board_rid = records
+                    .boards
+                    .iter()
+                    .find(|(_, name)| name == &board_name)
+                    .map(|(rid, _)| rid.clone())
+                    .ok_or_else(|| crate::storage::StorageError::Data {
+                        message: format!("board `{board_name}` not found"),
+                    })?;
+                let frame_rid = records
+                    .frames
+                    .iter()
+                    .find(|(_, name)| name == &frame_id)
+                    .map(|(rid, _)| rid.clone())
+                    .ok_or_else(|| crate::storage::StorageError::Data {
+                        message: format!("frame `{frame_id}` not found"),
+                    })?;
+                store2
+                    .relate_place(&board_rid, &frame_rid, &new_placement)
+                    .await
             });
             let result = task.await;
             let _ = cx.update(|_window, _app| {
@@ -3265,9 +3303,10 @@ impl CanvasView {
         cx.notify();
     }
 
-    /// Issue #86: persist a placement resize to the IR via the Store.
+    /// Persist a placement resize to the IR via the Store.
     /// Computes the new viewport size from the handle and drag delta,
-    /// sets the placement's viewport override, and saves the board.
+    /// sets the placement's viewport override, and persists via
+    /// `relate_place` (placements are `places` edges, not board body).
     fn commit_placement_resize(
         &mut self,
         resize: ResizeState,
@@ -3280,9 +3319,10 @@ impl CanvasView {
         let Some(state) = self.active_project_state() else {
             return;
         };
-        if state.db.is_none() {
+        let Some(db) = state.db.as_ref() else {
             return;
-        }
+        };
+        let project_name = db.name.clone();
         let Some((_, board)) = state
             .loaded
             .workspace
@@ -3292,9 +3332,13 @@ impl CanvasView {
         else {
             return;
         };
+        let board_name = board.meta.id.clone();
+        let Some(placement) = board.frames.iter().find(|p| p.id == resize.placement_id) else {
+            return;
+        };
+        let frame_key = placement.frame.clone();
         let (start_x, start_y, start_w, start_h) = resize.start_rect;
         let (dx, dy) = resize.delta;
-        // Compute new rect based on which handle was dragged.
         let (mut new_x, mut new_y, mut new_w, mut new_h) = (start_x, start_y, start_w, start_h);
         match resize.handle {
             ResizeHandle::Right => new_w = start_w + dx,
@@ -3328,29 +3372,45 @@ impl CanvasView {
                 new_h = start_h + dy;
             }
         }
-        // Clamp to minimum size.
         new_w = new_w.max(40.0);
         new_h = new_h.max(40.0);
-        let mut updated_board = board.clone();
-        for placement in updated_board.frames.iter_mut() {
-            if placement.id == resize.placement_id {
-                placement.position.x = new_x as i64;
-                placement.position.y = new_y as i64;
-                placement.viewport = Some(crate::Viewport::Size {
-                    width: new_w as u32,
-                    height: new_h as u32,
-                });
-            }
-        }
+        let mut updated = placement.clone();
+        updated.position.x = new_x as i64;
+        updated.position.y = new_y as i64;
+        updated.viewport = Some(crate::Viewport::Size {
+            width: new_w as u32,
+            height: new_h as u32,
+        });
         cx.spawn_in(window, async move |_this, cx| {
             let store2 = store.clone();
-            let task = store
-                .runtime()
-                .spawn(async move { store2.save_board(&updated_board).await });
+            let task = store.runtime().spawn(async move {
+                let records = store2.record_index(&project_name).await?;
+                let board_rid = records
+                    .boards
+                    .iter()
+                    .find(|(_, name)| name == &board_name)
+                    .map(|(rid, _)| rid.clone())
+                    .ok_or_else(|| crate::storage::StorageError::Data {
+                        message: format!("board `{board_name}` not found"),
+                    })?;
+                let frame_name = frame_key
+                    .strip_suffix(".frame.json")
+                    .unwrap_or(&frame_key)
+                    .to_string();
+                let frame_rid = records
+                    .frames
+                    .iter()
+                    .find(|(_, name)| name == &frame_name)
+                    .map(|(rid, _)| rid.clone())
+                    .ok_or_else(|| crate::storage::StorageError::Data {
+                        message: format!("frame `{frame_name}` not found"),
+                    })?;
+                store2.relate_place(&board_rid, &frame_rid, &updated).await
+            });
             let result = task.await;
             let _ = cx.update(|_window, _app| {
                 if let Err(e) = result {
-                    eprintln!("proto: failed to save board after resize: {e}");
+                    eprintln!("proto: failed to resize placement: {e}");
                 }
             });
         })
@@ -3414,6 +3474,10 @@ impl CanvasView {
         let Some(state) = self.active_project_state() else {
             return;
         };
+        let Some(db) = state.db.as_ref() else {
+            return;
+        };
+        let project_name = db.name.clone();
         let Some(board_path) = state.tabs.active_path().map(str::to_string) else {
             return;
         };
@@ -3426,9 +3490,6 @@ impl CanvasView {
             Some(tree_model::SelectionId::Node { placement, .. }) => placement,
             None => return,
         };
-        if state.db.is_none() {
-            return;
-        }
         let Some((_, board)) = state
             .loaded
             .workspace
@@ -3438,8 +3499,7 @@ impl CanvasView {
         else {
             return;
         };
-        let mut updated_board = board.clone();
-        updated_board.frames.retain(|p| p.id != placement_id);
+        let board_name = board.meta.id.clone();
         // Clear the selection immediately for responsive feedback.
         if let Some(state_mut) = self.active_project_state_mut() {
             state_mut
@@ -3451,15 +3511,25 @@ impl CanvasView {
         self.tree_state.update(cx, |ts, cx| {
             ts.set_selected_item(None, cx);
         });
+        // Placements are `places` edges; remove via unrelate_place.
         cx.spawn_in(window, async move |_this, cx| {
             let store2 = store.clone();
-            let task = store
-                .runtime()
-                .spawn(async move { store2.save_board(&updated_board).await });
+            let task = store.runtime().spawn(async move {
+                let records = store2.record_index(&project_name).await?;
+                let board_rid = records
+                    .boards
+                    .iter()
+                    .find(|(_, name)| name == &board_name)
+                    .map(|(rid, _)| rid.clone())
+                    .ok_or_else(|| crate::storage::StorageError::Data {
+                        message: format!("board `{board_name}` not found"),
+                    })?;
+                store2.unrelate_place(&board_rid, &placement_id).await
+            });
             let result = task.await;
             let _ = cx.update(|_window, _app| {
                 if let Err(e) = result {
-                    eprintln!("proto: failed to save board after delete: {e}");
+                    eprintln!("proto: failed to delete placement: {e}");
                 }
             });
         })
