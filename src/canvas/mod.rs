@@ -965,6 +965,58 @@ pub(crate) fn hit_test_placements(
         .map(|(placement_id, _)| placement_id.clone())
 }
 
+/// Issue #91: convert a drop screen position (window coordinates) to
+/// board-logical coordinates through a reference placement whose board
+/// position and published screen-rect origin are both known.
+///
+/// The canvas engine maps board-logical coordinates to screen coordinates
+/// affinely with a uniform scale — `screen = constant + board * scale`
+/// (`custom_canvas::map_point_with_offset`; the constant absorbs the
+/// element origin, the logical-root origin, the scroll offset and the
+/// stable virtual-origin shift) — so the constant cancels against the
+/// reference: `board = ref_board + (screen - ref_screen_origin) / scale`.
+/// A non-positive or non-finite scale returns the reference board position
+/// unchanged. Pure and unit-testable.
+pub(crate) fn screen_to_board_via_reference(
+    drop_screen: (f32, f32),
+    ref_board_pos: (f32, f32),
+    ref_screen_origin: (f32, f32),
+    scale: f32,
+) -> (f32, f32) {
+    if !scale.is_finite() || scale <= 0.0 {
+        return ref_board_pos;
+    }
+    (
+        ref_board_pos.0 + (drop_screen.0 - ref_screen_origin.0) / scale,
+        ref_board_pos.1 + (drop_screen.1 - ref_screen_origin.1) / scale,
+    )
+}
+
+/// Issue #91: pick the reference placement for drop-position conversion —
+/// the first published selection hit whose placement still exists on the
+/// board — as `(board_position, screen_rect_origin)`. Any published hit
+/// works (the mapping is affine), so the first resolvable one keeps the
+/// choice deterministic. Returns `None` when no hit resolves (e.g. an
+/// empty board); callers then fall back to the click-insert cascading
+/// offset. Pure and unit-testable.
+pub(crate) fn drop_reference(
+    hits: &[(String, gpui_kit::Bounds<gpui_kit::Pixels>)],
+    board: &crate::Board,
+) -> Option<((f32, f32), (f32, f32))> {
+    hits.iter().find_map(|(placement_id, rect)| {
+        board
+            .frames
+            .iter()
+            .find(|p| &p.id == placement_id)
+            .map(|p| {
+                (
+                    (p.position.x as f32, p.position.y as f32),
+                    (rect.origin.x.as_f32(), rect.origin.y.as_f32()),
+                )
+            })
+    })
+}
+
 /// Wraps a scrollable container and registers a router hitbox for its
 /// visible region at prepaint. Layout, prepaint and paint are forwarded
 /// to the child, so the element tree and rendering are unchanged.
@@ -3972,30 +4024,21 @@ impl CanvasView {
             else {
                 return;
             };
-            let mut updated_frame = frame.clone();
-            if !add_child_to_node(&mut updated_frame.root, node_id, new_node) {
-                eprintln!("proto: node `{node_id}` not found in frame `{frame_key}`");
-                return;
-            }
-            cx.spawn_in(window, async move |_this, cx| {
-                let store2 = store.clone();
-                let task = store
-                    .runtime()
-                    .spawn(async move { store2.save_frame(&project_name, &updated_frame).await });
-                let result = task.await;
-                let _ = cx.update(|_window, _app| {
-                    if let Err(e) = result {
-                        eprintln!("proto: failed to add child node: {e}");
-                    }
-                });
-            })
-            .detach();
-            cx.notify();
+            Self::append_node_to_frame_and_save(
+                &store,
+                &project_name,
+                frame,
+                &frame_key,
+                node_id,
+                new_node,
+                window,
+                cx,
+            );
             return;
         }
 
         // No node selected: create a new frame + placement on the board
-        // (the original insert behavior).
+        // at the cascading offset (the original insert behavior).
         let Some((_, board)) = state
             .loaded
             .workspace
@@ -4005,6 +4048,51 @@ impl CanvasView {
         else {
             return;
         };
+        let offset = (board.frames.len() as i64 % 8) * 24;
+        let position = (40 + offset, 40 + offset);
+        self.insert_primitive_new_frame(&kind, position, window, cx);
+    }
+
+    /// Issue #91: create a new frame holding a single primitive node
+    /// plus a board placement at `position` (board-logical px),
+    /// persisting both via the Store (save_frame + relate_place). Shared
+    /// by click-insert ([`CanvasView::insert_primitive`], cascading
+    /// offset position) and drag-drop ([`CanvasView::handle_primitive_drop`],
+    /// drop position). The live bridge repaints on the change.
+    fn insert_primitive_new_frame(
+        &mut self,
+        kind: &str,
+        position: (i64, i64),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        let Some(state) = self.active_project_state() else {
+            return;
+        };
+        let Some(db) = state.db.as_ref() else {
+            return;
+        };
+        let Some(board_path) = state.tabs.active_path().map(str::to_string) else {
+            return;
+        };
+        let project_name = db.name.clone();
+        let Some((_, board)) = state
+            .loaded
+            .workspace
+            .boards
+            .iter()
+            .find(|(p, _)| p == &board_path)
+        else {
+            return;
+        };
+        // Build the primitive node with a11y defaults for interactive
+        // kinds (validation requires a11y.label on interactive
+        // primitives).
+        let a11y = default_a11y_for_kind(kind);
+        let new_node = build_primitive_node(kind, kind, a11y);
         let existing: std::collections::HashSet<&str> = state
             .loaded
             .workspace
@@ -4066,13 +4154,12 @@ impl CanvasView {
             breakpoints: Vec::new(),
             root: root_node,
         };
-        let offset = (board.frames.len() as i64 % 8) * 24;
         let new_placement = crate::Placement {
             id: placement_id.clone(),
             frame: format!("{frame_id}.frame.json"),
             position: crate::Position {
-                x: 40 + offset,
-                y: 40 + offset,
+                x: position.0,
+                y: position.1,
             },
             viewport: None,
             mode: None,
@@ -4113,6 +4200,138 @@ impl CanvasView {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Issue #91: append `new_node` as a child of the node `target_node_id`
+    /// in `frame` and persist the frame via clone-mutate-save_frame.
+    /// Shared by click-insert ([`CanvasView::insert_primitive`],
+    /// tree-selection target) and drag-drop
+    /// ([`CanvasView::handle_primitive_drop`], the hit frame's root node).
+    /// Returns false when the target node does not exist in the frame
+    /// (nothing is persisted then).
+    fn append_node_to_frame_and_save(
+        store: &std::sync::Arc<Store>,
+        project_name: &str,
+        frame: &crate::Frame,
+        frame_key: &str,
+        target_node_id: &str,
+        new_node: crate::Node,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut updated_frame = frame.clone();
+        if !add_child_to_node(&mut updated_frame.root, target_node_id, new_node) {
+            eprintln!("proto: node `{target_node_id}` not found in frame `{frame_key}`");
+            return false;
+        }
+        let store = store.clone();
+        let project_name = project_name.to_string();
+        cx.spawn_in(window, async move |_this, cx| {
+            let store2 = store.clone();
+            let task = store
+                .runtime()
+                .spawn(async move { store2.save_frame(&project_name, &updated_frame).await });
+            let result = task.await;
+            let _ = cx.update(|_window, _app| {
+                if let Err(e) = result {
+                    eprintln!("proto: failed to add child node: {e}");
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+        true
+    }
+
+    /// Issue #91: handle a primitive dragged from the Primitives panel
+    /// and dropped on the canvas region (GPUI in-window drag and drop:
+    /// the panel rows are the drag sources carrying the kind name, this
+    /// region is the drop target). The drop position is the window mouse
+    /// position at mouse-up, converted to board-logical coordinates
+    /// through a reference placement ([`screen_to_board_via_reference`]).
+    /// A drop that hits an existing placement appends the primitive to
+    /// that frame's ROOT node (clone-mutate-save_frame); a drop on empty
+    /// canvas creates a new frame + placement at the drop position.
+    fn handle_primitive_drop(&mut self, kind: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let drop_screen = window.mouse_position();
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        let Some(state) = self.active_project_state() else {
+            return;
+        };
+        let Some(db) = state.db.as_ref() else {
+            return;
+        };
+        let Some(board_path) = state.tabs.active_path().map(str::to_string) else {
+            return;
+        };
+        let project_name = db.name.clone();
+        let Some((_, board)) = state
+            .loaded
+            .workspace
+            .boards
+            .iter()
+            .find(|(p, _)| p == &board_path)
+        else {
+            return;
+        };
+        let scale = state.viewports.get_or_default(&board_path).scale();
+        let hits = state.selection_hits.borrow().clone();
+
+        // A drop on an existing placement inserts the primitive as a
+        // child of that frame's root node.
+        if let Some(placement_id) = hit_test_placements(&hits, drop_screen) {
+            let Some(placement) = board.frames.iter().find(|p| p.id == placement_id) else {
+                return;
+            };
+            let frame_key = placement.frame.clone();
+            let Some((_, frame)) = state
+                .loaded
+                .workspace
+                .frames
+                .iter()
+                .find(|(key, _)| key == &frame_key)
+            else {
+                return;
+            };
+            let a11y = default_a11y_for_kind(kind);
+            let new_node = build_primitive_node(kind, kind, a11y);
+            let root_id = frame.root.id.clone();
+            Self::append_node_to_frame_and_save(
+                &store,
+                &project_name,
+                frame,
+                &frame_key,
+                &root_id,
+                new_node,
+                window,
+                cx,
+            );
+            return;
+        }
+
+        // Empty-canvas drop: new frame + placement at the drop position.
+        // The screen->board conversion needs one reference placement
+        // whose screen rect and board position are both known; a board
+        // with no published placement rects (empty board) falls back to
+        // the click-insert cascading offset.
+        let position = match drop_reference(&hits, board) {
+            Some((ref_board_pos, ref_screen_origin)) => {
+                let (x, y) = screen_to_board_via_reference(
+                    (drop_screen.x.as_f32(), drop_screen.y.as_f32()),
+                    ref_board_pos,
+                    ref_screen_origin,
+                    scale,
+                );
+                (x.round() as i64, y.round() as i64)
+            }
+            None => {
+                let offset = (board.frames.len() as i64 % 8) * 24;
+                (40 + offset, 40 + offset)
+            }
+        };
+        self.insert_primitive_new_frame(kind, position, window, cx);
     }
 
     /// Persist a placement resize to the IR via the Store.
@@ -5458,6 +5677,13 @@ impl CanvasView {
                     cx.notify();
                 }),
             )
+            // Issue #91: the canvas region is the drop target for
+            // primitives dragged from the Primitives panel (GPUI
+            // in-window drag and drop; the panel rows are the drag
+            // sources carrying the kind name as a String).
+            .on_drop::<String>(cx.listener(|this, kind: &String, window, cx| {
+                this.handle_primitive_drop(kind, window, cx);
+            }))
             .child(scroll_capture);
 
         // Issue #34: no focus border on pointer interaction with the
@@ -6045,6 +6271,128 @@ mod tests {
         let hits = vec![("bottom".to_string(), rect), ("top".to_string(), rect)];
         let inside = gpui_kit::point(gpui_kit::px(50.0), gpui_kit::px(50.0));
         assert_eq!(hit_test_placements(&hits, inside), Some("top".to_string()));
+    }
+
+    /// Issue #91: the drop-position conversion inverts the canvas affine
+    /// mapping exactly at any scale — the reference's constants cancel.
+    #[test]
+    fn screen_to_board_via_reference_inverts_the_affine_mapping() {
+        // Reference placement at board (100, 50) whose published screen
+        // rect origin is (700, 300) — an arbitrary affine constant.
+        // Scale 1: a drop 30px right and 20px down lands at board (130, 70).
+        assert_eq!(
+            screen_to_board_via_reference((730.0, 320.0), (100.0, 50.0), (700.0, 300.0), 1.0),
+            (130.0, 70.0)
+        );
+        // Scale 2: the same screen delta is half the board delta.
+        assert_eq!(
+            screen_to_board_via_reference((730.0, 320.0), (100.0, 50.0), (700.0, 300.0), 2.0),
+            (115.0, 60.0)
+        );
+        // Scale 0.5: double the board delta; negative deltas work too.
+        assert_eq!(
+            screen_to_board_via_reference((670.0, 280.0), (100.0, 50.0), (700.0, 300.0), 0.5),
+            (40.0, 10.0)
+        );
+        // Dropping exactly on the reference origin returns its position.
+        assert_eq!(
+            screen_to_board_via_reference((700.0, 300.0), (100.0, 50.0), (700.0, 300.0), 1.5),
+            (100.0, 50.0)
+        );
+    }
+
+    /// Issue #91: an invalid scale never produces NaN coordinates — the
+    /// reference board position passes through unchanged.
+    #[test]
+    fn screen_to_board_via_reference_guards_invalid_scale() {
+        for scale in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(
+                screen_to_board_via_reference((730.0, 320.0), (100.0, 50.0), (700.0, 300.0), scale),
+                (100.0, 50.0),
+                "scale {scale}"
+            );
+        }
+    }
+
+    /// Issue #91: the drop reference is the first published hit whose
+    /// placement still exists on the board.
+    #[test]
+    fn drop_reference_picks_the_first_resolvable_hit() {
+        let board = crate::Board {
+            schema_version: None,
+            meta: crate::BoardMeta {
+                id: "main".into(),
+                title: None,
+            },
+            parent: crate::ParentRef {
+                project: "app".into(),
+            },
+            layout: None,
+            grid: None,
+            frames: vec![
+                crate::Placement {
+                    id: "p1".into(),
+                    frame: "f1.frame.json".into(),
+                    position: crate::Position { x: 10, y: 20 },
+                    viewport: None,
+                    mode: None,
+                    state: None,
+                },
+                crate::Placement {
+                    id: "p2".into(),
+                    frame: "f2.frame.json".into(),
+                    position: crate::Position { x: 30, y: 40 },
+                    viewport: None,
+                    mode: None,
+                    state: None,
+                },
+            ],
+        };
+        let rect = |x: f32, y: f32| {
+            gpui_kit::Bounds::new(
+                gpui_kit::point(gpui_kit::px(x), gpui_kit::px(y)),
+                gpui_kit::size(gpui_kit::px(100.0), gpui_kit::px(100.0)),
+            )
+        };
+        // "ghost" no longer exists on the board; "p2" is the first
+        // resolvable hit and wins over the later "p1".
+        let hits = vec![
+            ("ghost".to_string(), rect(0.0, 0.0)),
+            ("p2".to_string(), rect(500.0, 600.0)),
+            ("p1".to_string(), rect(100.0, 200.0)),
+        ];
+        assert_eq!(
+            drop_reference(&hits, &board),
+            Some(((30.0, 40.0), (500.0, 600.0)))
+        );
+    }
+
+    /// Issue #91: no resolvable hit (empty board or stale hits) yields no
+    /// reference — callers fall back to the cascading offset.
+    #[test]
+    fn drop_reference_returns_none_without_resolvable_hits() {
+        let board = crate::Board {
+            schema_version: None,
+            meta: crate::BoardMeta {
+                id: "main".into(),
+                title: None,
+            },
+            parent: crate::ParentRef {
+                project: "app".into(),
+            },
+            layout: None,
+            grid: None,
+            frames: Vec::new(),
+        };
+        assert_eq!(drop_reference(&[], &board), None);
+        let hits = vec![(
+            "ghost".to_string(),
+            gpui_kit::Bounds::new(
+                gpui_kit::point(gpui_kit::px(0.0), gpui_kit::px(0.0)),
+                gpui_kit::size(gpui_kit::px(10.0), gpui_kit::px(10.0)),
+            ),
+        )];
+        assert_eq!(drop_reference(&hits, &board), None);
     }
 
     #[test]

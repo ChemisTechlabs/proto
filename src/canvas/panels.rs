@@ -31,7 +31,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window, div, px,
+    StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, WeakEntity,
+    Window, div, px,
 };
 use std::collections::BTreeMap;
 
@@ -349,6 +350,38 @@ pub(crate) fn filter_primitives(query: &str) -> Vec<&'static str> {
         .collect()
 }
 
+/// Issue #91: the element id of one primitive row in the Primitives
+/// panel. Derived from the kind name so the row is addressable
+/// deterministically (UI tests query it; the drag source carries the
+/// same name). Pure and unit-testable.
+pub(crate) fn primitive_row_element_id(name: &str) -> String {
+    format!("primitive-row-{name}")
+}
+
+/// Issue #91: the view GPUI renders under the cursor while a primitive
+/// is dragged from the Primitives panel (the in-window drag preview).
+/// Deliberately non-interactive — no element id, no listeners — so it
+/// inserts no hitbox and never interferes with the drop target's
+/// hit-testing (gpui-0.3.0 `Div::should_insert_hitbox`).
+pub(crate) struct PrimitiveDragPreview {
+    name: String,
+}
+
+impl Render for PrimitiveDragPreview {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = cx.theme().semantic_tokens().colors;
+        div()
+            .flex()
+            .items_center()
+            .px_3()
+            .py_1()
+            .rounded_md()
+            .bg(colors.accent.opacity(0.25))
+            .text_color(colors.foreground)
+            .child(Label::new(self.name.clone()))
+    }
+}
+
 /// Issue #90: the Primitives panel (left dock, below Tree): lists the
 /// closed primitive vocabulary with a search filter. Clicking a
 /// primitive inserts it into the active board via
@@ -417,27 +450,41 @@ impl Render for PrimitivesPanel {
             let weak = self.view.clone();
             let name = primitive.to_string();
             let name_for_click = name.clone();
-            list = list.child(
-                div()
-                    .id(format!("primitive-row-{name}"))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .mx_1()
-                    .px_3()
-                    .py_2()
-                    .rounded_md()
-                    .text_color(colors.foreground)
-                    .hover(|d| d.bg(colors.accent.opacity(0.15)))
-                    .on_click(move |_, window, cx| {
-                        if let Some(view) = weak.upgrade() {
-                            view.update(cx, |view, cx| {
-                                view.insert_primitive(name_for_click.clone(), window, cx);
-                            });
-                        }
-                    })
-                    .child(Label::new(name.clone())),
-            );
+            let name_for_drag = name.clone();
+            let row = div()
+                .id(primitive_row_element_id(&name))
+                .flex()
+                .flex_row()
+                .items_center()
+                .mx_1()
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .text_color(colors.foreground)
+                .hover(|d| d.bg(colors.accent.opacity(0.15)))
+                .on_click(move |_, window, cx| {
+                    if let Some(view) = weak.upgrade() {
+                        view.update(cx, |view, cx| {
+                            view.insert_primitive(name_for_click.clone(), window, cx);
+                        });
+                    }
+                })
+                // Issue #91: the row is a GPUI in-window drag source
+                // carrying the primitive kind name; the canvas region is
+                // the drop target (CanvasView::handle_primitive_drop). A
+                // plain click never moves beyond the drag threshold, so
+                // on_click above still fires; GPUI suppresses the click
+                // when a drag actually starts.
+                .on_drag(
+                    name_for_drag,
+                    |name: &String, _offset, _window, cx: &mut App| {
+                        cx.new(|_| PrimitiveDragPreview { name: name.clone() })
+                    },
+                )
+                .child(Label::new(name.clone()));
+            // Register the row for UI tests (inert without the
+            // `test-support` feature: a no-op passthrough).
+            list = list.child(row.test_support());
         }
         div()
             .flex()
@@ -1313,6 +1360,23 @@ mod tests {
     #[test]
     fn filter_primitives_no_match_returns_empty() {
         assert!(filter_primitives("xyz_nonexistent").is_empty());
+    }
+
+    /// Issue #91: the row element id is derived from the kind name, so
+    /// every vocabulary primitive gets a distinct, deterministic id the
+    /// drag source and UI tests can address.
+    #[test]
+    fn primitive_row_element_id_is_derived_from_the_kind_name() {
+        assert_eq!(primitive_row_element_id("button"), "primitive-row-button");
+        assert_eq!(
+            primitive_row_element_id("text_input"),
+            "primitive-row-text_input"
+        );
+        let ids: std::collections::HashSet<String> = PRIMITIVE_VOCABULARY
+            .iter()
+            .map(|name| primitive_row_element_id(name))
+            .collect();
+        assert_eq!(ids.len(), PRIMITIVE_VOCABULARY.len());
     }
 
     #[test]

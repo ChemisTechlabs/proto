@@ -876,6 +876,8 @@ mod tests {
         use gpui_kit::test::TestWindowExt as _;
         use gpui_kit::{AppContext as _, TestAppContext, WindowOptions};
 
+        use crate::canvas::{drop_reference, screen_to_board_via_reference};
+
         use crate::loader::load_project;
 
         fn example_dir(name: &str) -> PathBuf {
@@ -1477,6 +1479,269 @@ mod tests {
             assert!(
                 crate::validate::validate_workspace(&workspace).is_empty(),
                 "the workspace with the inserted primitive validates"
+            );
+
+            cx.update_window(handle, |_, _, cx| {
+                view.update(cx, |v, _| {
+                    v.live_hub.take();
+                    v.store.take();
+                });
+            })
+            .unwrap();
+        }
+
+        /// Issue #91: dragging a primitive from the Primitives panel to
+        /// empty board space inserts a new frame + placement at the drop
+        /// position and persists both to the Store. The drag runs through
+        /// GPUI's native in-window drag and drop — the panel row is the
+        /// drag source (carrying the kind name), the canvas region the
+        /// drop target — driven by synthetic pointer events.
+        #[gpui_kit::test]
+        async fn drag_drop_primitive_persists_frame_and_placement(cx: &mut TestAppContext) {
+            let (handle, view, store, _dir) = open_fixture_project(cx).await;
+
+            // Settle the board (scroll bounds resolved, home offset
+            // applied, placement screen rects published) and compute the
+            // drag endpoints from live geometry: the panel row center as
+            // the source, a board-background point inside the scroll
+            // viewport (outside every placement rect) as the drop target.
+            let (from, to, expected_position, scale) = cx
+                .update_window(handle, |_, window, cx| {
+                    let mut last_offset = None;
+                    for _ in 0..16 {
+                        window.render_frame(cx);
+                        let offset = view
+                            .read(cx)
+                            .scroll_handle_read("hello.board.json")
+                            .map(|h| h.offset());
+                        let hits_ready = view
+                            .read(cx)
+                            .active_project_state()
+                            .is_some_and(|s| !s.selection_hits.borrow().is_empty());
+                        if hits_ready && offset.is_some() && offset == last_offset {
+                            break;
+                        }
+                        last_offset = offset;
+                    }
+                    window.render_frame(cx);
+
+                    let row = window.find("primitive-row-button");
+                    let from = row.bounds().center();
+
+                    let state = view
+                        .read(cx)
+                        .active_project_state()
+                        .expect("active project");
+                    let hits = state.selection_hits.borrow().clone();
+                    let scroll = view
+                        .read(cx)
+                        .scroll_handle_read("hello.board.json")
+                        .expect("scroll handle");
+                    let bounds = scroll.bounds();
+                    let scale = state.viewports.get_or_default("hello.board.json").scale();
+                    let (_, board) = state
+                        .loaded
+                        .workspace
+                        .boards
+                        .iter()
+                        .find(|(p, _)| p == "hello.board.json")
+                        .expect("hello board");
+
+                    // Board-background point: inside the scroll viewport,
+                    // outside every placement rect, away from the
+                    // bottom-right reset-view button.
+                    let mut drop = None;
+                    'outer: for y_frac in [0.5f32, 0.25, 0.75, 0.1, 0.9] {
+                        for inset in [24f32, 64.0, 128.0] {
+                            let at = gpui_kit::point(
+                                gpui_kit::px(
+                                    bounds.origin.x.as_f32() + bounds.size.width.as_f32() - inset,
+                                ),
+                                gpui_kit::px(
+                                    bounds.origin.y.as_f32() + bounds.size.height.as_f32() * y_frac,
+                                ),
+                            );
+                            let near_reset_button = at.x.as_f32()
+                                > bounds.origin.x.as_f32() + bounds.size.width.as_f32() - 56.0
+                                && at.y.as_f32()
+                                    > bounds.origin.y.as_f32() + bounds.size.height.as_f32() - 56.0;
+                            if bounds.contains(&at)
+                                && !near_reset_button
+                                && hits.iter().all(|(_, r)| !r.contains(&at))
+                            {
+                                drop = Some(at);
+                                break 'outer;
+                            }
+                        }
+                    }
+                    let to = drop.expect("precondition: no board-background point");
+
+                    // The board position the handler must compute for this
+                    // drop point (same pure helpers, so this asserts the
+                    // wiring; the helpers themselves are unit-tested).
+                    let (ref_board_pos, ref_screen_origin) =
+                        drop_reference(&hits, board).expect("reference placement");
+                    let (x, y) = screen_to_board_via_reference(
+                        (to.x.as_f32(), to.y.as_f32()),
+                        ref_board_pos,
+                        ref_screen_origin,
+                        scale,
+                    );
+                    (from, to, (x.round() as i64, y.round() as i64), scale)
+                })
+                .unwrap();
+
+            // The drag itself: native pointer dispatch through GPUI's
+            // drag-and-drop machinery.
+            cx.update_window(handle, |_, window, cx| {
+                window.drag(from, to, cx);
+            })
+            .unwrap();
+
+            // The live bridge delivers the new frame + places edge.
+            flush_until(cx, "the dropped frame to appear", |cx| {
+                cx.update(|cx| {
+                    view.read(cx).active_project_state().is_some_and(|state| {
+                        state
+                            .loaded
+                            .workspace
+                            .frames
+                            .iter()
+                            .any(|(_, f)| f.id.starts_with("button-"))
+                    })
+                })
+            });
+
+            // Persistence is proven by polling the STORE directly until
+            // the async write lands.
+            cx.executor().allow_parking();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let persisted = loop {
+                cx.run_until_parked();
+                let workspace = store
+                    .load_workspace("hello-tabs")
+                    .await
+                    .expect("load workspace");
+                let found = workspace
+                    .boards
+                    .iter()
+                    .find(|(p, _)| p == "hello.board.json")
+                    .and_then(|(_, b)| b.frames.iter().find(|p| p.id.starts_with("button-")))
+                    .map(|p| (p.id.clone(), p.position.x, p.position.y));
+                if let Some(found) = found {
+                    break found;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for the dropped placement to persist in the store"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            assert_eq!(
+                (persisted.1, persisted.2),
+                expected_position,
+                "the drop position persisted"
+            );
+
+            // Wait for the live bridge to deliver the places edge to the
+            // in-memory board (the store write lands before the bridge
+            // processes the event).
+            flush_until(cx, "the dropped placement to appear on the board", |cx| {
+                cx.update(|cx| {
+                    view.read(cx).active_project_state().is_some_and(|state| {
+                        state
+                            .loaded
+                            .workspace
+                            .boards
+                            .iter()
+                            .find(|(p, _)| p == "hello.board.json")
+                            .is_some_and(|(_, b)| b.frames.iter().any(|p| p.id == persisted.0))
+                    })
+                })
+            });
+
+            // Independent of the conversion formula: the dropped placement
+            // must RENDER at the drop point (the canvas engine's own
+            // published screen rect), within the integer-rounding
+            // tolerance of the board position.
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                let state = view.read(cx).active_project_state().expect("active project");
+                let hits = state.selection_hits.borrow().clone();
+                let (_, rect) = hits
+                    .iter()
+                    .find(|(id, _)| id == &persisted.0)
+                    .expect("dropped placement publishes a screen rect");
+                let tolerance = 0.5 * scale + 1.0;
+                let dx = (rect.origin.x.as_f32() - to.x.as_f32()).abs();
+                let dy = (rect.origin.y.as_f32() - to.y.as_f32()).abs();
+                assert!(
+                    dx <= tolerance && dy <= tolerance,
+                    "dropped placement renders at the drop point: rect {rect:?}, drop {to:?}, tolerance {tolerance}"
+                );
+            })
+            .unwrap();
+
+            cx.update_window(handle, |_, _, cx| {
+                view.update(cx, |v, _| {
+                    v.live_hub.take();
+                    v.store.take();
+                });
+            })
+            .unwrap();
+        }
+
+        /// Issue #91 regression: a plain click on a panel row (no pointer
+        /// movement, so no drag starts) still inserts through the click
+        /// path — the drag source must not hijack clicks.
+        #[gpui_kit::test]
+        async fn click_primitive_row_still_inserts(cx: &mut TestAppContext) {
+            let (handle, view, store, _dir) = open_fixture_project(cx).await;
+
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.click("primitive-row-button", cx);
+            })
+            .unwrap();
+
+            flush_until(cx, "the clicked frame to appear", |cx| {
+                cx.update(|cx| {
+                    view.read(cx).active_project_state().is_some_and(|state| {
+                        state
+                            .loaded
+                            .workspace
+                            .frames
+                            .iter()
+                            .any(|(_, f)| f.id.starts_with("button-"))
+                    })
+                })
+            });
+
+            // The store has the frame record and the places edge.
+            let records = store
+                .record_index("hello-tabs")
+                .await
+                .expect("record index");
+            assert!(
+                records
+                    .frames
+                    .iter()
+                    .any(|(_, name)| name.starts_with("button-")),
+                "frame record exists in the store"
+            );
+            let workspace = store
+                .load_workspace("hello-tabs")
+                .await
+                .expect("load workspace");
+            let board = workspace
+                .boards
+                .iter()
+                .find(|(p, _)| p == "hello.board.json")
+                .map(|(_, b)| b)
+                .expect("hello board");
+            assert!(
+                board.frames.iter().any(|p| p.id.starts_with("button-")),
+                "placement edge exists on the board"
             );
 
             cx.update_window(handle, |_, _, cx| {
