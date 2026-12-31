@@ -853,6 +853,22 @@ pub(crate) fn add_child_to_node(
     false
 }
 
+/// Issue #89: find a node by id in a frame tree and replace its props.
+/// Returns `true` when the node was found, `false` when the id does not
+/// exist in the tree. Pure and unit-testable.
+pub(crate) fn set_node_props(node: &mut crate::Node, target_id: &str, props: crate::Props) -> bool {
+    if node.id == target_id {
+        node.props = props;
+        return true;
+    }
+    for existing in node.children.iter_mut() {
+        if set_node_props(existing, target_id, props.clone()) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Issue #33: the raw plan path of the IR node carrying `id` within a
 /// frame tree — the id path joined from the root (e.g.
 /// `root/content/hello-text`). Content nodes keep this raw path as
@@ -1744,6 +1760,12 @@ pub struct CanvasView {
     /// ancestors (this view included), so both re-render each driven
     /// frame. Weak so the panel's lifetime stays owned by the dock area.
     profiling_panel: WeakEntity<panels::CanvasPanel>,
+    /// Issue #89: the inspector edit rejection (validation or persist
+    /// failure) the Inspector panel renders inline under the offending
+    /// field. `None` when the last edit applied cleanly. Scoped to the
+    /// subject it belongs to, so a stale error never renders under
+    /// another selection's same-named field.
+    pub(crate) inspector_error: Option<panels::InspectorError>,
 }
 
 /// Map one component-tree model row to a gpui-kit tree item, applying the
@@ -1989,6 +2011,7 @@ impl CanvasView {
             test_legacy_home_init: false,
             live_probe: std::rc::Rc::new(custom_canvas::LiveFrameProbe::new()),
             profiling_panel,
+            inspector_error: None,
         };
         // Dev/test entry point (Phase 3b-2): when the [`AUTO_OPEN_ENV`]
         // environment variable is set, its directory is ingested into the
@@ -3338,6 +3361,56 @@ impl CanvasView {
         }
     }
 
+    /// Issue #89: optimistic local apply of a node-prop mutation: replace
+    /// the node's props in the in-memory workspace frame so the next
+    /// render — and any follow-up edit — builds on the edited content
+    /// immediately (without this, two rapid edits would each clone the
+    /// stale frame and the later save would clobber the earlier one).
+    /// Invalidates exactly like the live bridge's frame-change apply;
+    /// idempotent: the bridge's own delivery re-applies the same frame.
+    /// Roll back by re-applying with the previous props.
+    fn apply_node_props_optimistic(
+        state: &mut ProjectState,
+        frame_key: &str,
+        node_id: &str,
+        props: &crate::Props,
+    ) {
+        if let Some((_, frame)) = state
+            .loaded
+            .workspace
+            .frames
+            .iter_mut()
+            .find(|(k, _)| k == frame_key)
+        {
+            set_node_props(&mut frame.root, node_id, props.clone());
+        }
+        // Part of the tree sync key; bumping mirrors the bridge.
+        state.content_revision += 1;
+        let Some(db) = state.db.as_mut() else {
+            return;
+        };
+        let frame_rid = db.index.frame_rid(frame_key).map(str::to_owned);
+        // The placements instantiating this frame repaint with the new
+        // content, exactly like the bridge's frame-change apply.
+        let mut edge_rids = Vec::new();
+        for (board_key, board) in &state.loaded.workspace.boards {
+            for placement in &board.frames {
+                if placement.frame == frame_key
+                    && let Some(edge_rid) = db.index.edge_rid(board_key, &placement.id)
+                {
+                    edge_rids.push(edge_rid.to_string());
+                }
+            }
+        }
+        let mut cache = db.cache.borrow_mut();
+        for edge_rid in edge_rids {
+            cache.invalidate_geometry(&edge_rid);
+        }
+        if let Some(frame_rid) = frame_rid {
+            cache.invalidate_plan(&frame_rid);
+        }
+    }
+
     fn commit_placement_move(
         &mut self,
         drag: DragState,
@@ -3475,6 +3548,364 @@ impl CanvasView {
             return panels::InspectorSubject::None;
         };
         panels::inspector_subject(selection.as_ref(), &state.loaded.workspace, board)
+    }
+
+    /// Issue #89: record an inspector edit rejection and repaint so the
+    /// Inspector panel renders it inline under the offending field.
+    fn reject_inspector_edit(&mut self, error: panels::InspectorError, cx: &mut Context<Self>) {
+        self.inspector_error = Some(error);
+        cx.notify();
+    }
+
+    /// Issue #89: apply an inspector placement-position edit. Parses the
+    /// edited text (whole pixels); a parse failure sets the inline error
+    /// and persists nothing. A valid edit applies optimistically and
+    /// persists via `Store::relate_place` with rollback on failure —
+    /// mirroring [`CanvasView::commit_placement_move`]. Runs on
+    /// `cx.spawn` (no window handle needed) so the Inspector panel can
+    /// submit from an input subscription.
+    pub(crate) fn update_placement_position(
+        &mut self,
+        placement_id: &str,
+        axis: panels::PositionAxis,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
+        let value = match panels::parse_position_input(&text) {
+            Ok(value) => value,
+            Err(message) => {
+                self.reject_inspector_edit(
+                    panels::InspectorError::placement(placement_id, axis, message),
+                    cx,
+                );
+                return;
+            }
+        };
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        let Some(key) = self.active_project.clone() else {
+            return;
+        };
+        let placement_id = placement_id.to_string();
+        let prepared = {
+            let Some(state) = self.active_project_state() else {
+                return;
+            };
+            let Some(db) = state.db.as_ref() else {
+                return;
+            };
+            let project_name = db.name.clone();
+            let Some(board_path) = state.tabs.active_path().map(str::to_string) else {
+                return;
+            };
+            let Some((_, board)) = state
+                .loaded
+                .workspace
+                .boards
+                .iter()
+                .find(|(p, _)| p == &board_path)
+            else {
+                return;
+            };
+            let board_name = board.meta.id.clone();
+            let Some(placement) = board.frames.iter().find(|p| p.id == placement_id) else {
+                return;
+            };
+            let frame_key = placement.frame.clone();
+            let previous = placement.clone();
+            let mut updated = placement.clone();
+            match axis {
+                panels::PositionAxis::X => updated.position.x = value,
+                panels::PositionAxis::Y => updated.position.y = value,
+            }
+            (
+                project_name,
+                board_name,
+                board_path,
+                frame_key,
+                previous,
+                updated,
+            )
+        };
+        let (project_name, board_name, board_path, frame_key, previous, updated) = prepared;
+        // Optimistic state: apply locally now so the canvas shows the
+        // definitive position immediately; roll back if the DB write
+        // fails.
+        if let Some(state) = self.active_project_state_mut() {
+            Self::apply_placement_optimistic(state, &board_path, &updated);
+        }
+        self.inspector_error = None;
+        cx.notify();
+        // Placements live as `places` graph edges, not in the board body.
+        // Persist via relate_place (upsert by edge name), resolving
+        // record ids through the project's record index.
+        cx.spawn(async move |this, cx| {
+            let store2 = store.clone();
+            let task = store.runtime().spawn(async move {
+                let records = store2.record_index(&project_name).await?;
+                let board_rid = records
+                    .boards
+                    .iter()
+                    .find(|(_, name)| name == &board_name)
+                    .map(|(rid, _)| rid.clone())
+                    .ok_or_else(|| crate::storage::StorageError::Data {
+                        message: format!("board `{board_name}` not found"),
+                    })?;
+                let frame_name = frame_key
+                    .strip_suffix(".frame.json")
+                    .unwrap_or(&frame_key)
+                    .to_string();
+                let frame_rid = records
+                    .frames
+                    .iter()
+                    .find(|(_, name)| name == &frame_name)
+                    .map(|(rid, _)| rid.clone())
+                    .ok_or_else(|| crate::storage::StorageError::Data {
+                        message: format!("frame `{frame_name}` not found"),
+                    })?;
+                store2.relate_place(&board_rid, &frame_rid, &updated).await
+            });
+            let result = task.await;
+            let _ = cx.update(|app| {
+                if let Err(e) = result {
+                    eprintln!("proto: failed to update placement position: {e}");
+                    // Roll back the optimistic local apply.
+                    let _ = this.update(app, |v, vcx| {
+                        if let Some(state) = v.projects.get_mut(&key) {
+                            Self::apply_placement_optimistic(state, &board_path, &previous);
+                        }
+                        v.inspector_error = Some(panels::InspectorError::placement(
+                            &placement_id,
+                            axis,
+                            format!("failed to persist: {e}"),
+                        ));
+                        vcx.notify();
+                    });
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Issue #89: apply an inspector node-prop edit. Validates the edited
+    /// text against the node's contract — the typed primitive-props serde
+    /// round-trip for primitives, the component's `props_schema` for
+    /// component instances — and persists valid edits via
+    /// `Store::save_frame` (clone-mutate-save, the
+    /// [`CanvasView::insert_primitive`] pattern; the live bridge repaints
+    /// when the write lands). Rejections set the inline error and persist
+    /// nothing.
+    pub(crate) fn update_node_prop(
+        &mut self,
+        placement_id: &str,
+        node_id: &str,
+        prop: &str,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        // Resolve the edit target and its validation contract from the
+        // active project state.
+        let resolved = {
+            let Some(state) = self.active_project_state() else {
+                return;
+            };
+            let Some(db) = state.db.as_ref() else {
+                return;
+            };
+            let project_name = db.name.clone();
+            let Some(board_path) = state.tabs.active_path().map(str::to_string) else {
+                return;
+            };
+            let placement = state
+                .loaded
+                .workspace
+                .boards
+                .iter()
+                .find(|(p, _)| p == &board_path)
+                .and_then(|(_, board)| board.frames.iter().find(|p| p.id == placement_id));
+            let frame = placement.and_then(|p| {
+                state
+                    .loaded
+                    .workspace
+                    .frames
+                    .iter()
+                    .find(|(key, _)| key == &p.frame)
+                    .map(|(_, frame)| frame)
+            });
+            match (placement, frame) {
+                (Some(placement), Some(frame)) => match panels::find_node(&frame.root, node_id) {
+                    Some(node) => {
+                        let schema =
+                            panels::component_schema(frame, &state.loaded.workspace, &node.kind)
+                                .cloned();
+                        let field = panels::node_prop_fields(node, schema.as_ref())
+                            .into_iter()
+                            .find(|f| f.name == prop);
+                        Ok((
+                            project_name,
+                            placement.frame.clone(),
+                            frame.clone(),
+                            node.clone(),
+                            schema,
+                            field,
+                        ))
+                    }
+                    None => Err(format!(
+                        "node `{node_id}` not found in the placement's frame"
+                    )),
+                },
+                _ => Err(format!("placement `{placement_id}` or its frame not found")),
+            }
+        };
+        let (project_name, frame_key, frame, node, schema, field) = match resolved {
+            Ok(resolved) => resolved,
+            Err(message) => {
+                self.reject_inspector_edit(
+                    panels::InspectorError::node_prop(placement_id, node_id, prop, message),
+                    cx,
+                );
+                return;
+            }
+        };
+        let Some(field) = field else {
+            self.reject_inspector_edit(
+                panels::InspectorError::node_prop(
+                    placement_id,
+                    node_id,
+                    prop,
+                    format!("prop `{prop}` not found on node `{node_id}`"),
+                ),
+                cx,
+            );
+            return;
+        };
+        if field.kind == panels::FieldKind::ReadOnly {
+            self.reject_inspector_edit(
+                panels::InspectorError::node_prop(
+                    placement_id,
+                    node_id,
+                    prop,
+                    format!("prop `{prop}` is read-only in the inspector"),
+                ),
+                cx,
+            );
+            return;
+        }
+        let value = match panels::parse_field_input(field.kind, &text) {
+            Ok(value) => value,
+            Err(message) => {
+                self.reject_inspector_edit(
+                    panels::InspectorError::node_prop(placement_id, node_id, prop, message),
+                    cx,
+                );
+                return;
+            }
+        };
+        // Validate + build the new props per the node's contract.
+        let updated_props = match &node.props {
+            crate::Props::Primitive(_) => {
+                match panels::apply_primitive_prop_edit(&node.props, prop, &value) {
+                    Ok(props) => props,
+                    Err(message) => {
+                        self.reject_inspector_edit(
+                            panels::InspectorError::node_prop(placement_id, node_id, prop, message),
+                            cx,
+                        );
+                        return;
+                    }
+                }
+            }
+            crate::Props::Component(map) => {
+                let Some(schema) = schema else {
+                    self.reject_inspector_edit(
+                        panels::InspectorError::node_prop(
+                            placement_id,
+                            node_id,
+                            prop,
+                            format!(
+                                "component `{}` not found: cannot validate the edit",
+                                node.kind
+                            ),
+                        ),
+                        cx,
+                    );
+                    return;
+                };
+                if let Err(message) =
+                    panels::check_component_prop(&schema, &node.kind, prop, &value)
+                {
+                    self.reject_inspector_edit(
+                        panels::InspectorError::node_prop(placement_id, node_id, prop, message),
+                        cx,
+                    );
+                    return;
+                }
+                let mut map = map.clone();
+                map.insert(prop.to_string(), value);
+                crate::Props::Component(map)
+            }
+        };
+        // Clone-mutate-save: persist the owning frame; the live bridge
+        // repaints when the write lands.
+        let mut updated_frame = frame.clone();
+        if !set_node_props(&mut updated_frame.root, node_id, updated_props.clone()) {
+            self.reject_inspector_edit(
+                panels::InspectorError::node_prop(
+                    placement_id,
+                    node_id,
+                    prop,
+                    format!("node `{node_id}` not found in the placement's frame"),
+                ),
+                cx,
+            );
+            return;
+        }
+        // Optimistic local apply so the canvas and any follow-up edit
+        // build on the new content immediately; roll back if the DB
+        // write fails.
+        let previous_props = node.props.clone();
+        if let Some(state) = self.active_project_state_mut() {
+            Self::apply_node_props_optimistic(state, &frame_key, node_id, &updated_props);
+        }
+        self.inspector_error = None;
+        cx.notify();
+        let placement_id = placement_id.to_string();
+        let node_id = node_id.to_string();
+        let prop = prop.to_string();
+        cx.spawn(async move |this, cx| {
+            let store2 = store.clone();
+            let task = store
+                .runtime()
+                .spawn(async move { store2.save_frame(&project_name, &updated_frame).await });
+            let result = task.await;
+            let _ = cx.update(|app| {
+                if let Err(e) = result {
+                    eprintln!("proto: failed to save prop edit: {e}");
+                    let _ = this.update(app, |v, vcx| {
+                        if let Some(state) = v.active_project_state_mut() {
+                            Self::apply_node_props_optimistic(
+                                state,
+                                &frame_key,
+                                &node_id,
+                                &previous_props,
+                            );
+                        }
+                        v.inspector_error = Some(panels::InspectorError::node_prop(
+                            &placement_id,
+                            &node_id,
+                            &prop,
+                            format!("failed to persist: {e}"),
+                        ));
+                        vcx.notify();
+                    });
+                }
+            });
+        })
+        .detach();
     }
 
     /// Issue #90/#91: insert a primitive into the active board. Creates
@@ -4504,6 +4935,9 @@ impl CanvasView {
         // never repainted the canvas, so the selection highlight (and the
         // resize handles) never appeared.
         if changed {
+            // Issue #89: a new selection drops the previous subject's
+            // inline edit error.
+            self.inspector_error = None;
             cx.notify();
         }
     }
@@ -5394,6 +5828,32 @@ mod tests {
             build_primitive_node("new3", "text", None),
         ));
         assert_eq!(root.children.len(), before);
+    }
+
+    /// Issue #89: set_node_props replaces the props of the node carrying
+    /// the target id at any depth and leaves everything else untouched.
+    #[test]
+    fn set_node_props_replaces_props_at_any_depth() {
+        let mut root = build_primitive_node("root", "container", None);
+        let mut child = build_primitive_node("child", "container", None);
+        child
+            .children
+            .push(build_primitive_node("grandchild", "text", None));
+        root.children.push(child);
+
+        let props: crate::Props = serde_json::from_str(r#"{"text": {"content": "Hi"}}"#).unwrap();
+        // Replace at depth 2.
+        assert!(set_node_props(&mut root, "grandchild", props.clone()));
+        assert_eq!(root.children[0].children[0].props, props);
+        // The root and the middle node keep their (empty) props.
+        assert_eq!(root.props, crate::Props::default());
+        assert_eq!(root.children[0].props, crate::Props::default());
+        // Replace at the root.
+        assert!(set_node_props(&mut root, "root", crate::Props::default()));
+        // Missing id returns false and changes nothing.
+        let before = root.clone();
+        assert!(!set_node_props(&mut root, "nonexistent", props));
+        assert_eq!(root, before);
     }
 
     /// Issue #33: find_node_path returns the id path joined from the

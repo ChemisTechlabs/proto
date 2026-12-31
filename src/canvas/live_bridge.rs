@@ -1339,10 +1339,26 @@ mod tests {
             Arc<Store>,
             tempfile::TempDir,
         ) {
+            open_fixture_project_named(cx, "hello_tabs_proto", "hello-tabs").await
+        }
+
+        /// The named-fixture form of [`open_fixture_project`]: ingest
+        /// `examples/<example>` into a temp store and open project
+        /// `<project>` from the DB.
+        async fn open_fixture_project_named(
+            cx: &mut TestAppContext,
+            example: &str,
+            project: &str,
+        ) -> (
+            gpui_kit::AnyWindowHandle,
+            gpui_kit::Entity<CanvasView>,
+            Arc<Store>,
+            tempfile::TempDir,
+        ) {
             cx.executor().allow_parking();
             let store_dir = tempfile::tempdir().unwrap();
             let store = Arc::new(Store::open(store_dir.path()).await.expect("open store"));
-            let ws = load_project(&example_dir("hello_tabs_proto")).expect("load fixture");
+            let ws = load_project(&example_dir(example)).expect("load fixture");
             let store2 = store.clone();
             let task = store
                 .runtime()
@@ -1351,6 +1367,7 @@ mod tests {
 
             cx.update(gpui_kit::init);
             let hub = Arc::new(LiveHub::new(&store));
+            let project = project.to_string();
             let (handle, view) = cx
                 .update(|cx| {
                     let store = store.clone();
@@ -1385,7 +1402,7 @@ mod tests {
 
             cx.update_window(handle, |_, window, cx| {
                 view.update(cx, |v, vcx| {
-                    v.ensure_store(window, vcx, PendingStoreOp::Open("hello-tabs".to_string()))
+                    v.ensure_store(window, vcx, PendingStoreOp::Open(project.clone()))
                 });
             })
             .unwrap();
@@ -1658,6 +1675,491 @@ mod tests {
                 }),
                 "viewport override persisted"
             );
+
+            cx.update_window(handle, |_, _, cx| {
+                view.update(cx, |v, _| {
+                    v.live_hub.take();
+                    v.store.take();
+                });
+            })
+            .unwrap();
+        }
+
+        /// Issue #89: an invalid inspector position edit shows the inline
+        /// error and persists nothing; a valid edit applies optimistically
+        /// and persists through relate_place. Persistence is proven by
+        /// polling the STORE directly (the optimistic apply satisfies any
+        /// workspace-based condition instantly).
+        #[gpui_kit::test]
+        async fn inspector_position_edit_rejects_invalid_and_persists_valid(
+            cx: &mut TestAppContext,
+        ) {
+            let (handle, view, store, _dir) = open_fixture_project(cx).await;
+
+            // Invalid input: inline error, no optimistic apply, no write.
+            cx.update_window(handle, |_, _, cx| {
+                view.update(cx, |v, vcx| {
+                    v.update_placement_position(
+                        "hello-mobile",
+                        crate::canvas::panels::PositionAxis::X,
+                        "abc".to_string(),
+                        vcx,
+                    );
+                });
+            })
+            .unwrap();
+            cx.update(|cx| {
+                let view = view.read(cx);
+                let error = view.inspector_error.as_ref().expect("inline error");
+                assert_eq!(error.subject, "placement/hello-mobile");
+                assert_eq!(error.field, "x");
+                assert!(error.message.contains("abc"), "got: {}", error.message);
+                // The workspace position is untouched (no optimistic apply).
+                let state = view.active_project_state().expect("active project");
+                let position = state
+                    .loaded
+                    .workspace
+                    .boards
+                    .iter()
+                    .find(|(p, _)| p == "hello.board.json")
+                    .and_then(|(_, b)| b.frames.iter().find(|p| p.id == "hello-mobile"))
+                    .map(|p| (p.position.x, p.position.y));
+                assert_eq!(position, Some((0, 0)), "invalid edit changed nothing");
+            });
+
+            // Nothing reaches the store either: give the (never-spawned)
+            // write every chance to land, then read the store.
+            cx.executor().allow_parking();
+            for _ in 0..25 {
+                cx.run_until_parked();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let workspace = store
+                .load_workspace("hello-tabs")
+                .await
+                .expect("load workspace");
+            let position = workspace
+                .boards
+                .iter()
+                .find(|(p, _)| p == "hello.board.json")
+                .and_then(|(_, b)| b.frames.iter().find(|p| p.id == "hello-mobile"))
+                .map(|p| (p.position.x, p.position.y));
+            assert_eq!(position, Some((0, 0)), "invalid edit persisted nothing");
+
+            // Valid input: optimistic apply now, store write lands async.
+            cx.update_window(handle, |_, _, cx| {
+                view.update(cx, |v, vcx| {
+                    v.update_placement_position(
+                        "hello-mobile",
+                        crate::canvas::panels::PositionAxis::X,
+                        "120".to_string(),
+                        vcx,
+                    );
+                });
+            })
+            .unwrap();
+            cx.update(|cx| {
+                let view = view.read(cx);
+                assert!(
+                    view.inspector_error.is_none(),
+                    "valid edit clears the error"
+                );
+                let state = view.active_project_state().expect("active project");
+                let position = state
+                    .loaded
+                    .workspace
+                    .boards
+                    .iter()
+                    .find(|(p, _)| p == "hello.board.json")
+                    .and_then(|(_, b)| b.frames.iter().find(|p| p.id == "hello-mobile"))
+                    .map(|p| (p.position.x, p.position.y));
+                assert_eq!(position, Some((120, 0)), "optimistic apply landed");
+            });
+
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let persisted = loop {
+                cx.run_until_parked();
+                let workspace = store
+                    .load_workspace("hello-tabs")
+                    .await
+                    .expect("load workspace");
+                let pos = workspace
+                    .boards
+                    .iter()
+                    .find(|(p, _)| p == "hello.board.json")
+                    .and_then(|(_, b)| b.frames.iter().find(|p| p.id == "hello-mobile"))
+                    .map(|p| (p.position.x, p.position.y));
+                if pos == Some((120, 0)) {
+                    break pos;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for the inspector position edit to persist"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            assert_eq!(persisted, Some((120, 0)), "position persisted");
+
+            cx.update_window(handle, |_, _, cx| {
+                view.update(cx, |v, _| {
+                    v.live_hub.take();
+                    v.store.take();
+                });
+            })
+            .unwrap();
+        }
+
+        /// Issue #89: a primitive node-prop edit validates against the typed
+        /// props contract (a token ref must stay a `$...` ref) and persists
+        /// valid edits through save_frame.
+        #[gpui_kit::test]
+        async fn inspector_primitive_prop_edit_rejects_invalid_and_persists_valid(
+            cx: &mut TestAppContext,
+        ) {
+            let (handle, view, store, _dir) = open_fixture_project(cx).await;
+
+            // Invalid: `size` is a token ref; "bogus" violates the contract.
+            cx.update_window(handle, |_, _, cx| {
+                view.update(cx, |v, vcx| {
+                    v.update_node_prop(
+                        "hello-mobile",
+                        "hello-text",
+                        "size",
+                        "bogus".to_string(),
+                        vcx,
+                    );
+                });
+            })
+            .unwrap();
+            cx.update(|cx| {
+                let view = view.read(cx);
+                let error = view.inspector_error.as_ref().expect("inline error");
+                assert_eq!(error.subject, "node/hello-mobile/hello-text");
+                assert_eq!(error.field, "size");
+                assert!(
+                    error.message.contains("token reference"),
+                    "got: {}",
+                    error.message
+                );
+            });
+
+            // Nothing persists.
+            cx.executor().allow_parking();
+            for _ in 0..25 {
+                cx.run_until_parked();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let workspace = store
+                .load_workspace("hello-tabs")
+                .await
+                .expect("load workspace");
+            let size = hello_text_size(&workspace);
+            assert_eq!(
+                size.as_deref(),
+                Some("$text.xl"),
+                "invalid edit persisted nothing"
+            );
+
+            // Valid: `content` is a plain string prop.
+            cx.update_window(handle, |_, _, cx| {
+                view.update(cx, |v, vcx| {
+                    v.update_node_prop(
+                        "hello-mobile",
+                        "hello-text",
+                        "content",
+                        "Hello, proto!".to_string(),
+                        vcx,
+                    );
+                });
+            })
+            .unwrap();
+            cx.update(|cx| {
+                assert!(
+                    view.read(cx).inspector_error.is_none(),
+                    "valid edit clears the error"
+                );
+            });
+
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let persisted = loop {
+                cx.run_until_parked();
+                let workspace = store
+                    .load_workspace("hello-tabs")
+                    .await
+                    .expect("load workspace");
+                let content = hello_text_content(&workspace);
+                if content.as_deref() == Some("Hello, proto!") {
+                    break content;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for the inspector prop edit to persist"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            assert_eq!(persisted.as_deref(), Some("Hello, proto!"));
+
+            cx.update_window(handle, |_, _, cx| {
+                view.update(cx, |v, _| {
+                    v.live_hub.take();
+                    v.store.take();
+                });
+            })
+            .unwrap();
+        }
+
+        /// Issue #89: a component-instance prop edit validates against the
+        /// component's props_schema (frame-local registry) and persists
+        /// valid edits through save_frame.
+        #[gpui_kit::test]
+        async fn inspector_component_prop_edit_rejects_invalid_and_persists_valid(
+            cx: &mut TestAppContext,
+        ) {
+            let (handle, view, store, _dir) =
+                open_fixture_project_named(cx, "component_catalog_proto", "component-catalog")
+                    .await;
+
+            // Invalid: `dot` is a bool prop; "maybe" is not a boolean.
+            cx.update_window(handle, |_, _, cx| {
+                view.update(cx, |v, vcx| {
+                    v.update_node_prop(
+                        "catalog-desktop",
+                        "topbar-badge",
+                        "dot",
+                        "maybe".to_string(),
+                        vcx,
+                    );
+                });
+            })
+            .unwrap();
+            cx.update(|cx| {
+                let view = view.read(cx);
+                let error = view.inspector_error.as_ref().expect("inline error");
+                assert_eq!(error.subject, "node/catalog-desktop/topbar-badge");
+                assert_eq!(error.field, "dot");
+                assert!(error.message.contains("boolean"), "got: {}", error.message);
+            });
+
+            // Nothing persists.
+            cx.executor().allow_parking();
+            for _ in 0..25 {
+                cx.run_until_parked();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let workspace = store
+                .load_workspace("component-catalog")
+                .await
+                .expect("load workspace");
+            let dot = badge_prop(&workspace, "dot");
+            assert_eq!(
+                dot,
+                Some(crate::IrValue::Bool(false)),
+                "invalid edit persisted nothing"
+            );
+
+            // Valid: `label` is a string prop. The two valid edits are
+            // sequenced with a store poll between them: each save writes
+            // the WHOLE frame, so two in-flight writes could land out of
+            // order (a known last-writer-wins limitation of the
+            // clone-mutate-save pattern, same as insert_primitive).
+            cx.update_window(handle, |_, _, cx| {
+                view.update(cx, |v, vcx| {
+                    v.update_node_prop(
+                        "catalog-desktop",
+                        "topbar-badge",
+                        "label",
+                        "Updated badge".to_string(),
+                        vcx,
+                    );
+                });
+            })
+            .unwrap();
+            cx.update(|cx| {
+                assert!(
+                    view.read(cx).inspector_error.is_none(),
+                    "valid edit clears the error"
+                );
+            });
+
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                cx.run_until_parked();
+                let workspace = store
+                    .load_workspace("component-catalog")
+                    .await
+                    .expect("load workspace");
+                if badge_prop(&workspace, "label")
+                    == Some(crate::IrValue::Str("Updated badge".into()))
+                {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for the inspector label edit to persist"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+
+            // Valid: `dot` accepts "true" (bool schema entry).
+            cx.update_window(handle, |_, _, cx| {
+                view.update(cx, |v, vcx| {
+                    v.update_node_prop(
+                        "catalog-desktop",
+                        "topbar-badge",
+                        "dot",
+                        "true".to_string(),
+                        vcx,
+                    );
+                });
+            })
+            .unwrap();
+
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let persisted = loop {
+                cx.run_until_parked();
+                let workspace = store
+                    .load_workspace("component-catalog")
+                    .await
+                    .expect("load workspace");
+                let label = badge_prop(&workspace, "label");
+                let dot = badge_prop(&workspace, "dot");
+                if label == Some(crate::IrValue::Str("Updated badge".into()))
+                    && dot == Some(crate::IrValue::Bool(true))
+                {
+                    break (label, dot);
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for the inspector component prop edits to persist"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            assert_eq!(
+                persisted.0,
+                Some(crate::IrValue::Str("Updated badge".into())),
+                "the first edit survives the second save"
+            );
+            assert_eq!(persisted.1, Some(crate::IrValue::Bool(true)));
+
+            cx.update_window(handle, |_, _, cx| {
+                view.update(cx, |v, _| {
+                    v.live_hub.take();
+                    v.store.take();
+                });
+            })
+            .unwrap();
+        }
+
+        /// The `hello-text` node's `content` prop in the hello frame.
+        fn hello_text_content(workspace: &crate::Workspace) -> Option<String> {
+            let (_, frame) = workspace
+                .frames
+                .iter()
+                .find(|(key, _)| key == "hello.frame.json")?;
+            let node = crate::canvas::panels::find_node(&frame.root, "hello-text")?;
+            let crate::Props::Primitive(crate::PrimitiveProps::Text(text)) = &node.props else {
+                return None;
+            };
+            match &text.content {
+                crate::Prop::Value(content) => Some(content.clone()),
+                _ => None,
+            }
+        }
+
+        /// The `hello-text` node's `size` token ref in the hello frame.
+        fn hello_text_size(workspace: &crate::Workspace) -> Option<String> {
+            let (_, frame) = workspace
+                .frames
+                .iter()
+                .find(|(key, _)| key == "hello.frame.json")?;
+            let node = crate::canvas::panels::find_node(&frame.root, "hello-text")?;
+            let crate::Props::Primitive(crate::PrimitiveProps::Text(text)) = &node.props else {
+                return None;
+            };
+            match &text.size {
+                Some(crate::Prop::Value(token)) => Some(token.as_str().to_string()),
+                _ => None,
+            }
+        }
+
+        /// One prop of the `topbar-badge` component instance in the catalog
+        /// frame.
+        fn badge_prop(workspace: &crate::Workspace, name: &str) -> Option<crate::IrValue> {
+            let (_, frame) = workspace
+                .frames
+                .iter()
+                .find(|(key, _)| key == "catalog.frame.json")?;
+            let node = crate::canvas::panels::find_node(&frame.root, "topbar-badge")?;
+            let crate::Props::Component(map) = &node.props else {
+                return None;
+            };
+            map.get(name).cloned()
+        }
+
+        /// Issue #89: the Inspector panel renders the editable fields of
+        /// the selected subject without panicking — a placement selection
+        /// renders the x/y inputs, a node selection renders the prop
+        /// inputs (the InputState entities are created lazily on first
+        /// render). Smoke test for the panel render path; the edit
+        /// behavior itself is proven by the tests above.
+        #[gpui_kit::test]
+        async fn inspector_panel_renders_editable_fields_for_selection(cx: &mut TestAppContext) {
+            let (handle, view, _store, _dir) = open_fixture_project(cx).await;
+
+            cx.update_window(handle, |_, window, cx| {
+                // Placement selection: x/y position inputs render.
+                view.update(cx, |v, vcx| {
+                    if let Some(state) = v.active_project_state_mut() {
+                        state
+                            .tree
+                            .entry("hello.board.json".to_string())
+                            .or_default()
+                            .selection = Some(crate::canvas::tree_model::SelectionId::Placement(
+                            "hello-mobile".into(),
+                        ));
+                    }
+                    vcx.notify();
+                });
+                window.render_frame(cx);
+                {
+                    let subject = view.read(cx).inspector_subject();
+                    assert!(
+                        matches!(
+                            subject,
+                            crate::canvas::panels::InspectorSubject::Placement { .. }
+                        ),
+                        "got: {subject:?}"
+                    );
+                }
+
+                // Node selection: the prop inputs render.
+                view.update(cx, |v, vcx| {
+                    if let Some(state) = v.active_project_state_mut() {
+                        state
+                            .tree
+                            .entry("hello.board.json".to_string())
+                            .or_default()
+                            .selection = Some(crate::canvas::tree_model::SelectionId::Node {
+                            placement: "hello-mobile".into(),
+                            node: "hello-text".into(),
+                        });
+                    }
+                    vcx.notify();
+                });
+                window.render_frame(cx);
+                {
+                    let subject = view.read(cx).inspector_subject();
+                    let crate::canvas::panels::InspectorSubject::Node { props, .. } = subject
+                    else {
+                        panic!("expected a node subject, got {subject:?}");
+                    };
+                    assert!(props.iter().any(|f| f.name == "content"), "got: {props:?}");
+                }
+                // Render again: the retained inputs are reused, not
+                // recreated (a second render must not panic either).
+                window.render_frame(cx);
+            })
+            .unwrap();
 
             cx.update_window(handle, |_, _, cx| {
                 view.update(cx, |v, _| {
