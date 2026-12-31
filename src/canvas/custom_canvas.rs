@@ -2991,6 +2991,28 @@ pub struct Probe {
     /// highlight from a node highlight by geometry). Inert in
     /// production (`probe = None`).
     pub last_highlight_rect: Cell<Option<Bounds<Pixels>>>,
+    /// Issue #33: how many selection geometry labels the paint pass
+    /// drew (cumulative; end-to-end coverage for the canvas selection
+    /// overlay). Inert in production (`probe = None`).
+    pub geometry_label_draws: Cell<usize>,
+    /// Issue #33: the text of the most recently drawn geometry label
+    /// (end-to-end coverage of the label content). Inert in production
+    /// (`probe = None`).
+    pub last_geometry_label: RefCell<Option<String>>,
+    /// Issue #33: how many child-bounds outline quads the paint pass
+    /// drew around the selected node's direct children (cumulative).
+    /// Inert in production (`probe = None`).
+    pub child_outline_draws: Cell<usize>,
+    /// Issue #33: how many dashed parent-guide tiles the paint pass
+    /// drew for the selected node (cumulative; tiles, not lines — one
+    /// guide line paints several dash tiles). Inert in production
+    /// (`probe = None`).
+    pub parent_guide_draws: Cell<usize>,
+    /// Issue #86/#33: how many resize handle squares the paint pass
+    /// drew (cumulative; 8 per placement-highlight frame — proves
+    /// placement selections still paint the handles). Inert in
+    /// production (`probe = None`).
+    pub resize_handle_draws: Cell<usize>,
 }
 
 impl Probe {
@@ -4231,27 +4253,53 @@ impl Element for CustomCanvas {
         let selected_path = self.selected_path.clone();
         let selected_node = self.selected_node.clone();
         let highlight_color = self.highlight_color;
+        let shaping_cache = self.shaping_cache.clone();
         window.with_content_mask(Some(mask), |window| {
             paint_tree(window, cx, &mut prepaint.tree, scale, &probe);
             // Issue #84: draw the selection highlight inside the canvas
             // engine, where screen coordinates are exact. Walk the
             // paint tree for the selected node and stroke a 2px
             // screen-space border around its bounds.
-            if let (Some(path), Some(color)) = (&selected_path, highlight_color) {
-                draw_selection_highlight(window, &prepaint.tree, path, color, &probe);
-            }
-            // Issue #33: node-level highlight for sidebar node
-            // selections — a 2px border around the node's own screen
-            // rect, matched hierarchically inside the placement
-            // subtree (no resize handles; those belong to placements).
-            if let (Some((box_path, node_path)), Some(color)) = (&selected_node, highlight_color)
-                && let Some(rect) = find_node_highlight_rect(&prepaint.tree, box_path, node_path)
+            if let (Some(path), Some(color)) = (&selected_path, highlight_color)
+                && let Some(rect) =
+                    draw_selection_highlight(window, &prepaint.tree, path, color, &probe)
             {
-                draw_highlight_border(window, rect, color);
+                // Issue #33(a): placement selections get the geometry
+                // label too — child outlines and parent guides would
+                // duplicate the frame border, so they stay
+                // node-selection-only.
+                let min_y = window.content_mask().bounds.origin.y.as_f32();
+                draw_geometry_label(window, &shaping_cache, &probe, rect, scale, color, min_y);
+            }
+            // Issue #33: node-level selection overlay for sidebar node
+            // selections — the 2px border around the node's own screen
+            // rect (matched hierarchically inside the placement
+            // subtree) plus (a) the geometry label, (b) the child
+            // bounds outlines and (c) the dashed alignment guides to
+            // the parent container.
+            if let (Some((box_path, node_path)), Some(color)) = (&selected_node, highlight_color)
+                && let Some(geometry) =
+                    find_node_selection_geometry(&prepaint.tree, box_path, node_path)
+            {
+                draw_highlight_border(window, geometry.rect, color);
                 if let Some(probe) = &probe {
                     probe.highlight_draws.set(probe.highlight_draws.get() + 1);
-                    probe.last_highlight_rect.set(Some(rect));
+                    probe.last_highlight_rect.set(Some(geometry.rect));
                 }
+                draw_child_outlines(window, &geometry.child_rects, color, &probe);
+                for guide in parent_guide_lines(geometry.rect, geometry.parent_rect) {
+                    draw_dashed_guide(window, guide, color, &probe);
+                }
+                let min_y = window.content_mask().bounds.origin.y.as_f32();
+                draw_geometry_label(
+                    window,
+                    &shaping_cache,
+                    &probe,
+                    geometry.rect,
+                    scale,
+                    color,
+                    min_y,
+                );
             }
         });
         if let (Some(probe), Some(start)) = (&probe, frame_time_start) {
@@ -5589,36 +5637,206 @@ fn draw_highlight_border(window: &mut Window, bounds: Bounds<Pixels>, color: Hsl
 /// the same frame, so the walk is hierarchical: the node path only
 /// matches inside the selected placement's subtree. `None` when the
 /// placement or the node is not in the paint tree (culled or
-/// unresolved). Pure and unit-testable.
+/// unresolved). Pure and unit-testable. Test-only since the paint pass
+/// resolves the full [`NodeSelectionGeometry`] directly.
+#[cfg(test)]
 fn find_node_highlight_rect(
     node: &PaintNode,
     placement_box_path: &str,
     node_path: &str,
 ) -> Option<Bounds<Pixels>> {
-    find_node_highlight_rect_inner(node, placement_box_path, node_path, false)
+    find_node_selection_geometry(node, placement_box_path, node_path).map(|geometry| geometry.rect)
 }
 
-fn find_node_highlight_rect_inner(
+/// Issue #33: the selection overlay geometry of the IR node
+/// `node_path` inside the placement subtree rooted at
+/// `placement_box_path` — the node's own screen rect, its paint-tree
+/// parent's screen rect (the alignment-guide target) and its direct
+/// children's screen rects (the child-bounds outlines). The walk is
+/// hierarchical (the node path only matches inside the selected
+/// placement's subtree, like the test-only `find_node_highlight_rect`);
+/// culled subtrees yield no geometry and culled children yield no
+/// outline rect. Pure and unit-testable.
+struct NodeSelectionGeometry {
+    rect: Bounds<Pixels>,
+    parent_rect: Option<Bounds<Pixels>>,
+    child_rects: Vec<Bounds<Pixels>>,
+}
+
+fn find_node_selection_geometry(
+    node: &PaintNode,
+    placement_box_path: &str,
+    node_path: &str,
+) -> Option<NodeSelectionGeometry> {
+    find_node_selection_geometry_inner(node, placement_box_path, node_path, false, None)
+}
+
+fn find_node_selection_geometry_inner(
     node: &PaintNode,
     placement_box_path: &str,
     node_path: &str,
     inside: bool,
-) -> Option<Bounds<Pixels>> {
+    parent_screen: Option<Bounds<Pixels>>,
+) -> Option<NodeSelectionGeometry> {
     if node.culled {
         return None;
     }
     let inside = inside || node.path == placement_box_path;
     if inside && node.path == node_path {
-        return Some(node.screen);
+        return Some(NodeSelectionGeometry {
+            rect: node.screen,
+            parent_rect: parent_screen,
+            child_rects: node
+                .children
+                .iter()
+                .filter(|child| !child.culled)
+                .map(|child| child.screen)
+                .collect(),
+        });
     }
     for child in &node.children {
-        if let Some(rect) =
-            find_node_highlight_rect_inner(child, placement_box_path, node_path, inside)
-        {
-            return Some(rect);
+        if let Some(geometry) = find_node_selection_geometry_inner(
+            child,
+            placement_box_path,
+            node_path,
+            inside,
+            Some(node.screen),
+        ) {
+            return Some(geometry);
         }
     }
     None
+}
+
+/// Issue #33(a): format one board-logical length for the geometry
+/// label — rounded to a tenth of a unit, with a trailing ".0" stripped
+/// so whole units read as integers. Pure and unit-testable.
+fn format_logical_length(value: f32) -> String {
+    let rounded = (value * 10.0).round() / 10.0;
+    if rounded.fract() == 0.0 {
+        format!("{rounded:.0}")
+    } else {
+        format!("{rounded:.1}")
+    }
+}
+
+/// Issue #33(a): the geometry label text for a selected rect —
+/// "x, y · w × h" in BOARD-LOGICAL units (screen px divided by the
+/// zoom scale). Pure and unit-testable.
+fn geometry_label_text(rect: Bounds<Pixels>, scale: f32) -> String {
+    let scale = if scale > 0.0 { scale } else { 1.0 };
+    let x = rect.origin.x.as_f32() / scale;
+    let y = rect.origin.y.as_f32() / scale;
+    let w = rect.size.width.as_f32() / scale;
+    let h = rect.size.height.as_f32() / scale;
+    format!(
+        "{}, {} · {} × {}",
+        format_logical_length(x),
+        format_logical_length(y),
+        format_logical_length(w),
+        format_logical_length(h)
+    )
+}
+
+/// Issue #33(a): the screen origin of the geometry label chip — above
+/// the selected rect, left-aligned with its left edge; when the space
+/// above would cross `min_y` (the content mask's top edge), below the
+/// rect instead. Pure and unit-testable.
+fn geometry_label_origin(
+    rect: Bounds<Pixels>,
+    label_size: Size<Pixels>,
+    gap: f32,
+    min_y: f32,
+) -> Point<Pixels> {
+    let above_y = rect.origin.y.as_f32() - gap - label_size.height.as_f32();
+    let y = if above_y >= min_y {
+        above_y
+    } else {
+        rect.origin.y.as_f32() + rect.size.height.as_f32() + gap
+    };
+    point(px(rect.origin.x.as_f32()), px(y))
+}
+
+/// Issue #33(c): the dashed alignment guides from the selected node's
+/// rect to its parent container's rect, as thin (1px) line bounds to
+/// dash-tile: one vertical line at the node's left edge spanning from
+/// the parent's top edge down to the node's top edge, and one
+/// horizontal line at the node's top edge spanning from the parent's
+/// left edge to the node's left edge. A guide is emitted only when the
+/// parent rect is known and the span is positive (the parent edge lies
+/// strictly above/left of the node edge) — an unknown, identical or
+/// non-containing parent rect yields no guide for that axis. Pure and
+/// unit-testable.
+fn parent_guide_lines(
+    node_rect: Bounds<Pixels>,
+    parent_rect: Option<Bounds<Pixels>>,
+) -> Vec<Bounds<Pixels>> {
+    let Some(parent) = parent_rect else {
+        return Vec::new();
+    };
+    let mut guides = Vec::new();
+    let vertical_span = node_rect.origin.y.as_f32() - parent.origin.y.as_f32();
+    if vertical_span > 0.0 {
+        guides.push(Bounds::new(
+            point(
+                px(node_rect.origin.x.as_f32()),
+                px(parent.origin.y.as_f32()),
+            ),
+            size(px(1.0), px(vertical_span)),
+        ));
+    }
+    let horizontal_span = node_rect.origin.x.as_f32() - parent.origin.x.as_f32();
+    if horizontal_span > 0.0 {
+        guides.push(Bounds::new(
+            point(
+                px(parent.origin.x.as_f32()),
+                px(node_rect.origin.y.as_f32()),
+            ),
+            size(px(horizontal_span), px(1.0)),
+        ));
+    }
+    guides
+}
+
+/// Issue #33(c): tile a thin guide line into dash quads — `dash` px
+/// painted, `gap` px skipped, along the line's long axis (a line counts
+/// as horizontal when it is at least as wide as tall). The final dash
+/// is clipped to the line's end. Pure and unit-testable.
+fn dash_tiles(line: Bounds<Pixels>, dash: f32, gap: f32) -> Vec<Bounds<Pixels>> {
+    let mut tiles = Vec::new();
+    if dash <= 0.0 {
+        return tiles;
+    }
+    let horizontal = line.size.width.as_f32() >= line.size.height.as_f32();
+    let length = if horizontal {
+        line.size.width.as_f32()
+    } else {
+        line.size.height.as_f32()
+    };
+    let mut start = 0.0f32;
+    while start < length {
+        let end = (start + dash).min(length);
+        let tile = if horizontal {
+            Bounds::new(
+                point(
+                    px(line.origin.x.as_f32() + start),
+                    px(line.origin.y.as_f32()),
+                ),
+                size(px(end - start), line.size.height),
+            )
+        } else {
+            Bounds::new(
+                point(
+                    px(line.origin.x.as_f32()),
+                    px(line.origin.y.as_f32() + start),
+                ),
+                size(line.size.width, px(end - start)),
+            )
+        };
+        tiles.push(tile);
+        start += dash + gap;
+    }
+    tiles
 }
 
 /// Issue #84/#86: draw the selection highlight — a 2px screen-space
@@ -5627,15 +5845,17 @@ fn find_node_highlight_rect_inner(
 /// nothing when the path is not found (the selected placement may be
 /// culled or unresolved). Called inside the canvas element's content
 /// mask, after `paint_tree`, so the highlight paints above all content.
+/// Returns the matched node's screen rect so the caller can paint the
+/// issue #33(a) geometry label for it.
 fn draw_selection_highlight(
     window: &mut Window,
     node: &PaintNode,
     selected_path: &str,
     color: Hsla,
     probe: &Option<Rc<Probe>>,
-) {
+) -> Option<Bounds<Pixels>> {
     if node.culled {
-        return;
+        return None;
     }
     if node.path == selected_path {
         let bounds = node.screen;
@@ -5688,11 +5908,187 @@ fn draw_selection_highlight(
                 Hsla::white(),
                 gpui_kit::BorderStyle::Solid,
             ));
+            if let Some(probe) = probe {
+                probe
+                    .resize_handle_draws
+                    .set(probe.resize_handle_draws.get() + 1);
+            }
         }
-        return;
+        return Some(bounds);
     }
     for child in &node.children {
-        draw_selection_highlight(window, child, selected_path, color, probe);
+        if let Some(found) = draw_selection_highlight(window, child, selected_path, color, probe) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Issue #33(c): dash and gap lengths (screen px) of the parent
+/// alignment guides.
+const GUIDE_DASH_SCREEN: f32 = 4.0;
+const GUIDE_GAP_SCREEN: f32 = 3.0;
+/// Issue #33(a): geometry label metrics as rem ratios, resolved
+/// against `Window::rem_size()` at paint so the label stays constant
+/// in screen px at every zoom — the same ratios as the frame title
+/// overlay (0.75rem font, 1rem line height) and the label chip
+/// (0.25rem padding).
+const GEOMETRY_LABEL_FONT_REM: f32 = 0.75;
+const GEOMETRY_LABEL_LINE_REM: f32 = 1.0;
+const GEOMETRY_LABEL_PADDING_REM: f32 = 0.25;
+/// Issue #33(a): screen-px gap between the selected rect and its
+/// geometry label chip.
+const GEOMETRY_LABEL_GAP_SCREEN: f32 = 4.0;
+
+/// Issue #33(b): stroke a thin (1px) outline around each direct
+/// child's screen rect of the selected node — solid stroke, ring color
+/// at reduced alpha so the child bounds read as secondary to the
+/// selection border itself. Called inside the canvas content mask
+/// after `paint_tree`.
+fn draw_child_outlines(
+    window: &mut Window,
+    child_rects: &[Bounds<Pixels>],
+    color: Hsla,
+    probe: &Option<Rc<Probe>>,
+) {
+    let outline_color = Hsla {
+        a: color.a * 0.6,
+        ..color
+    };
+    for rect in child_rects {
+        window.paint_quad(gpui_kit::quad(
+            *rect,
+            Corners::all(px(2.0)),
+            Background::from(transparent_black()),
+            Edges::all(px(1.0)),
+            outline_color,
+            gpui_kit::BorderStyle::Solid,
+        ));
+        if let Some(probe) = probe {
+            probe
+                .child_outline_draws
+                .set(probe.child_outline_draws.get() + 1);
+        }
+    }
+}
+
+/// Issue #33(c): paint one dashed alignment guide — the thin line
+/// bounds tiled into short solid quads. GPUI borders support
+/// solid/dashed strokes only, and a 1px dashed border still reads as a
+/// solid hairline at this width, so the dashes are tiled manually.
+/// Called inside the canvas content mask after `paint_tree`.
+fn draw_dashed_guide(
+    window: &mut Window,
+    line: Bounds<Pixels>,
+    color: Hsla,
+    probe: &Option<Rc<Probe>>,
+) {
+    for tile in dash_tiles(line, GUIDE_DASH_SCREEN, GUIDE_GAP_SCREEN) {
+        window.paint_quad(gpui_kit::quad(
+            tile,
+            Corners::all(px(0.0)),
+            Background::from(color),
+            Edges::all(px(0.0)),
+            transparent_black(),
+            gpui_kit::BorderStyle::Solid,
+        ));
+        if let Some(probe) = probe {
+            probe
+                .parent_guide_draws
+                .set(probe.parent_guide_draws.get() + 1);
+        }
+    }
+}
+
+/// Issue #33(a): paint the geometry label chip for a selected rect —
+/// "x, y · w × h" in board-logical units, shaped at a constant screen
+/// font size (rem ratios, zoom-independent) through the shaping cache
+/// and painted above the rect (below it when the rect is near the
+/// content mask's top edge). The chip background is the ring color at
+/// low alpha so the ring-color text reads on any content. Called
+/// inside the canvas content mask after `paint_tree`, so the label
+/// paints above all content like the highlight border.
+fn draw_geometry_label(
+    window: &mut Window,
+    shaping_cache: &Rc<RefCell<ShapingCache>>,
+    probe: &Option<Rc<Probe>>,
+    rect: Bounds<Pixels>,
+    scale: f32,
+    color: Hsla,
+    min_y: f32,
+) {
+    let rem = window.rem_size().as_f32();
+    let font_size = px(GEOMETRY_LABEL_FONT_REM * rem);
+    let line_height = px(GEOMETRY_LABEL_LINE_REM * rem);
+    let padding = px(GEOMETRY_LABEL_PADDING_REM * rem);
+    let text = SharedString::from(geometry_label_text(rect, scale));
+    // Shape once at the SCREEN font size with no wrap width — the
+    // label is a single compact line. Same total fallback as every
+    // other shaping site: unshapeable text yields no lines and paints
+    // nothing, never a panic.
+    let lines = shape_cached(
+        shaping_cache,
+        probe.as_ref(),
+        window,
+        &text,
+        font_size,
+        &Font::default(),
+        color,
+        None,
+    );
+    if lines.is_empty() {
+        return;
+    }
+    let mut text_width = 0.0f32;
+    let mut text_height = 0.0f32;
+    for line in lines.iter() {
+        let line_size = line.size(line_height);
+        text_width = text_width.max(line_size.width.as_f32());
+        text_height += line_size.height.as_f32();
+    }
+    let label_size = size(
+        px(text_width + 2.0 * padding.as_f32()),
+        px(text_height + 2.0 * padding.as_f32()),
+    );
+    let origin = geometry_label_origin(rect, label_size, GEOMETRY_LABEL_GAP_SCREEN, min_y);
+    let chip = Bounds::new(origin, label_size);
+    // Chip background: ring color at low alpha, rounded like the
+    // highlight border.
+    window.paint_quad(gpui_kit::quad(
+        chip,
+        Corners::all(px(3.0)),
+        Background::from(Hsla {
+            a: color.a * 0.15,
+            ..color
+        }),
+        Edges::all(px(0.0)),
+        transparent_black(),
+        gpui_kit::BorderStyle::Solid,
+    ));
+    // Label text at CONSTANT screen size: the shared wrapped-line
+    // painter receives scale 1.0 and no device-pixel snap (issue #62) —
+    // the same screen-space chrome convention as the frame title.
+    let text_origin = point(
+        px(origin.x.as_f32() + padding.as_f32()),
+        px(origin.y.as_f32() + padding.as_f32()),
+    );
+    paint_text_lines(
+        window,
+        probe.as_ref(),
+        "selection-overlay/geometry-label",
+        &lines,
+        text_origin,
+        font_size,
+        line_height,
+        color,
+        1.0,
+        false,
+    );
+    if let Some(probe) = probe {
+        probe
+            .geometry_label_draws
+            .set(probe.geometry_label_draws.get() + 1);
+        *probe.last_geometry_label.borrow_mut() = Some(text.to_string());
     }
 }
 
@@ -7420,6 +7816,178 @@ mod tests {
         assert_eq!(
             find_node_highlight_rect(&tree, "g0::a/placement", "root/content"),
             None
+        );
+    }
+
+    // -- Issue #33 selection overlay (pure helpers) --
+
+    /// The geometry label divides screen px by the zoom scale into
+    /// board-logical units, rounds to a tenth and strips trailing ".0".
+    #[test]
+    fn geometry_label_text_divides_screen_px_by_the_zoom_scale() {
+        // Scale 2: screen px halve into board-logical units.
+        assert_eq!(
+            geometry_label_text(logical_rect(100.0, 50.0, 200.0, 80.0), 2.0),
+            "50, 25 · 100 × 40"
+        );
+        // Scale 1 passes values through; whole units read as integers.
+        assert_eq!(
+            geometry_label_text(logical_rect(10.0, 20.0, 30.0, 40.0), 1.0),
+            "10, 20 · 30 × 40"
+        );
+        // Fractional units round to a tenth (exact binary fractions).
+        assert_eq!(
+            geometry_label_text(logical_rect(10.25, 0.5, 2.5, 1.0), 1.0),
+            "10.3, 0.5 · 2.5 × 1"
+        );
+        // A zero scale never divides by zero.
+        assert_eq!(
+            geometry_label_text(logical_rect(10.0, 20.0, 30.0, 40.0), 0.0),
+            "10, 20 · 30 × 40"
+        );
+    }
+
+    /// The label chip sits above the rect unless that would cross the
+    /// content mask's top edge, in which case it flips below.
+    #[test]
+    fn geometry_label_origin_flips_below_near_the_top_edge() {
+        let rect = logical_rect(100.0, 100.0, 200.0, 50.0);
+        let label = size(px(80.0), px(20.0));
+        // Plenty of space above (min_y = 0): above the rect,
+        // left-aligned with its left edge.
+        assert_eq!(
+            geometry_label_origin(rect, label, 4.0, 0.0),
+            point(px(100.0), px(76.0))
+        );
+        // Near the top edge (min_y = 90): below the rect instead.
+        assert_eq!(
+            geometry_label_origin(rect, label, 4.0, 90.0),
+            point(px(100.0), px(154.0))
+        );
+    }
+
+    /// Parent guides span from the node's edges to the parent's edges
+    /// and are skipped when the span is not positive.
+    #[test]
+    fn parent_guide_lines_span_from_the_node_edges_to_the_parent_edges() {
+        let parent = logical_rect(10.0, 20.0, 300.0, 200.0);
+        let node = logical_rect(50.0, 60.0, 100.0, 40.0);
+        assert_eq!(
+            parent_guide_lines(node, Some(parent)),
+            vec![
+                // Vertical: at the node's left edge, parent top → node top.
+                logical_rect(50.0, 20.0, 1.0, 40.0),
+                // Horizontal: at the node's top edge, parent left → node left.
+                logical_rect(10.0, 60.0, 40.0, 1.0),
+            ]
+        );
+        // Unknown parent: no guides.
+        assert!(parent_guide_lines(node, None).is_empty());
+        // Identical rects: no positive span, no guides.
+        assert!(parent_guide_lines(node, Some(node)).is_empty());
+        // Parent top edge below the node's top edge (non-containing):
+        // only the positive horizontal span survives.
+        let shifted = logical_rect(10.0, 100.0, 300.0, 200.0);
+        assert_eq!(
+            parent_guide_lines(node, Some(shifted)),
+            vec![logical_rect(10.0, 60.0, 40.0, 1.0)]
+        );
+    }
+
+    /// Dash tiles run along the line's long axis and clip the final
+    /// dash to the line's end.
+    #[test]
+    fn dash_tiles_tile_the_long_axis_and_clip_the_last_dash() {
+        // Horizontal line, 10px long, dash 4 gap 3: dashes at 0..4 and
+        // 7..10 (the second dash is clipped from 11 to the line end).
+        let line = logical_rect(10.0, 20.0, 10.0, 1.0);
+        assert_eq!(
+            dash_tiles(line, 4.0, 3.0),
+            vec![
+                logical_rect(10.0, 20.0, 4.0, 1.0),
+                logical_rect(17.0, 20.0, 3.0, 1.0),
+            ]
+        );
+        // Vertical line tiles along y.
+        let vline = logical_rect(10.0, 20.0, 1.0, 9.0);
+        assert_eq!(
+            dash_tiles(vline, 4.0, 3.0),
+            vec![
+                logical_rect(10.0, 20.0, 1.0, 4.0),
+                logical_rect(10.0, 27.0, 1.0, 2.0),
+            ]
+        );
+        // Degenerate inputs tile nothing.
+        assert!(dash_tiles(logical_rect(0.0, 0.0, 0.0, 0.0), 4.0, 3.0).is_empty());
+        assert!(dash_tiles(line, 0.0, 3.0).is_empty());
+    }
+
+    /// The selection geometry walk collects the node rect, the
+    /// paint-tree parent rect and the direct children's rects, skipping
+    /// culled children.
+    #[test]
+    fn node_selection_geometry_collects_parent_and_child_rects() {
+        let mut culled_child = paint_node(
+            "root/content/culled",
+            logical_rect(80.0, 20.0, 50.0, 20.0),
+            vec![],
+        );
+        culled_child.culled = true;
+        let placement = paint_node(
+            "g0::a/placement",
+            logical_rect(0.0, 0.0, 600.0, 400.0),
+            vec![paint_node(
+                "root/content",
+                logical_rect(10.0, 10.0, 200.0, 100.0),
+                vec![
+                    paint_node(
+                        "root/content/child",
+                        logical_rect(20.0, 20.0, 50.0, 20.0),
+                        vec![],
+                    ),
+                    culled_child,
+                ],
+            )],
+        );
+        let tree = paint_node(
+            "canvas",
+            logical_rect(0.0, 0.0, 1400.0, 900.0),
+            vec![placement],
+        );
+
+        let geometry = find_node_selection_geometry(&tree, "g0::a/placement", "root/content")
+            .expect("geometry inside the placement");
+        assert_eq!(geometry.rect, logical_rect(10.0, 10.0, 200.0, 100.0));
+        assert_eq!(
+            geometry.parent_rect,
+            Some(logical_rect(0.0, 0.0, 600.0, 400.0))
+        );
+        // The culled child yields no outline rect.
+        assert_eq!(
+            geometry.child_rects,
+            vec![logical_rect(20.0, 20.0, 50.0, 20.0)]
+        );
+
+        // Unknown node path: no geometry.
+        assert!(find_node_selection_geometry(&tree, "g0::a/placement", "root/missing").is_none());
+        // A culled placement subtree yields no geometry either.
+        let mut culled_placement = paint_node(
+            "g0::a/placement",
+            logical_rect(0.0, 0.0, 600.0, 400.0),
+            vec![paint_node(
+                "root/content",
+                logical_rect(10.0, 10.0, 200.0, 100.0),
+                vec![],
+            )],
+        );
+        culled_placement.culled = true;
+        let culled_tree = paint_node(
+            "canvas",
+            logical_rect(0.0, 0.0, 1400.0, 900.0),
+            vec![culled_placement],
+        );
+        assert!(
+            find_node_selection_geometry(&culled_tree, "g0::a/placement", "root/content").is_none()
         );
     }
 

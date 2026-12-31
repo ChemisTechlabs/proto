@@ -7342,6 +7342,121 @@ mod tests {
             );
         }
 
+        /// Issue #33: a sidebar NODE selection paints the full selection
+        /// overlay — the geometry label, the child bounds outlines and
+        /// the dashed parent guides — not just the highlight border.
+        /// Selects `tab-hello`, which has two children (dot + label)
+        /// and a parent (`tabbar`) inset by the tabbar padding, so both
+        /// child outlines and both parent guides have positive spans.
+        #[gpui_kit::test]
+        async fn sidebar_node_selection_paints_geometry_overlay_production(
+            cx: &mut TestAppContext,
+        ) {
+            let (window_handle, view) = open_hello_project(cx).await;
+            let probe = std::rc::Rc::new(super::super::custom_canvas::Probe::default());
+
+            cx.update_window(window_handle, |_, window, cx| {
+                view.update(cx, |v, _| v.test_probe = Some(probe.clone()));
+                window.render_frame(cx);
+                let tree = view.read(cx).tree_state.clone();
+                let item_id = SelectionId::Node {
+                    placement: "hello-mobile".into(),
+                    node: "tab-hello".into(),
+                }
+                .item_id();
+                tree.update(cx, |state, cx| {
+                    let row = TreeItem::new(item_id, "");
+                    state.set_selected_item(Some(&row), cx);
+                });
+            })
+            .unwrap();
+            cx.update_window(window_handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.render_frame(cx);
+            })
+            .unwrap();
+
+            assert!(
+                probe.highlight_draws.get() > 0,
+                "node selection must draw the highlight border"
+            );
+            assert!(
+                probe.geometry_label_draws.get() > 0,
+                "node selection must paint the geometry label"
+            );
+            let label = probe
+                .last_geometry_label
+                .borrow()
+                .clone()
+                .expect("geometry label text recorded");
+            assert!(
+                label.contains('·') && label.contains('×'),
+                "label must show x, y · w × h: {label}"
+            );
+            assert!(
+                probe.child_outline_draws.get() >= 2,
+                "tab-hello has two children (dot + label), each outlined: {}",
+                probe.child_outline_draws.get()
+            );
+            assert!(
+                probe.parent_guide_draws.get() > 0,
+                "node selection must paint the dashed parent guides"
+            );
+        }
+
+        /// Issue #33: a PLACEMENT selection keeps the border + resize
+        /// handles and additionally paints the geometry label; child
+        /// outlines and parent guides stay node-selection-only (they
+        /// would duplicate the frame border).
+        #[gpui_kit::test]
+        async fn placement_selection_paints_border_handles_and_label_production(
+            cx: &mut TestAppContext,
+        ) {
+            let (window_handle, view) = open_hello_project(cx).await;
+            let probe = std::rc::Rc::new(super::super::custom_canvas::Probe::default());
+
+            cx.update_window(window_handle, |_, window, cx| {
+                view.update(cx, |v, _| v.test_probe = Some(probe.clone()));
+                window.render_frame(cx);
+                let tree = view.read(cx).tree_state.clone();
+                let item_id = SelectionId::Placement("hello-mobile".into()).item_id();
+                tree.update(cx, |state, cx| {
+                    let row = TreeItem::new(item_id, "");
+                    state.set_selected_item(Some(&row), cx);
+                });
+            })
+            .unwrap();
+            cx.update_window(window_handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.render_frame(cx);
+            })
+            .unwrap();
+
+            assert!(
+                probe.highlight_draws.get() > 0,
+                "placement selection must draw the highlight border"
+            );
+            assert!(
+                probe.resize_handle_draws.get() >= 8,
+                "placement selection must paint the 8 resize handles per frame: {}",
+                probe.resize_handle_draws.get()
+            );
+            assert!(
+                probe.geometry_label_draws.get() > 0,
+                "placement selection must paint the geometry label"
+            );
+            assert_eq!(
+                probe.child_outline_draws.get(),
+                0,
+                "placement selections paint no child outlines"
+            );
+            assert_eq!(
+                probe.parent_guide_draws.get(),
+                0,
+                "placement selections paint no parent guides"
+            );
+        }
+
         /// Regression test: the resize preview must start from the
         /// placement's EFFECTIVE viewport (the override when present),
         /// not the frame viewport — otherwise the first preview frame
